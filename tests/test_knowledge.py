@@ -5,7 +5,6 @@ from tracedesk.knowledge import (
     LIMIT,
     batches,
     diff_chunks,
-    edit_prompt,
     evidence,
     guidance,
     index_details,
@@ -22,9 +21,6 @@ def test_retrieves_function_near_end_of_large_module():
     )
     old = Snapshot({"cart.js": text, "misc.js": "unrelated"})
     new = Snapshot({"cart.js": text.replace("257", "258"), "misc.js": "unrelated"})
-    prompt = edit_prompt("請調整 specialPrice 折扣金額", "", old, [], [], 1)
-    assert "return 257;" in prompt and "節錄" in prompt
-    assert len(prompt) < 65000
     paths, diff = next(diff_chunks(old, new))
     review = review_prompt("邏輯審查", "調整折扣", "", diff, paths, old, old)
     assert "return 257;" in review.partition("待審查差異")[0]

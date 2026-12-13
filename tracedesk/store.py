@@ -15,17 +15,17 @@ from .files import Problem, Snapshot, digest
 DEFAULTS = dict(
     model="",
     effort="medium",
-    fixes=1,
+    auto_memory=True,
+    remote=True,
+    handoff=True,
+    handoff_tests=False,
     batch=6,
     timeout=600,
     tests="",
-    watch=False,
-    autoaccept=False,
     rules="",
-    watch_oid="",
     pins=[],
 )
-TERMINAL = {"完成", "已套用", "已驗收", "已捨棄", "無差異"}
+TERMINAL = {"完成", "已套用", "已驗收", "已結案", "已捨棄", "無差異"}
 
 
 def now():
@@ -72,7 +72,15 @@ CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY,val TEXT);
 CREATE INDEX IF NOT EXISTS run_project ON runs(project,id);
 CREATE INDEX IF NOT EXISTS event_run ON events(run,id);
 CREATE INDEX IF NOT EXISTS version_project ON versions(project,sig);
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS branches(
+ project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE, ref TEXT NOT NULL,
+ tip INTEGER NOT NULL REFERENCES versions, anchor INTEGER NOT NULL REFERENCES versions,
+ learn INTEGER NOT NULL DEFAULT 0, stamp TEXT NOT NULL, PRIMARY KEY(project,ref));
+CREATE TABLE IF NOT EXISTS handoffs(
+ token TEXT NOT NULL, run INTEGER PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+ received INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS handoff_key ON handoffs(token,received);
+PRAGMA user_version=2;
 """
 
 
@@ -209,13 +217,19 @@ class Store:
 
     def project(self, pid):
         row = self.one("SELECT * FROM projects WHERE id=?", pid)
-        row["settings"] = DEFAULTS | json.loads(row["settings"])
+        saved = json.loads(row["settings"])
+        row["settings"] = DEFAULTS | saved
+        # Old projects with no AI memory may have been deliberately used offline.
+        if "auto_memory" not in saved:
+            row["settings"]["auto_memory"] = bool(
+                self.done(row["current"]) or self.done(row["base"])
+            )
         return row
 
     def configure(self, pid, opts):
         with self.connection(True) as db:
             row = db.execute("SELECT settings,current FROM projects WHERE id=?", (pid,)).fetchone()
-            before = DEFAULTS | json.loads(row["settings"])
+            before = self.project(pid)["settings"]
             after = before | opts
             if before["pins"] != after["pins"]:
                 if len(dump(after["pins"])) > 10000:
@@ -249,7 +263,7 @@ class Store:
                 "DELETE FROM blobs WHERE hash NOT IN (SELECT j.value FROM versions v,json_each(v.files) j)"
             )
 
-    def new_run(self, pid, mode, request):
+    def new_run(self, pid, mode, request, initial=None):
         p = self.project(pid)
         return self.execute(
             "INSERT INTO runs(project,mode,request,state,parent,result,created,updated) VALUES(?,?,?,?,?,?,?,?)",
@@ -258,7 +272,7 @@ class Store:
             request,
             "執行中",
             p["current"],
-            "{}",
+            dump(initial or {}),
             now(),
             now(),
         )
@@ -275,7 +289,7 @@ class Store:
         )
 
     def update(self, rid, **kwargs):
-        if not set(kwargs) <= {"state", "result", "source", "target"}:
+        if not set(kwargs) <= {"state", "result", "parent", "source", "target", "request"}:
             raise ValueError()
         if "result" in kwargs:
             kwargs["result"] = dump(kwargs["result"])
@@ -303,6 +317,40 @@ class Store:
         found = self.all("SELECT cards FROM knowledge WHERE version=?", vid)
         return json.loads(found[0]["cards"]) if found else []
 
+    def rulings(self, pid):
+        rows = self.all(
+            """SELECT runs.id, json_extract(runs.result,'$.rulings') AS decisions
+            FROM revisions JOIN runs ON revisions.run=runs.id
+            WHERE revisions.project=? AND runs.project=? AND runs.state IN ('已驗收','已套用','已結案')
+              AND json_type(runs.result,'$.rulings')='array'
+            ORDER BY revisions.id DESC""",
+            pid,
+            pid,
+        )
+        return [
+            rule | {"task": row["id"]}
+            for row in rows
+            for rule in reversed(json.loads(row["decisions"]))
+        ]
+
+    def related_history(self, pid, paths):
+        # Only confirmed, relevant prior requests. Do not re-send old chat excerpts.
+        rows = self.all(
+            """SELECT r.request,json_extract(r.result,'$.changes') AS paths FROM revisions h
+          JOIN runs r ON h.run=r.id WHERE h.project=? AND r.project=?
+          AND r.state IN ('已結案','已驗收','已套用')
+          AND json_type(r.result,'$.imported') IS NULL AND r.request!=''
+          ORDER BY h.id DESC LIMIT 60""",
+            pid,
+            pid,
+        )
+        changed = set(paths)
+        return [
+            row["request"]
+            for row in rows
+            if row["paths"] and changed.intersection(json.loads(row["paths"]))
+        ][:8]
+
     def history(self, pid):
         return self.all("SELECT * FROM revisions WHERE project=? ORDER BY id DESC", pid)
 
@@ -315,28 +363,147 @@ class Store:
             db.execute("INSERT OR REPLACE INTO knowledge VALUES(?,?)", (vid, dump(cards)))
             db.execute("INSERT OR REPLACE INTO coverage VALUES(?,?)", (vid, dump(sorted(done))))
 
-    def approve(self, rid, cards, done, state):
+    def branch(self, pid, ref):
+        rows = self.all("SELECT * FROM branches WHERE project=? AND ref=?", pid, ref)
+        return rows[0] if rows else None
+
+    def follow(self, project, ref, snap, anchor, cards, done, learn):
+        """Only a verified branch tip may move the active baseline."""
+        pid = project["id"]
         with self.connection(True) as db:
-            row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
-            if row["state"] not in ("待驗收", "待套用") or not row["target"]:
-                raise Problem("此任務尚未符合驗收條件。")
-            pid = row["project"]
+            vid = self._save(db, pid, snap)
+            if (
+                db.execute(
+                    "UPDATE projects SET ref=?,current=? WHERE id=? AND ref=? AND current=?",
+                    (ref, vid, pid, project["ref"], project["current"]),
+                ).rowcount
+                != 1
+            ):
+                raise Problem("基準已變動，請重新整理分支。")
+            previous = db.execute(
+                "SELECT tip,learn FROM branches WHERE project=? AND ref=?", (pid, ref)
+            ).fetchone()
+            if previous and previous["tip"] == vid:
+                learn = previous["learn"]
+            db.execute(
+                """INSERT OR REPLACE INTO branches(project,ref,tip,anchor,learn,stamp)
+                   VALUES(?,?,?,?,?,?)""",
+                (pid, ref, vid, anchor or vid, int(learn), now()),
+            )
+            current_cards = db.execute(
+                "SELECT cards FROM knowledge WHERE version=?", (vid,)
+            ).fetchone()
+            existing = json.loads(current_cards[0]) if current_cards else []
+            merged = {dump(c): c for c in cards + existing}
+            current_done = db.execute(
+                "SELECT units FROM coverage WHERE version=?", (vid,)
+            ).fetchone()
+            units = set(done) | (set(json.loads(current_done[0])) if current_done else set())
+            db.execute(
+                "INSERT OR REPLACE INTO knowledge VALUES(?,?)", (vid, dump(list(merged.values())))
+            )
+            db.execute("INSERT OR REPLACE INTO coverage VALUES(?,?)", (vid, dump(sorted(units))))
+            if project["current"] != vid or project["ref"] != ref:
+                db.execute(
+                    "INSERT INTO revisions(project,version,reason,stamp) VALUES(?,?,?,?)",
+                    (pid, vid, "同步本機分支  " + ref, now()),
+                )
+        return vid
+
+    def claim_memory(self, project):
+        """Return zero if idle, -1 for initial coverage, otherwise the prior tip."""
+        key = project["id"], project["ref"], project["current"]
+        with self.connection(True) as db:
+            row = db.execute(
+                "SELECT learn FROM branches WHERE project=? AND ref=? AND tip=?", key
+            ).fetchone()
+            if row and row[0]:
+                db.execute("UPDATE branches SET learn=0 WHERE project=? AND ref=? AND tip=?", key)
+                return row[0]
+        return 0
+
+    def acknowledge(self, rid):
+        """Acknowledge an empty tracked interval without claiming AI review."""
+        with self.connection(True) as db:
+            row = db.execute(
+                """SELECT r.* FROM runs r JOIN versions a ON a.id=r.parent
+                JOIN versions b ON b.id=r.target WHERE r.id=? AND r.state='無差異'
+                AND a.sig=b.sig AND a.project=r.project AND b.project=r.project
+                AND json_extract(r.result,'$.scope.kind')='range'""",
+                (rid,),
+            ).fetchone()
+            if not row:
+                raise Problem("這筆任務並非空白的提交範圍。")
+            branch = json.loads(row["result"])["scope"]["branch"]
             changed = db.execute(
-                "UPDATE projects SET current=? WHERE id=? AND current=?",
-                (row["target"], pid, row["parent"]),
+                "UPDATE branches SET anchor=tip WHERE project=? AND ref=? AND anchor=? AND tip=?",
+                (row["project"], branch, row["parent"], row["target"]),
             ).rowcount
             if not changed:
-                raise Problem("上次驗收的版本已變動，請重新審查。")
+                raise Problem("待核對範圍已改變，請選擇最新的範圍。")
+            db.execute("UPDATE runs SET state='已核對',updated=? WHERE id=?", (now(), rid))
+
+    def conclude(self, rid):
+        with self.connection(True) as db:
+            row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+            if row["state"] != "待結案" or not row["target"]:
+                raise Problem("此任務尚未符合結案條件。")
+            pid = row["project"]
+            scope = json.loads(row["result"])["scope"]
             if not db.execute(
                 "SELECT id FROM versions WHERE id=? AND project=?", (row["target"], pid)
             ).fetchone():
                 raise Problem("版本與專案不符。")
-            db.execute("INSERT OR REPLACE INTO knowledge VALUES(?,?)", (row["target"], dump(cards)))
-            db.execute(
-                "INSERT OR REPLACE INTO coverage VALUES(?,?)", (row["target"], dump(sorted(done)))
-            )
+            if scope["kind"] == "range":
+                # A different range must never clear the outstanding interval.
+                db.execute(
+                    """UPDATE branches SET anchor=tip
+                       WHERE project=? AND ref=? AND anchor=? AND tip=?""",
+                    (pid, scope["branch"], row["parent"], row["target"]),
+                )
+            elif not db.execute(
+                "SELECT id FROM projects WHERE id=? AND current=? AND ref=?",
+                (pid, row["parent"], scope["branch"]),
+            ).fetchone():
+                raise Problem("基準已變動，請重新審查。")
             db.execute(
                 "INSERT INTO revisions(project,version,run,reason,stamp) VALUES(?,?,?,?,?)",
                 (pid, row["target"], rid, row["request"] or "審查變更", now()),
             )
-            db.execute("UPDATE runs SET state=?,updated=? WHERE id=?", (state, now(), rid))
+            db.execute("UPDATE runs SET state='已結案',updated=? WHERE id=?", (now(), rid))
+
+    def enqueue(self, project, base, work, result, token, timestamp):
+        """Persist both endpoints and the receipt atomically before returning to the caller."""
+        pid = project["id"]
+        with self.connection(True) as db:
+            previous = db.execute(
+                """SELECT h.run FROM handoffs h JOIN runs r ON r.id=h.run
+                   WHERE h.token=? AND (h.received>=? OR r.state IN ('排隊中','執行中'))
+                   AND r.state NOT IN ('已停止','失敗','已捨棄','中斷') ORDER BY h.run DESC LIMIT 1""",
+                (token, timestamp - 60),
+            ).fetchone()
+            if previous:
+                return previous[0], False
+            row = db.execute("SELECT ref,settings FROM projects WHERE id=?", (pid,)).fetchone()
+            if (
+                not row
+                or row["ref"] != project["ref"]
+                or not json.loads(row["settings"]).get("handoff", True)
+            ):
+                raise Problem("專案設定已變更，請重新交接。")
+            parent = self._save(db, pid, base)
+            target = self._save(db, pid, work)
+            rid = db.execute(
+                """INSERT INTO runs(project,mode,request,state,parent,source,target,result,created,updated)
+                   VALUES(?, '審查變更', '', '排隊中', ?, ?, ?, ?, ?, ?)""",
+                (pid, parent, target, target, dump(result), now(), now()),
+            ).lastrowid
+            db.execute("INSERT INTO handoffs VALUES(?,?,?)", (token, rid, timestamp))
+        return rid, True
+
+    def next_handoff(self):
+        rows = self.all(
+            """SELECT r.id,r.project FROM runs r JOIN handoffs h ON h.run=r.id
+               WHERE r.state='排隊中' ORDER BY r.id LIMIT 1"""
+        )
+        return rows[0] if rows else None

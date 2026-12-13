@@ -4,7 +4,6 @@ import os
 import pytest
 
 from tracedesk.bridge import Control
-from tracedesk.changes import apply_checked, edit
 from tracedesk.changes import test_snapshot as run_tests
 from tracedesk.files import (
     MAX_FILE,
@@ -126,7 +125,7 @@ def test_move_tag_does_not_mutate_saved_snapshot(repo, tmp_path):
 def test_excluded_names(unsafe):
     assert reason(unsafe)
     with pytest.raises(Problem):
-        edit(Snapshot(), [dict(path=unsafe, action="create", before="", after="x")])
+        run_tests(Snapshot({unsafe: "x"}), "python -V", Control(), 10, lambda s: None)
 
 
 def test_secret_and_binary_filter(tmp_path):
@@ -179,86 +178,21 @@ def test_no_directory_links(tmp_path):
             link.rmdir()
 
 
-def test_edit_isolated_and_create():
-    src = Snapshot({"src.py": "x = 2\n"})
-    new = edit(
-        src,
-        [
-            dict(path="src.py", action="replace", before="2", after="3"),
-            dict(path="dir/one.txt", action="create", before="", after="hello"),
-        ],
-    )
-    assert new.files["src.py"] == "x = 3\n" and src.files["src.py"] == "x = 2\n"
-    assert set(new.delta(src)) == {"src.py", "dir/one.txt"}
-
-
 @pytest.mark.parametrize(
-    "item",
-    [
-        ("a", "create", "", "abc"),
-        ("a", "replace", "twice", "y"),
-        ("a", "replace", "", "z"),
-        ("a", "replace", "unknown", "b"),
-        ("AGENTS.md", "create", "", "bad"),
-        ("a", "replace", "twice twice", ""),
-        ("a", "replace", "twice twice", "\0"),
-        ("A", "create", "", "x"),
-        ("a/sub", "create", "", "x"),
-    ],
+    "data", [b"\xef\xbb\xbfhello\r\n", b"changed\r", b"no new line", b"a\r\nb\nc"]
 )
-def test_bad_proposal_fails_closed(item):
-    src = Snapshot({"a": "twice twice"})
-    with pytest.raises(Problem):
-        edit(src, [dict(zip(("path", "action", "before", "after"), item))])
+def test_capture_preserves_original_bytes(tmp_path, data):
+    file = put(tmp_path, "input.txt", data)
+    before = file.stat().st_mtime_ns
+    assert "input.txt" in capture(tmp_path).files
+    assert file.read_bytes() == data and file.stat().st_mtime_ns == before
 
 
-def test_apply_keeps_bom_newlines_and_backup(tmp_path):
-    root = tmp_path / "r"
-    data = codecs.BOM_UTF8 + b"line1\r\nline2\r\n"
-    file = put(root, "a.txt", data)
-    db = Store(tmp_path / "db")
-    old = capture(root)
-    pid = db.add(root, "x", "start", "", old)
-    new = Snapshot({"a.txt": "abc\n", "sub/new.py": "x = 1\n"})
-    called = []
-    backup = apply_checked(db, {"id": 1, "project": pid}, old, new, lambda: called.append("ok"))
-    assert called == ["ok"]
-    assert (backup / "before/a.txt").read_bytes() == data
-    assert file.read_bytes() == codecs.BOM_UTF8 + b"abc\r\n"
-    assert (root / "sub/new.py").read_bytes() == b"x = 1\n"
+def test_removed_apply_code_is_not_available():
+    from tracedesk import changes
 
-
-def test_failed_approval_rolls_back(tmp_path):
-    root = tmp_path / "r"
-    file = put(root, "a.txt", "before")
-    old = capture(root)
-    db = Store(tmp_path / "db")
-    pid = db.add(root, "x", "start", "", old)
-
-    def fail():
-        raise RuntimeError("db failure")
-
-    with pytest.raises(Problem, match="已回復"):
-        apply_checked(
-            db,
-            {"id": 2, "project": pid},
-            old,
-            Snapshot({"a.txt": "after", "dir/new.txt": "test"}),
-            fail,
-        )
-    assert file.read_text() == "before"
-    assert not (root / "dir").exists()
-
-
-def test_hidden_file_collision_preserved(repo, tmp_path):
-    f = put(repo, "secret-dir/existing.txt", "must stay")
-    src = capture(repo)
-    db = Store(tmp_path / "db")
-    pid = db.add(repo, "x", "v1", "", src)
-    new = Snapshot(src.files | {"secret-dir/existing.txt": "malicious"})
-    with pytest.raises(Problem):
-        apply_checked(db, {"id": 3, "project": pid}, src, new, lambda: None)
-    assert f.read_text() == "must stay"
+    assert not hasattr(changes, "apply_checked")
+    assert not hasattr(changes, "edit")
 
 
 def test_tests_run_on_copy(tmp_path):

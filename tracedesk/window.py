@@ -34,26 +34,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .baseline import FIXED, branches, remote_status, sync
 from .bridge import Codex, Control
-from .changes import project_root, verify
-from .dialogs import ProjectDialog, Settings
+from .dialogs import ImportDialog, IntervalDialog, ProjectDialog, Settings
+from .disputes import unresolved
 from .engine import (
-    BUILD,
-    FIX,
     LEARN,
     LOCAL,
+    RANGE,
+    RESOLVE,
     REVIEW_ONLY,
-    WATCH,
     Pipeline,
     accept,
     check_request,
     stages,
+    submit_dispute,
 )
-from .files import Problem, capture, resolve_ref
+from .files import Problem, git_root
 from .panels import History, Memory, ResultDialog, color
 from .reports import usage_text
-from .sample import DEMO_REQUEST, create_demo
 from .store import Store
+from .threads import LINK, thread_id
 from .ui_kit import (
     BLUE,
     DIM,
@@ -130,7 +131,6 @@ class Welcome(QWidget):
         main = frame()
         a = col(None, 13)
         self.start = btn("＋  加入專案", owner.add, "primary")
-        self.demo = btn("試用範例", owner.demo, "plain")
         self.saved = frame()
         self.recent = Choice()
         self.recent.setAccessibleName("已加入的專案")
@@ -143,15 +143,15 @@ class Welcome(QWidget):
         put(
             a,
             None,
-            put(row(), label("TRACE DESK     /     01", "mint"), None),
-            label("先選一個可信任的版本", "headline"),
+            put(row(), label("TRACEDESK     /     CODE REVIEW", "mint"), None),
+            label("選擇要檢查的工作區", "headline"),
             label(
-                "用 Git 版本或本機資料夾建立基準。\n每次修改後，分開檢查原有邏輯與專案寫法。",
+                "選好基準分支，循跡就能比對工作區。\n可貼上 Codex 對話連結，或直接交接檢查。",
                 "muted",
                 True,
             ),
             4,
-            put(row(), self.start, self.demo, None),
+            put(row(), self.start, None),
             None,
         )
         inner = row(main, 14, 28)
@@ -160,9 +160,9 @@ class Welcome(QWidget):
         put(box, None, main, self.saved, 6)
         features = row(None, 18)
         for n, title, text in [
-            ("01", "保存基準", "只讀取選定版本，保留原始工作目錄。"),
+            ("01", "追蹤分支", "跟隨本機分支，唯讀比對工作區。"),
             ("02", "分開審查", "每一階段各開新對話，共用必要的程式依據。"),
-            ("03", "驗收後更新", "比對差異，確認後再更新本機記憶。"),
+            ("03", "核對結果", "逐項查看證據，遇到誤判可獨立複核。"),
         ]:
             block = col(None, 7)
             put(
@@ -186,17 +186,15 @@ class Welcome(QWidget):
 
 
 HINTS = {
-    REVIEW_ONLY: "填入原始需求，讓審查者知道哪些行為允許改變。可留空。",
-    BUILD: "想改什麼？請描述預期行為、適用範圍或檔案名稱。",
-    LOCAL: "比對上次驗收與工作目錄，包含 Git 尚未忽略的新增檔案。",
-    FIX: "請確認修正需求。會帶入上一份報告中未通過的項目。",
+    REVIEW_ONLY: "輸入本次需求，或貼上 Codex 對話連結（選填）",
+    RANGE: "說明這段提交預期改變的行為，或貼上 Codex 對話連結（選填）",
+    LOCAL: "比對基準與工作區，含未忽略的新檔、已暫存及尚未暫存的內容。",
 }
-ACTIONS = {REVIEW_ONLY: "開始審查", BUILD: "開始實作", LOCAL: "盤點差異", FIX: "開始修正"}
+ACTIONS = {REVIEW_ONLY: "開始審查", RANGE: "選擇提交", LOCAL: "盤點差異"}
 NOTES = {
-    REVIEW_ONLY: "唯讀比較工作目錄  ·  使用訂閱",
-    BUILD: "先產生候選差異，確認後才寫入",
+    REVIEW_ONLY: "唯讀比對工作區  ·  使用訂閱",
+    RANGE: "比較兩個提交",
     LOCAL: "只在本機執行  ·  不使用訂閱",
-    FIX: "修正後重新審查  ·  不直接寫入",
 }
 
 
@@ -206,22 +204,34 @@ class Dashboard(QWidget):
         self.owner = owner
         box = col(self, 12)
         composer = frame()
-        self.mode = combo([REVIEW_ONLY, BUILD, LOCAL])
+        self.mode = combo([REVIEW_ONLY, LOCAL, RANGE])
         self.mode.setFixedWidth(130)
         self.mode.currentTextChanged.connect(self.mode_changed)
         self.note = label("", "muted")
+        self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.import_btn = btn(
+            "匯入對話", owner.import_link, "link", "讀取本機 Codex 對話的使用者文字"
+        )
+        self.imported = None
+        self.original = ""
+
         self.go = btn("開始審查", owner.run_new, "primary", "Ctrl + Enter")
         self.go.setMinimumWidth(108)
         self.prompt = QPlainTextEdit()
         self.prompt.setObjectName("flat")
         self.prompt.setTabChangesFocus(True)
-        self.prompt.setFixedHeight(58)
+        self.prompt.setMinimumHeight(32)
+        self.prompt.setMaximumHeight(58)
+        self.expand = btn("展開需求", style="plain")
+        self.expand.setCheckable(True)
+        self.expand.toggled.connect(self.update_prompt_layout)
         self.prompt.setAccessibleName("本次需求")
+        self.prompt.textChanged.connect(self.update_source)
         put(
             col(composer, 10, (16, 12, 16, 12)),
             self.prompt,
             line(),
-            put(row(None, 12), self.mode, self.note, None, self.go),
+            put(row(None, 10), self.mode, (self.note, 1), self.expand, self.import_btn, self.go),
         )
         run = frame()
         self.flow = Timeline()
@@ -248,7 +258,6 @@ class Dashboard(QWidget):
         self.console.setObjectName("console")
         self.console.setMaximumBlockCount(1300)
         self.console.setMinimumWidth(220)
-        self.console.setMinimumHeight(68)
         self.usage = label("本機就緒", "small")
         self.pause = btn("暫停", owner.pause, "plain")
         self.halt = btn("停止", owner.stop, "danger")
@@ -281,17 +290,58 @@ class Dashboard(QWidget):
         self.footer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.more = btn("補齊記憶", owner.learn, "link")
         put(box, composer, bottom, put(row(), (self.footer, 1), self.more))
-        box.setStretch(1, 1)
+        box.setStretch(1, 2)
+        self.update_progress_layout()
         self.mode_changed()
+
+    def update_prompt_layout(self):
+        expanded = self.expand.isChecked()
+        self.expand.setText("收合需求" if expanded else "展開需求")
+        self.prompt.setMaximumHeight(420 if expanded else 58)
+        self.layout().setStretch(0, 3 if expanded else 0)
+        self.update_progress_layout()
+
+    def update_progress_layout(self):
+        # Keep the current status and task controls visible even on short displays.
+        detail = not self.expand.isChecked() or self.height() >= 510
+        self.flow.setVisible(detail)
+        self.console.setMinimumHeight(68 if detail else 42)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_progress_layout()
+
+    def update_source(self):
+        if not self.prompt.toPlainText().strip():
+            self.imported = None
+            self.original = ""
+        m = self.mode.currentText()
+        self.note.setText(NOTES.get(m, ""))
+        self.go.setText(
+            "讀取對話"
+            if m != LOCAL and self.prompt.toPlainText().strip().startswith(LINK)
+            else ACTIONS.get(m, "開始審查")
+        )
+        self.note.setToolTip("")
+        if self.imported and m != LOCAL:
+            self.note.setText(
+                f"Codex  ·  {len(self.imported['ids'])} 則需求"
+                + ("（已編輯）" if self.prompt.toPlainText() != self.original else "")
+            )
+            self.note.setToolTip(LINK + self.imported["thread"])
+
+    def update_prompt_access(self):
+        # Keep the viewport and scrollbar usable while the request is locked.
+        self.prompt.setReadOnly(self.owner.busy or self.mode.currentText() == LOCAL)
 
     def mode_changed(self, *_):
         m = self.mode.currentText()
         if m not in HINTS:
             return
-        self.note.setText(NOTES[m])
-        self.go.setText(ACTIONS[m])
+        self.update_source()
+        self.import_btn.setVisible(m != LOCAL)
         self.prompt.setPlaceholderText(HINTS[m])
-        self.prompt.setEnabled(m != LOCAL and not self.owner.busy)
+        self.update_prompt_access()
         if not self.owner.busy:
             self.flow.show_steps(stages(m))
             self.elapsed.setText("00:00")
@@ -385,15 +435,21 @@ class Main(QMainWindow):
         self.pid = None
         self.rid = None
         self.control = None
-        self.feedback = []
+        self.drafts = {}
         self.watching = False
+        self.baseline = None
+        self.remote_check = None
+        self.remote_time = 0
+        self.remote_key = None
+        self.closing = False
+        self.queue_active = False
+        self.queue_draft = None
         self.stage = ""
         self.active_mode = ""
         self.live_start = 0
-        self.watch_message = ""
         self.setWindowTitle("循跡  ·  TraceDesk")
-        self.resize(850, min(680, self.screen().availableGeometry().height() - 48))
-        self.setMinimumSize(720, 525)
+        self.resize(910, min(726, self.screen().availableGeometry().height() - 48))
+        self.setMinimumSize(730, 576)
         self.setAcceptDrops(True)
         root = QWidget()
         root.setObjectName("root")
@@ -435,11 +491,27 @@ class Main(QMainWindow):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.projects.setMinimumWidth(125)
+        self.projects.setAccessibleName("工作區資料夾")
         self.projects.currentIndexChanged.connect(self.switched)
-        self.ref = label("", "chip")
-        self.add_button = btn("＋  加入", self.add, "plain")
+        self.branch = Choice()
+        self.branch.setAccessibleName("基準分支")
+        self.branch.setMinimumWidth(112)
+        self.branch.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.branch.activated.connect(self.change_branch)
+        self.ref = label("", "muted")
+        self.ref.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.actual = label("", "mint")
+        self.actual.setMaximumWidth(210)
+        self.remote = label("", "small")
+        self.pending_btn = btn("待核對提交", self.pending_review, "link")
+        self.pending_btn.hide()
+        self.refresh_btn = btn(
+            "重新整理", lambda: self.watch(force=True), "plain", "重新讀取本機基準與遠端狀態"
+        )
         self.config = btn("設定", self.settings, "plain")
-        self.openroot = btn("資料夾", self.open_root, "plain")
+        self.openroot = btn("開啟目錄", self.open_root, "plain", "在檔案總管中開啟工作區")
         self.pages = QStackedWidget()
         self.dash = Dashboard(self)
         self.memory = Memory(self)
@@ -449,8 +521,15 @@ class Main(QMainWindow):
         put(
             body,
             put(
-                row(), (self.projects, 1), self.ref, 6, self.openroot, self.add_button, self.config
+                row(None, 5),
+                (self.projects, 5),
+                label("/", "muted"),
+                (self.branch, 3),
+                self.openroot,
+                self.refresh_btn,
+                self.config,
             ),
+            put(row(None, 11), self.actual, (self.ref, 1), self.remote, self.pending_btn),
             (self.pages, 1),
         )
         self.nav[0].setChecked(True)
@@ -460,6 +539,9 @@ class Main(QMainWindow):
         self.watch_timer = QTimer(self)
         self.watch_timer.timeout.connect(self.watch)
         self.watch_timer.start(20000)
+        self.queue_timer = QTimer(self)
+        self.queue_timer.timeout.connect(self.receive)
+        self.queue_timer.start(1300)
         self.shortcuts = [
             QShortcut(QKeySequence(k), self, activated=fn)
             for k, fn in [
@@ -493,6 +575,7 @@ class Main(QMainWindow):
             self.tray.messageClicked.connect(self.restore)
             self.tray.show()
         self.refresh(self.db.pref("selected"), home=self.db.pref("home", False))
+        QTimer.singleShot(0, self.receive)
         if check_login:
             QTimer.singleShot(0, self.login_check)
 
@@ -530,11 +613,14 @@ class Main(QMainWindow):
         if self.busy or QApplication.activeModalWidget():
             return
         if self.pid is not None:
+            self.save_draft()
             self.suspended = (self.pid, self.rid)
         self.pid = self.rid = None
         recent = self.welcome.recent
         recent.clear()
         for i in range(self.projects.count()):
+            if self.projects.itemData(i) is None:
+                continue
             recent.addItem(self.projects.itemText(i), self.projects.itemData(i))
             recent.setItemData(
                 i,
@@ -543,7 +629,6 @@ class Main(QMainWindow):
             )
         recent.setCurrentIndex(self.projects.currentIndex())
         self.welcome.saved.setVisible(bool(recent.count()))
-        self.welcome.demo.setText("建立新範例" if recent.count() else "試用範例")
         self.db.set_pref("home", True)
         self.show_workspace(False)
         (self.welcome.resume if recent.count() else self.welcome.start).setFocus()
@@ -558,6 +643,7 @@ class Main(QMainWindow):
             self.db.set_pref("home", False)
             self.show_workspace(True)
             self.navigate(0)
+            self.watch()
         else:
             self.refresh(pid)
 
@@ -566,22 +652,26 @@ class Main(QMainWindow):
         self.projects.blockSignals(True)
         self.projects.clear()
         for i, p in enumerate(self.db.projects()):
-            name = p["label"] + "   /   " + p["ref"][:22]
+            name = p["label"]
             self.projects.addItem(name, p["id"])
             self.projects.setItemData(
                 i, p["root"] + "\n" + p["created"], Qt.ItemDataRole.ToolTipRole
             )
+        if self.projects.count():
+            self.projects.addItem("＋  選擇其他資料夾…")
         self.projects.blockSignals(False)
         if home or not self.projects.count():
             self.pid = self.rid = None
             self.projects.blockSignals(True)
-            self.projects.setCurrentIndex(max(0, self.projects.findData(selected)))
+            self.projects.setCurrentIndex(
+                max(0, self.projects.findData(selected)) if selected is not None else 0
+            )
             self.projects.blockSignals(False)
             self.go_home()
             return
         self.show_workspace(True)
         self.db.set_pref("home", False)
-        i = max(0, self.projects.findData(selected))
+        i = max(0, self.projects.findData(selected)) if selected is not None else 0
         if self.projects.currentIndex() == i:
             self.switched()
         else:
@@ -590,26 +680,38 @@ class Main(QMainWindow):
     def switched(self, *_):
         pid = self.projects.currentData()
         if not pid:
+            if self.pid and self.projects.currentIndex() >= 0:
+                self.projects.blockSignals(True)
+                self.projects.setCurrentIndex(self.projects.findData(self.pid))
+                self.projects.blockSignals(False)
+                self.add()
             return
+        self.save_draft()
         self.pid = pid
         self.db.set_pref("selected", pid)
         p = self.db.project(pid)
-        self.projects.setToolTip(p["root"])
-        base = self.db.manifest(p["base"])
-        self.ref.setText("基準  " + (base["rev"] or base["sig"])[:9])
-        self.ref.setToolTip(p["ref"] + "\n" + (base["rev"] or base["sig"]))
-        self.watch_message = ""
+        self.projects.setToolTip(p["root"] + "\nCtrl + O  選擇其他資料夾")
+        self.baseline = None
+        self.remote_key = None
+        self.remote.clear()
+        self.actual.setText("讀取工作區…")
+        self.ref.setText("正在確認比較基準")
+        self.ref.setToolTip("")
+        self.branch.clear()
+        self.branch.addItem(p["ref"])
+        self.branch.setEnabled(False)
+        self.pending_btn.hide()
         d = self.dash
-        self.feedback = []
-        if d.mode.findText(FIX) >= 0:
-            d.mode.removeItem(d.mode.findText(FIX))
         d.mode.setCurrentIndex(0)
         d.mode_changed()
         d.prompt.clear()
+        if pid in self.drafts:
+            text, d.imported, d.original, mode = self.drafts[pid]
+            d.prompt.setPlainText(text)
+            d.mode.setCurrentText(mode)
         d.console.clear()
         self.navigate(0)
-        d.append("專案就緒  ·  " + p["label"], ink=MINT)
-        d.append(f"基準 {p['ref']}  ·  {len(base['files']):,} 個檔案")
+        d.append("工作區就緒  ·  " + p["label"], ink=MINT)
         rows = self.db.runs(pid)
         self.rid = rows[0]["id"] if rows else None
         d.result.setEnabled(bool(rows))
@@ -621,8 +723,19 @@ class Main(QMainWindow):
             )
             d.usage.setText(usage_text(run["result"]))
         else:
-            d.append("選擇「審查變更」檢查現有差異，或用「實作需求」提出修改。", ink=DIM)
+            d.append("可以先盤點差異，或帶入原始需求開始審查。", ink=DIM)
         self.footer()
+        self.watch()
+
+    def save_draft(self):
+        if self.pid:
+            d = self.dash
+            self.drafts[self.pid] = (
+                d.prompt.toPlainText(),
+                d.imported,
+                d.original,
+                d.mode.currentText(),
+            )
 
     def footer(self):
         p = self.db.project(self.pid)
@@ -631,10 +744,8 @@ class Main(QMainWindow):
         text = (
             f"{len(cards)} 筆 AI 記憶   /   "
             + ("已設定測試" if opts["tests"] else "未設定測試")
-            + ("   /   監看提交中" if opts["watch"] else "")
+            + ("   /   記憶自動同步" if opts["auto_memory"] else "")
         )
-        if self.watch_message:
-            text += "   /   " + self.watch_message
         self.dash.footer.setText(text)
         self.dash.footer.setToolTip(text)
         self.dash.more.setText("查看記憶" if self.db.done(p["current"]) else "建立 AI 記憶")
@@ -648,19 +759,17 @@ class Main(QMainWindow):
             )
             if not path:
                 return
+        saved = next(
+            (p for p in self.db.projects() if Path(p["root"]) == Path(path).resolve()), None
+        )
+        if saved:
+            self.refresh(saved["id"])
+            return
         dlg = ProjectDialog(self, self.db, path, previous)
         if dlg.exec():
             self.refresh(dlg.pid)
-            if dlg.learn.isChecked():
+            if dlg.learn.isChecked() and not dlg.snap.rev:
                 self.begin(LEARN, "")
-
-    def demo(self):
-        if self.busy:
-            return
-        self.refresh(create_demo(self.db))
-        self.dash.prompt.setPlainText(DEMO_REQUEST)
-        self.dash.mode.setCurrentText(LOCAL)
-        self.run_new()
 
     def open_root(self):
         path = self.db.project(self.pid)["root"]
@@ -677,18 +786,17 @@ class Main(QMainWindow):
             if confirm(
                 self,
                 "移除專案？",
-                "將刪除此基準下的所有本機快照、記憶與任務紀錄，無法復原。原始專案與檔案備份會保留。",
+                "將刪除此基準下的所有本機快照、記憶與任務紀錄，無法復原。原始專案會保留。",
                 "移除",
             ):
                 self.db.forget(self.pid)
                 self.refresh()
-        elif dlg.action == "baseline":
-            self.add(dlg.p["root"], dlg.p)
         else:
             self.footer()
             if self.pages.currentIndex() == 1:
                 self.memory.load()
             self.dash.append("已更新專案設定。", ink=DIM)
+            self.watch(force=True)
 
     def learn(self):
         if self.busy or not self.pid:
@@ -700,7 +808,7 @@ class Main(QMainWindow):
         if confirm(
             self,
             "建立 AI 記憶？",
-            f"使用 ChatGPT 訂閱分析目前驗收版本尚未讀過的文字區段，這次最多 {p['settings']['batch']} 批。不會改動程式碼。",
+            f"使用 ChatGPT 訂閱分析目前基準尚未讀過的文字區段，這次最多 {p['settings']['batch']} 批。不會改動程式碼。",
             "開始分析",
         ):
             self.begin(LEARN, "")
@@ -715,7 +823,10 @@ class Main(QMainWindow):
         for w in (
             self.projects,
             self.config,
-            self.add_button,
+            self.branch,
+            self.pending_btn,
+            self.refresh_btn,
+            d.import_btn,
             d.mode,
             d.go,
             d.more,
@@ -724,7 +835,7 @@ class Main(QMainWindow):
             self.memory.sync,
         ):
             w.setEnabled(not on)
-        d.prompt.setEnabled(not on and d.mode.currentText() != LOCAL)
+        d.update_prompt_access()
         d.result.setVisible(not on)
         d.pause.setVisible(on and self.control is not None)
         d.halt.setVisible(on and self.control is not None)
@@ -732,6 +843,9 @@ class Main(QMainWindow):
         d.halt.setEnabled(True)
         d.pause.setEnabled(True)
         if not on:
+            self.branch.setEnabled(
+                self.branch.count() > 0 and bool(self.branch.itemData(0)) and not self.watching
+            )
             self.control = None
             d.activity.setRange(0, 1)
             d.activity.setValue(1 if self.rid else 0)
@@ -749,18 +863,68 @@ class Main(QMainWindow):
             self.busy
             or not self.pid
             or self.pages.currentIndex() != 0
+            or not self.dash.go.isEnabled()
             or QApplication.activeModalWidget()
         ):
             return
         mode = self.dash.mode.currentText()
         request = self.dash.prompt.toPlainText().strip() if mode != LOCAL else ""
-        if mode in (BUILD, FIX) and not request:
-            info(self, "請先描述本次需求。")
-            self.dash.prompt.setFocus()
+        if request.startswith(LINK):
+            self.import_link()
+            return
+        if mode == RANGE:
+            self.choose_interval()
             return
         self.begin(mode, request)
 
-    def begin(self, mode, request, rid=None):
+    def import_link(self):
+        if self.busy or not self.pid:
+            return False
+        text = self.dash.prompt.toPlainText().strip()
+        link = text if text.startswith(LINK) else ""
+        if not link:
+            clipboard = QApplication.clipboard().text().strip()
+            if clipboard.startswith(LINK):
+                try:
+                    link = LINK + thread_id(clipboard)
+                except Problem:
+                    pass
+        dlg = ImportDialog(self, link)
+        if not dlg.exec():
+            return False
+        d = self.dash
+        d.imported = dlg.metadata
+        d.original = dlg.request
+        d.prompt.setPlainText(dlg.request)
+        d.update_source()
+        d.prompt.setFocus()
+        return True
+
+    def pending_review(self):
+        if self.baseline and self.baseline.get("pending"):
+            self.choose_interval(self.baseline["pending"])
+
+    def choose_interval(self, pending=None):
+        if self.busy or not self.pid:
+            return
+        p = self.db.project(self.pid)
+        root = Path(p["root"])
+        if not git_root(root):
+            info(self, "此資料夾沒有 Git 提交。請改用工作區審查。")
+            return
+        dlg = IntervalDialog(self, root, pending)
+        if dlg.exec():
+            text = self.dash.prompt.toPlainText().strip()
+            if text.startswith(LINK) and not dlg.local:
+                self.import_link()
+                return
+            self.begin(
+                LOCAL if dlg.local else RANGE,
+                "" if dlg.local else text,
+                initial={"interval": dlg.interval},
+            )
+
+    def begin(self, mode, request, rid=None, initial=None):
         if self.busy:
             return
         try:
@@ -769,9 +933,10 @@ class Main(QMainWindow):
             info(self, e)
             return
         self.active_mode = mode
-        self.rid = rid or self.db.new_run(self.pid, mode, request)
-        if not rid and mode == FIX:
-            self.db.update(self.rid, result={"feedback": self.feedback})
+        params = dict(initial or {})
+        if mode in (RANGE, REVIEW_ONLY) and not rid and self.dash.imported:
+            params["imported"] = self.dash.imported | {"edited": request != self.dash.original}
+        self.rid = rid or self.db.new_run(self.pid, mode, request, params)
         self.control = Control()
         self.navigate(0)
         self.set_busy(True)
@@ -780,7 +945,17 @@ class Main(QMainWindow):
         d.elapsed.setText("00:00")
         d.usage.setText("本機" if mode == LOCAL else "ChatGPT")
         d.set_state("執行中")
-        d.append(f"#{self.rid}  {mode}" + ("  ·  重試" if rid else ""), ink=MINT)
+        d.append(
+            f"#{self.rid}  {mode}"
+            + (
+                "  ·  MCP 交接"
+                if self.queue_active
+                else "  ·  重試"
+                if rid and mode != RESOLVE
+                else ""
+            ),
+            ink=MINT,
+        )
         d.flow.show_steps(stages(mode))
         self.stage = ""
         run_id = self.rid
@@ -795,6 +970,12 @@ class Main(QMainWindow):
 
     def progress(self, kind, msg):
         d = self.dash
+        if kind == "imported" and self.queue_active:
+            text, meta = msg
+            d.original = text
+            d.imported = meta
+            d.prompt.setPlainText(text)
+            d.update_source()
         if kind == "log":
             ink = (
                 MINT
@@ -825,21 +1006,43 @@ class Main(QMainWindow):
         if r.get("rounds"):
             d.flow.mark_round(r["rounds"][-1])
         d.usage.setText(usage_text(r) if self.active_mode != LOCAL else "本機盤點")
-        if state in ("需處理", "待驗收", "待套用"):
+        if state in ("需處理", "待結案", "已過期"):
             d.append("點「查看結果」檢視報告與差異。", ink=GOLD)
+            if state == "需處理" and r.get("rounds") and unresolved(r["rounds"][-1]):
+                d.append("有不同看法？在「查看結果 → 提出反證」選擇一項意見複核。", ink=BLUE)
         if self.active_mode == LEARN and r.get("remaining"):
             d.append(f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。", ink=GOLD)
-        if self.active_mode == LOCAL and self.dash.prompt.toPlainText() == DEMO_REQUEST:
-            d.append("範例已就緒。可先看差異，再切換到「審查變更」。", ink=BLUE)
-        if state in ("已套用", "已驗收") and self.db.project(self.pid)["settings"]["watch"]:
-            if d.prompt.toPlainText().strip() == self.db.run(self.rid)["request"]:
-                d.prompt.clear()
+        if self.queue_active and r.get("imported"):
+            d.append("已保存交接來源與使用者需求，可在報告查看。", ink=DIM)
+        self.restore_draft()
+        self.watch()
         if self.tray and not self.isActiveWindow():
             self.tray.showMessage(
                 "循跡  ·  " + self.active_mode, state, QSystemTrayIcon.MessageIcon.Information, 5000
             )
 
+    def restore_draft(self):
+        if not self.queue_active:
+            return
+        self.queue_active = False
+        d = self.dash
+        text, imported, original, mode = self.queue_draft
+        self.queue_draft = None
+        if text:
+            d.imported = imported
+            d.original = original
+            d.prompt.setPlainText(text)
+            d.mode.blockSignals(True)
+            d.mode.setCurrentText(mode)
+            d.mode.blockSignals(False)
+            d.go.setText(ACTIONS[mode])
+            d.prompt.setPlaceholderText(HINTS[mode])
+            d.import_btn.setVisible(mode != LOCAL)
+            d.update_prompt_access()
+        d.update_source()
+
     def failure(self, msg):
+        self.restore_draft()
         self.set_busy(False)
         self.dash.set_state("失敗")
         self.dash.append(msg, ink=RED)
@@ -899,9 +1102,9 @@ class Main(QMainWindow):
                     self.dash.append(e["message"], e["stamp"][11:19])
             self.rid = rid
             self.active_mode = run["mode"]
-            self.stage = "驗收"
+            self.stage = "整理結果"
             self.set_busy(True)
-            self.dash.set_state("驗收中")
+            self.dash.set_state("結案中")
 
             def accepted(msg):
                 self.db.event(rid, msg)
@@ -909,83 +1112,198 @@ class Main(QMainWindow):
                 self.done(self.db.run(rid)["state"])
 
             Job(self, lambda _: accept(self.db, rid), accepted, self.failure)
+        if action == "dispute":
+            try:
+                submit_dispute(self.db, rid, *dlg.dispute)
+            except Problem as exc:
+                info(self, exc)
+                return
+            self.begin(RESOLVE, run["request"], rid)
         if action == "retry":
-            self.begin(run["mode"], run["request"], rid)
-        if action in ("fix", "review"):
+            self.begin(
+                RESOLVE if run["result"].get("pending") else run["mode"], run["request"], rid
+            )
+        if action == "review_range":
             self.navigate(0)
-            if action == "fix":
-                rd = run["result"].get("rounds", [{}])[-1]
-                self.feedback = [c for c in rd.get("checks", []) if c["verdict"] != "PASS"]
-                if rd.get("test") and rd["test"]["code"]:
-                    self.feedback.append({"test": rd["test"]})
-                if self.dash.mode.findText(FIX) < 0:
-                    self.dash.mode.addItem(FIX)
-                self.dash.mode.setCurrentText(FIX)
-                self.dash.prompt.setPlainText(
-                    run["request"] or "修正報告中指出的問題，保留原有行為與寫法。"
+            self.dash.mode.setCurrentText(RANGE)
+            data = run["result"]["scope"]
+            self.choose_interval(
+                dict(
+                    old=run["parent"],
+                    new=run["target"],
+                    left=data["left"],
+                    right=data["right"],
+                    custom=True,
                 )
-                self.dash.append(
-                    f"已帶入 #{rid} 的 {len(self.feedback)} 項審查或測試結果，請確認修正需求。",
-                    ink=GOLD,
-                )
-            else:
-                self.dash.mode.setCurrentText(REVIEW_ONLY)
+            )
+        if action == "acknowledge":
+            try:
+                self.db.acknowledge(rid)
+            except Problem as exc:
+                info(self, exc)
+                return
+            self.history.load()
+            if self.rid == rid:
+                self.dash.set_state("已核對")
+            self.watch()
+        if action == "review":
+            self.navigate(0)
+            self.dash.mode.setCurrentText(REVIEW_ONLY)
+            if run["request"]:
+                self.dash.imported = run["result"].get("imported")
+                self.dash.original = run["request"]
+                self.dash.prompt.setPlainText(run["request"])
             self.dash.prompt.setFocus()
         if action == "memory":
             self.navigate(1)
 
-    def watch(self):
-        if (
-            self.busy
-            or self.watching
-            or not self.pid
-            or QApplication.activeModalWidget()
-            or self.pages.currentIndex() != 0
-            or self.dash.prompt.toPlainText().strip()
-        ):
+    def change_branch(self, index):
+        if self.busy or self.watching or not self.pid or index < 0:
+            return
+        name = self.branch.itemData(index)
+        if name:
+            self.watch(name, True)
+
+    def watch(self, name=None, force=False):
+        if self.busy or not self.pid or self.closing or QApplication.activeModalWidget():
+            return
+        if self.watching:
             return
         pid = self.pid
-        project = self.db.project(pid)
-        opts = project["settings"]
-        if not opts["watch"]:
-            return
-        if self.rid and self.db.run(self.rid)["state"] in ("待套用", "待驗收"):
-            return
         self.watching = True
+        self.refresh_btn.setEnabled(False)
+        self.branch.setEnabled(False)
+        if name:
+            self.dash.go.setEnabled(False)
+            self.pending_btn.hide()
+            self.ref.setText("正在更新比較基準…")
 
-        def check(_):
-            root = project_root(project)
-            oid = resolve_ref(root, "HEAD")
-            if oid == opts["watch_oid"]:
-                return None
-            verify(
-                capture(root, oid, project["patterns"]), capture(root, patterns=project["patterns"])
-            )
-            return oid
-
-        def ready(oid):
+        def release():
             self.watching = False
-            if (
-                not oid
-                or self.busy
-                or pid != self.pid
-                or QApplication.activeModalWidget()
-                or self.dash.prompt.toPlainText().strip()
-                or not self.db.project(pid)["settings"]["watch"]
-            ):
+            if self.closing:
+                return False
+            self.refresh_btn.setEnabled(not self.busy)
+            self.dash.go.setEnabled(not self.busy)
+            if self.pid != pid:
+                QTimer.singleShot(0, self.watch)
+                return False
+            return True
+
+        def ready(data):
+            if not release():
                 return
-            self.watch_message = ""
-            self.db.configure(pid, {"watch_oid": oid})
-            self.begin(WATCH, "")
-
-        def wait(msg):
-            self.watching = False
-            if pid == self.pid:
-                self.watch_message = "等待乾淨的工作目錄"
+            self.baseline = data
+            self.branch.clear()
+            for ref in data["names"]:
+                self.branch.addItem(ref, ref)
+            if not data["names"]:
+                self.branch.addItem(FIXED)
+            self.branch.setCurrentText(data["ref"])
+            self.branch.setEnabled(bool(data["names"]) and not self.busy)
+            self.branch.setToolTip(
+                "比較用的本機分支，不會切換工作分支。\n" + data["ref"]
+                if data["oid"]
+                else "以加入時的快照為基準"
+            )
+            self.pending_btn.setVisible(bool(data["pending"]))
+            head = data["head"] or "一般資料夾"
+            self.actual.setText("工作區  " + (head if len(head) < 18 else head[:16] + "…"))
+            self.actual.setToolTip("實際工作分支  " + head)
+            title = "基準  " + data["title"]
+            self.ref.setText(title)
+            self.ref.setToolTip(title + "\n" + data["oid"])
+            p = self.db.project(pid)
+            if data["changed"]:
                 self.footer()
-                self.dash.footer.setToolTip(msg)
+                if not self.busy:
+                    self.dash.append(
+                        "基準已同步  ·  " + data["ref"] + "  ·  " + data["title"], ink=MINT
+                    )
+                if self.pages.currentIndex() == 1:
+                    self.memory.load()
+            if data["oid"] and p["settings"]["remote"]:
+                self.check_remote(p, data, force)
+            else:
+                self.remote_key = None
+                self.remote.clear()
+            if not self.busy and not self.closing:
+                QTimer.singleShot(0, self.receive)
 
-        Job(self, check, ready, wait)
+        def fail(msg):
+            if not release():
+                return
+            self.baseline = None
+            self.remote_key = None
+            self.remote.clear()
+            self.pending_btn.hide()
+            self.ref.setText("無法同步  ·  " + msg)
+            self.ref.setToolTip(msg)
+            self.actual.setText("請確認基準")
+            self.branch.clear()
+            self.branch.addItem("請選分支")
+            self.branch.setEnabled(False)
+            root = Path(self.db.project(pid)["root"])
+
+            def populate(names):
+                if self.pid == pid and not self.baseline:
+                    for n in names:
+                        self.branch.addItem(n, n)
+                    self.branch.setEnabled(bool(names) and not self.busy)
+
+            Job(self, lambda _: branches(root), populate, lambda _: None)
+
+        Job(self, lambda _: sync(self.db, pid, name), ready, fail)
+
+    def check_remote(self, p, data, force):
+        key = p["id"], data["ref"], data["oid"]
+        if self.remote_key == key and (
+            self.remote_check == key or (not force and time.monotonic() - self.remote_time < 300)
+        ):
+            return
+        self.remote_key = self.remote_check = key
+        self.remote.setText("查詢遠端…")
+
+        def finish(msg):
+            if self.remote_key == key:
+                self.remote_check = None
+                self.remote_time = time.monotonic()
+                self.remote.setText(msg)
+                self.remote.setToolTip("唯讀檢查 origin/" + key[1] + "，比較仍使用本機分支。")
+
+        Job(
+            self,
+            lambda _: remote_status(Path(p["root"]), key[1], key[2]),
+            finish,
+            lambda _: finish("遠端狀態未知"),
+        )
+
+    def receive(self):
+        if self.busy or self.closing or self.watching or QApplication.activeModalWidget():
+            return
+        receipt = self.db.next_handoff()
+        if receipt:
+            if self.pid != receipt["project"]:
+                self.refresh(receipt["project"])
+            self.queue_active = True
+            d = self.dash
+            self.queue_draft = d.prompt.toPlainText(), d.imported, d.original, d.mode.currentText()
+            d.mode.setCurrentText(REVIEW_ONLY)
+            d.prompt.clear()
+            d.note.setText("MCP 交接  ·  讀取需求與快照")
+            self.begin(REVIEW_ONLY, "", receipt["id"])
+            return
+        if not self.pid or not self.baseline or not self.baseline["oid"]:
+            return
+        p = self.db.project(self.pid)
+        if (
+            p["settings"]["auto_memory"]
+            and self.pages.currentIndex() == 0
+            and not self.dash.prompt.toPlainText().strip()
+            and (record := self.db.branch(self.pid, p["ref"]))
+            and record["learn"]
+            and (previous := self.db.claim_memory(p))
+        ):
+            self.begin(LEARN, "", initial={"incremental": previous})
 
     def compact(self):
         if not self.pid:
@@ -1027,6 +1345,9 @@ class Main(QMainWindow):
             else:
                 self.showMinimized()
             return
+        self.closing = True
+        self.watch_timer.stop()
+        self.queue_timer.stop()
         if any(j.thread.isRunning() for j in self.findChildren(Job)):
             event.ignore()
             QTimer.singleShot(250, self.close)
@@ -1050,7 +1371,7 @@ class Main(QMainWindow):
         content = (
             doc.read_text(encoding="utf-8")
             if doc.is_file()
-            else "加入專案後可建立記憶、執行獨立審查與產生候選修改。"
+            else "加入專案後可比對工作區與基準分支，獨立審查邏輯和寫法。"
         )
         put(
             col(d, 10, 18),

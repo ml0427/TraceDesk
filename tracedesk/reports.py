@@ -1,5 +1,6 @@
 """Human-readable reports are generated from stored facts, never model HTML."""
 
+from .disputes import describe
 from .knowledge import delta_text
 
 
@@ -14,15 +15,44 @@ def report(store, rid):
     run = store.run(rid)
     p = store.project(run["project"])
     r = run["result"]
-    base = store.manifest(p["base"])
+    scope = r.get("scope", {})
+    left = scope.get("left", "舊版快照")
+    right = scope.get("right", "待審查版本")
     out = [
         f"# {p['label']}  /  {run['mode']}  #{rid}",
         "",
         f"狀態：{run['state']}    {run['updated'][:19].replace('T', ' ')}",
-        f"基準：{p['ref']}   {(base['rev'] or base['sig'])[:12]}",
+        f"比對方向  {left}  →  {right}",
         usage_text(r),
         "",
     ]
+    if scope.get("title"):
+        out += ["基準  " + scope["title"]]
+    if scope.get("head"):
+        out += ["工作分支  " + scope["head"]]
+    if scope.get("base"):
+        out += ["起點提交  " + scope["base"]]
+    if scope.get("end"):
+        out += ["終點提交  " + scope["end"]]
+    if scope.get("upstream"):
+        out += ["僅基準分支變更（非工作區改動）  " + "、".join(scope["upstream"])]
+    if scope.get("both"):
+        out += ["雙方都曾修改  " + "、".join(scope["both"])]
+    if scope.get("unrelated"):
+        out += ["無法確認共同祖先，僅能判讀兩端淨差異。"]
+    if r.get("handoff"):
+        out += ["MCP 交接  " + r["handoff"]["stamp"]]
+    if r.get("delivery"):
+        out += ["舊版回報紀錄  " + r["delivery"]]
+    if r.get("imported"):
+        meta = r["imported"]
+        out += [
+            "來源  codex://threads/" + meta["thread"],
+            f"取用 {len(meta['ids'])} 則使用者訊息"
+            + ("（節選）" if meta.get("partial") else "")
+            + ("，已手動編輯" if meta.get("edited") else ""),
+            "",
+        ]
     if run["request"]:
         out += ["## 本次需求", run["request"], ""]
     if r.get("error"):
@@ -36,7 +66,7 @@ def report(store, rid):
             f"快照 {manifest['sig'][:12]}   ·   {len(manifest['files']):,} 個文字檔，排除 {len(manifest['skipped']):,} 個項目。",
         ]
         if "changes" in r:
-            out += ["相對上次驗收的差異：" + str(len(r["changes"])) + " 個檔案。"]
+            out += ["兩端淨差異  " + str(len(r["changes"])) + " 個檔案。"]
         if r.get("proposed"):
             out += ["候選修改：" + "、".join(r["proposed"])]
         out += [""]
@@ -47,9 +77,9 @@ def report(store, rid):
             "",
         ]
     if r.get("rule_changes"):
-        out += ["規範本身有變更，須手動驗收。  " + "、".join(r["rule_changes"]), ""]
+        out += ["規範本身有變更，請人工核對。  " + "、".join(r["rule_changes"]), ""]
     if r.get("missing_pins"):
-        out += ["## 執行前工作目錄缺失的鎖定原文"]
+        out += ["## 待審查版本缺失的鎖定原文"]
         for pin in r["missing_pins"]:
             out += [pin["path"], pin["quote"], ""]
     labels = {"PASS": "通過", "BLOCK": "需修正", "UNCERTAIN": "待確認"}
@@ -63,6 +93,8 @@ def report(store, rid):
                 c["summary"],
                 "",
             ]
+            if c.get("resolved"):
+                out.append("裁決後已解除此批阻擋。" if c.get("cleared") else "此批仍有未解決項目。")
             for f in c["findings"]:
                 out += [
                     f"【{f['level']}】 {f['path']}:{f['line']}",
@@ -71,24 +103,34 @@ def report(store, rid):
                     "建議：" + f["fix"],
                     "",
                 ]
+        if "initial_test" in rd:
+            initial = rd["initial_test"]
+            out += [f"### 裁決前測試    結束碼 {initial['code']}", initial["output"], ""]
         if "test" in rd:
             test = rd["test"]
             if test is None:
-                out += ["測試未設定，只完成靜態審查。", ""]
+                out += [rd.get("test_skipped", "測試未設定，只完成靜態審查。"), ""]
             else:
                 out += [f"### 指定測試    結束碼 {test['code']}", test["output"], ""]
+    if r.get("rulings"):
+        out.append("## 爭議處理紀錄（保留上方原判）")
+        for rule in r["rulings"]:
+            out.extend([describe(rule), ""])
     if "card_count" in r:
         out += [f"已儲存 {r['card_count']} 筆附引文的記憶。"]
     if r.get("remaining"):
         out += [f"本次還有 {r['remaining']} 批未分析，請至「專案記憶」補齊。"]
     if r.get("new_cards"):
-        out += ["## 變更記憶（驗收後生效）"]
+        out += ["## 舊版變更記憶（歷史紀錄）"]
         for c in r["new_cards"]:
             out += [f"- {c['title']}  ·  {c['path']}:{c['line']}", c["detail"], c["quote"], ""]
-    if run["state"] == "待套用":
-        out += ["尚未寫入專案。請確認「候選修改」的內容，再按「套用並驗收」。"]
-    if run["state"] == "待驗收":
-        out += ["只會更新本機專案記憶，不會修改工作目錄。"]
+    if run["state"] in ("待套用", "待驗收") or (not scope and r.get("rounds")):
+        if run["mode"] == "審查變更" and run["state"] == "需處理" and r.get("policy"):
+            out += ["舊版唯讀審查。基準、檔案與規範相符時可繼續複核。"]
+        else:
+            out += ["舊版審查紀錄僅供查閱。可用目前工作區重新審查。"]
+    if run["state"] == "待結案":
+        out += ["結案只會記錄審查結果，不會移動基準或寫入專案。"]
     return "\n".join(out).strip()
 
 

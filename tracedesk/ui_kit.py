@@ -404,6 +404,7 @@ class Timeline(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumWidth(156)
+        self.setMinimumHeight(104)
         self.items = []
         self.index = -1
         self.state = ""
@@ -413,7 +414,7 @@ class Timeline(QWidget):
         self.items = items
         self.index = items.index(current) if current in items else -1
         self.state = state
-        if not current or current in ("讀取快照", "產生修改"):
+        if not current or current == "讀取快照":
             self.marks = {}
         self.update()
 
@@ -421,13 +422,19 @@ class Timeline(QWidget):
         self.marks = {}
         for check in rd.get("checks", []):
             role = "寫法審查" if check["role"] == "鎖定原文" else check["role"]
-            if check["verdict"] != "PASS":
+            if check["verdict"] != "PASS" and not check.get("cleared"):
                 self.marks[role] = "未通過"
             else:
                 self.marks.setdefault(role, "通過")
         if "test" in rd:
             self.marks["執行測試"] = (
-                "未設定" if rd["test"] is None else "未通過" if rd["test"]["code"] else "通過"
+                "略過"
+                if rd.get("test_skipped")
+                else "未設定"
+                if rd["test"] is None
+                else "未通過"
+                if rd["test"]["code"]
+                else "通過"
             )
         self.update()
 
@@ -437,7 +444,7 @@ class Timeline(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         step = min(39, max(20, (self.height() - 24) / max(1, len(self.items) - 1)))
-        done = self.state in ("完成", "已套用", "已驗收")
+        done = self.state in ("完成", "已套用", "已驗收", "已結案", "無差異")
         for i, title in enumerate(self.items):
             y = 12 + i * step
             active = i == self.index and not done
@@ -445,7 +452,7 @@ class Timeline(QWidget):
             color = MINT if passed or active else FAINT
             if active and self.state in ("需處理", "失敗", "中斷", "已停止"):
                 color = RED
-            if active and self.state in ("待套用", "待驗收"):
+            if active and self.state in ("待套用", "待驗收", "待結案", "已過期"):
                 color = GOLD
             mark = self.marks.get(title)
             if mark:
@@ -454,6 +461,8 @@ class Timeline(QWidget):
                 color = MINT if passed else RED if mark == "未通過" else DIM
                 if mark == "未設定":
                     title = "測試未設定"
+                if mark == "略過":
+                    title = "未授權自動測試"
             if i < len(self.items) - 1:
                 p.setPen(QPen(QColor("#386659" if passed else BORDER), 1.4))
                 p.drawLine(QPointF(11, y + 9), QPointF(11, y + step - 9))
@@ -463,7 +472,7 @@ class Timeline(QWidget):
             if passed:
                 p.setPen(QPen(QColor("#122721"), 1.8))
                 p.drawPolyline([QPointF(7, y), QPointF(10, y + 3), QPointF(15, y - 3)])
-            elif mark == "未設定":
+            elif mark in ("未設定", "略過"):
                 p.drawLine(QPointF(8, y), QPointF(14, y))
             elif mark == "未通過":
                 p.drawLine(QPointF(8, y - 3), QPointF(14, y + 3))

@@ -1,4 +1,4 @@
-"""A local, disposable onboarding project, created only when requested."""
+"""A disposable fixture for unit tests and the isolated --self-test only."""
 
 import tempfile
 from pathlib import Path

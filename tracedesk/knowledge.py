@@ -9,7 +9,6 @@ from collections import Counter
 from pathlib import PurePosixPath
 
 from .files import Problem, digest
-from .store import dump
 
 STR = {"type": "string"}
 INT = {"type": "integer"}
@@ -45,7 +44,15 @@ MEMORY = obj(
         )
     )
 )
+READER = obj(
+    goal=STR,
+    change=STR,
+    effects=array(obj(feature=STR, effect=STR)),
+    clarification=STR,
+    concern=STR,
+)
 REVIEW = obj(
+    reader=READER,
     verdict=enum("PASS", "BLOCK", "UNCERTAIN"),
     summary=STR,
     findings=array(
@@ -54,13 +61,11 @@ REVIEW = obj(
             path=STR,
             line=INT,
             issue=STR,
+            action=STR,
             evidence=STR,
             fix=STR,
         )
     ),
-)
-PATCH = obj(
-    summary=STR, edits=array(obj(path=STR, action=enum("replace", "create"), before=STR, after=STR))
 )
 LIMIT = 42000
 GUIDES = {
@@ -360,7 +365,7 @@ def guidance(snap, paths, rules, cards, request, decisions, working=None):
         folders = {PurePosixPath(".")}
     # A new or locally edited rule must remain visible without silently replacing
     # the trusted rule. The application decides when the new version is accepted.
-    for version, source in (("上次驗收", snap), ("工作目錄，尚未驗收", working)):
+    for version, source in (("比較基準", snap), ("本次待審查版本", working)):
         if source is None:
             continue
         lookup = {
@@ -384,13 +389,13 @@ def guidance(snap, paths, rules, cards, request, decisions, working=None):
     if len(text) > 25000:
         raise Problem("適用的規範超過 25,000 字，為免遺漏，請分開處理不同目錄。")
     if cards:
-        text += "\n經驗收版本的 AI 記憶（僅供查證）\n"
+        text += "\n基準的 AI 記憶（僅供查證）\n"
         ordered = sorted(cards, key=lambda c: (c["path"] not in paths, c["title"] not in request))
         text += "\n".join(f"{c['path']}:{c['line']} {c['title']} — {c['detail']}" for c in ordered)[
             :5500
         ]
     if decisions:
-        text += "\n過往已驗收需求（歷史背景）\n" + "\n".join(decisions)[:2200]
+        text += "\n過往審查紀錄（歷史背景）\n" + "\n".join(decisions)[:2200]
     return text
 
 
@@ -458,7 +463,16 @@ def context(snap, ordered, budget, include_tree=True, query=""):
     return "".join(portions)
 
 
-def review_prompt(role, request, guides, diff, paths, old, base):
+READER_GUIDE = """
+reader 是給懂業務、不寫程式的人看的繁體中文報告。用台灣常見說法（例如「資料夾」），從使用者操作或業務情境舉例，避免重複。絕不列程式名稱、檔案路徑、編號、工具、對話或開發術語。
+goal 用一句話說明使用者想達成的目的和不能改變的條件，忽略交接指示、別人貼出的審查意見與過程。沒有明確需求就留空。
+change 用一句話說明本批具體調整的功能。effects 每項以 feature 命名使用者認得的功能，effect 說明何種操作下預期結果有何改變或維持原樣。只列有直接依據的不同項目，最多八項。
+clarification 只在需求特別提出疑慮且本批有充分依據時，用一個生活化例子回答疑慮，否則留空。concern 僅在有疑慮但沒有具體問題可列時說明還缺什麼資料。
+沒有依據時填空字串或空陣列，不推測其他批次，不宣稱整體通過、測試結果或效能提升。審查狀態與驗證結果由循跡另列。
+"""
+
+
+def review_prompt(role, request, guides, diff, paths, old, target):
     focus = (
         "只審查業務邏輯。逐一對照允許變更與原有條件、邊界、錯誤路徑、狀態、呼叫端與測試。指出可重現的行為差異。不要評論風格。"
         if role == "邏輯審查"
@@ -473,22 +487,35 @@ def review_prompt(role, request, guides, diff, paths, old, base):
     room = 110000 - len(guides) - len(diff) - len(request)
     if room < 1200:
         raise Problem("本批差異和規範超出上下文限制。請分開修改或縮小範圍。")
-    extra = context(old, related(old, paths, query), min(23500, int(room * 0.8)), query=query)
-    origin = [n for n in paths if n in base.files and base.files[n] != old.files.get(n)]
-    original = (
-        (
-            "\n最初基準節錄，後續已驗收的變更優先\n"
-            + context(base, origin, min(6000, room // 5), False, query)
+    extra = context(old, related(old, paths, query), min(21000, room // 2), query=query)
+    # Include the current helpers and tests, including unchanged files referenced
+    # by the patch. A diff alone is a poor witness for path/escape semantics.
+    refs = related(target, paths, changed[:1800] + "\n" + request)
+    direct = [
+        p
+        for p in refs
+        if p not in paths
+        and len(PurePosixPath(p).stem) > 3
+        and (
+            PurePosixPath(p).stem in changed
+            or any(PurePosixPath(p).stem in target.files.get(n, "")[:3000] for n in paths[:8])
         )
-        if origin
-        else ""
-    )
+    ]
+    ordered = list(dict.fromkeys([*direct[:8], *refs]))
+    current = context(target, ordered, min(25000, room // 2), False, query)
     return (
         HEADER
         + focus
+        + READER_GUIDE
+        + (
+            "寫法審查不重述功能，reader 除了必要的 concern 外都填空字串或空陣列。"
+            if role == "寫法審查"
+            else ""
+        )
         + """
 請獨立判斷這批差異。summary 寫具體核對過的行為或模式及範圍限制。確定有重大問題為 BLOCK，資料不足以判斷關鍵項目為 UNCERTAIN，否則 PASS。
 每個 finding 的 path 必須是這批差異中實際檔名，line 為正整數；evidence 請指出原始檔案位置、既有寫法或重現條件，fix 提出最小修正。
+每個 finding 的 issue 用白話說明何時發生及對使用者或維護的實際影響，action 寫一句給業務負責人的建議處理方式。技術證據和修正細節只放 evidence 與 fix。
 無問題請回空陣列。如沒有提供需求，不能自行假設重大行為變更已被允許。
 """
         + "\n需求\n"
@@ -496,24 +523,8 @@ def review_prompt(role, request, guides, diff, paths, old, base):
         + guides
         + "\n改動前參考\n"
         + extra
-        + original
+        + "\n待審查版本與相關函式節錄，務必逐字核對轉義、正規表示式與函式實作，缺乏實作時請明示不確定。\n"
+        + current
         + "\n待審查差異\n"
         + diff
-    )
-
-
-def edit_prompt(request, guides, snap, paths, issues, round_no):
-    feedback = "\n需修正的具體問題\n" + dump(issues)[:7500] if issues else ""
-    return (
-        HEADER
-        + """你是本輪實作者。只完成本次需求，優先沿用現有抽象與最小修改。若有審查問題，修正目前候選版本。不得要求執行命令。
-請回傳精確文字編輯。replace 的 before 必須逐字匹配目前版本中一處，含正確縮排及換行，不用省略號，after 是替代文字。按陣列順序套用。
-create 僅允許建立新文字檔，此時 before 留空。禁止刪檔、修改工具設定、審查規則、金鑰。不可改測試來逃避驗證。必要資訊不足就回空 edits 並在 summary 說明。
-"""
-        + f"\n第 {round_no} 輪需求\n"
-        + request
-        + feedback
-        + guides
-        + "\n目前候選程式\n"
-        + context(snap, related(snap, paths, request), 59000, query=request + feedback)
     )

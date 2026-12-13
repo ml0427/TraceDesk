@@ -12,7 +12,12 @@ class ClearsBoth:
     def ask(self, prompt, schema, opts, control, log):
         if "cards" in schema["properties"]:
             return {"cards": []}, {}
-        return {"verdict": "PASS", "summary": "未發現問題", "findings": []}, {}
+        return {
+            "verdict": "PASS",
+            "summary": "未發現問題",
+            "findings": [],
+            "reader": dict(goal="", change="", effects=[], clarification="", concern=""),
+        }, {}
 
 
 @pytest.fixture
@@ -41,9 +46,9 @@ def test_lock_beats_unanimous_review(ctx):
     assert "鎖定原文" in db.history(ctx.pid)[0]["reason"]
     db.configure(ctx.pid, {"pins": []})
     rid = db.new_run(ctx.pid, REVIEW_ONLY, "修改")
-    assert Pipeline(db, rid, client=ClearsBoth()).execute() == "待驗收"
+    assert Pipeline(db, rid, client=ClearsBoth()).execute() == "待結案"
     accept(db, rid)
-    assert db.run(rid)["state"] == "已驗收"
+    assert db.run(rid)["state"] == "已結案"
 
 
 def test_no_ai_local_pin_check(ctx):
@@ -57,7 +62,7 @@ def test_no_ai_local_pin_check(ctx):
 def test_new_pin_invalidates_pending_approval(ctx):
     ctx.f.write_text("total=valid(n)+1\n")
     rid = ctx.db.new_run(ctx.pid, REVIEW_ONLY, "add one")
-    assert Pipeline(ctx.db, rid, client=ClearsBoth()).execute() == "待驗收"
+    assert Pipeline(ctx.db, rid, client=ClearsBoth()).execute() == "待結案"
     ctx.db.configure(ctx.pid, {"pins": [ctx.pin, dict(path="app.py", quote="other")]})
     with pytest.raises(Problem, match="規範"):
         accept(ctx.db, rid)

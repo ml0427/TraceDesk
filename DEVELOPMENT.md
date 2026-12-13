@@ -23,7 +23,7 @@ Remove-Item Env:QT_QPA_PLATFORM
 
 測試集以暫存目錄、獨立 Git 儲存庫和可控的模型回應執行，不使用訂閱。build.py 預設輸出 dist\TraceDesk.exe。只會在建置子程序縮小 PATH 搜尋範圍，避免其他軟體的 ICU DLL 被誤包。若要指定建置暫存及成品位置，可使用 --work 與 --dist。
 
-驗證打包後的原生視窗、範例、記憶、登入及 Git。限驗證用資料夾，測試不會呼叫模型。執行前先確保這個 PowerShell 工作階段沒有其他 TRACEDESK_HOME 設定。
+驗證打包後的原生視窗、本機差異、記憶、登入及 Git。限驗證用資料夾，測試不會呼叫模型。執行前先確保這個 PowerShell 工作階段沒有其他 TRACEDESK_HOME 設定。
 
 ```powershell
 $env:TRACEDESK_HOME = Join-Path $env:TEMP ("TraceDesk-check-" + [guid]::NewGuid().ToString("N"))
@@ -33,17 +33,30 @@ Get-Content "$env:TRACEDESK_HOME\self-test*.txt" -Encoding UTF8
 Remove-Item Env:TRACEDESK_HOME
 ```
 
+## MCP 與隔離測試
+
+正式連接請用「設定 → MCP 交接」。打包後的 TraceDesk.exe --mcp 以標準輸入輸出提供單一 tracedesk_handoff 工具，唯一參數是已加入的 workspace 絕對路徑。對話識別碼從 Codex 放在 params._meta.threadId 的值取得。不要將對話或程式碼塞入工具參數。
+
+開發版也可用 .venv\Scripts\python.exe app.py --mcp。需要測試 Codex 登記和移除時，請在測試子程序中設定獨立的 CODEX_HOME 與 TRACEDESK_HOME，並在 MCP 測試服務明確傳入兩個環境變數。不要把開發版的連接蓋過使用者已安裝的執行檔。MCP 本身不呼叫模型，呼叫工具後由桌面程式處理佇列。
+
+原對話只提供需求，審查與結案結果留在循跡。即使舊設定或舊版佇列記錄含有回報選項，也不得寫入或喚醒來源對話。
+
+驗證交接時可使用一次性的本機工作區與全新的桌面資料目錄。先在工作區沒有差異時呼叫工具，收到編號後立即結束來源程序，確認接收端能獨立完成並接收第二筆。測試有差異的情況時，使用 pytest 內可控制的 Codex.messages、Codex.ask 回應，或確認可使用訂閱後再手動驗證。
+
+用 Git 測試分支時，應核對 HEAD、索引與原始檔案。遠端測試可用本機裸儲存庫，不需要存取網路。app.py --self-test 只在隔離資料夾內建立測試檔案，不會啟動 AI 審查。
+
 ## 模組分工
 
-- app.py 負責啟動、單一執行個體和自我檢查。
-- tracedesk/files.py 從 Git 物件或工作目錄取出正規化的 UTF-8 快照，不 checkout、不暫存變更。
-- tracedesk/store.py 保存 SQLite 快照、去重內容、任務、引用、批次進度及修訂歷史。
-- tracedesk/knowledge.py 處理規範優先順序、內容選取、差異分批、引文驗證、提示詞與結構化輸出格式。
-- tracedesk/bridge.py 清理環境、檢查登入、串流 CLI 事件、處理中止與逾時。
-- tracedesk/engine.py 控制執行順序、快取重試、獨立審查、鎖定原文和驗收。
-- tracedesk/changes.py 只在記憶體產生候選修改，實際套用前重新比對工作目錄並備份。自訂測試執行於文字副本。
-- tracedesk/window.py、dialogs.py、panels.py 和 ui_kit.py 負責視窗、小窗、設定、檔案預覽與報告操作。
-- tracedesk/reports.py、sample.py 負責純文字報告與本機範例。
+- app.py 負責 GUI、單一執行個體、收件與 MCP 標準輸入輸出入口。
+- tracedesk/files.py 與 baseline.py 讀取 Git 物件和工作區文字，追蹤分支、共同祖先及 origin 狀態。
+- tracedesk/store.py 管理 SQLite 快照、分支進度、審查歷史、判定及收件佇列。projects.current 指向基準，branches.anchor 是待核對範圍的起點。工作區結案不改變基準。
+- tracedesk/handoff.py 負責一次性交接、重複收件檢查和 Codex MCP 登記。執行檔會由 Windows 桌面另行啟動，讓來源對話可以直接結束。
+- tracedesk/bridge.py 處理 Codex CLI 登入、模型清單、app-server、獨立審查和中止。threads.py 只讀取使用者文字與來源。
+- tracedesk/knowledge.py 處理規範、資料擷取、差異分批、引文驗證與審查格式。
+- tracedesk/engine.py 管理階段、快取、重試、鎖定原文與結案。disputes.py 處理單項反證、裁決及相關檔案指紋。
+- tracedesk/brief.py 產生白話報告，結論、測試與爭議處理依任務紀錄判定。reports.py 保留技術詳情。舊報告可依需求及審查內容的指紋在 cache 儲存白話說明，不修改原始紀錄。
+- tracedesk/changes.py 核對快照與執行使用者允許的測試。測試使用暫存文字副本。
+- tracedesk/window.py、dialogs.py、panels.py、ui_kit.py 與 reports.py 管理桌面視窗、進度、對話與報告。sample.py 只供測試使用。
 
 ## 隨附元件
 

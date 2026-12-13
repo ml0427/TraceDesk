@@ -8,15 +8,27 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, Qt, QTimer
-from PySide6.QtWidgets import QApplication
-
-from tracedesk.store import Store, app_dir
-from tracedesk.ui_kit import info, theme
-from tracedesk.window import Main
-
 
 def main():
+    if "--mcp" in sys.argv:
+        from tracedesk.handoff import serve
+
+        return serve()
+    if "--receive" in sys.argv:
+        for flag, key in [("--data-dir", "TRACEDESK_HOME"), ("--codex-home", "CODEX_HOME")]:
+            if flag in sys.argv:
+                index = sys.argv.index(flag)
+                if index + 1 >= len(sys.argv) or not Path(sys.argv[index + 1]).is_absolute():
+                    return 2
+                os.environ[key] = sys.argv[index + 1]
+                del sys.argv[index : index + 2]
+    from PySide6.QtCore import QLockFile, Qt, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from tracedesk.store import Store, app_dir
+    from tracedesk.ui_kit import info, theme
+    from tracedesk.window import Main
+
     if os.name == "nt":
         import ctypes
 
@@ -31,6 +43,8 @@ def main():
     lock = QLockFile(str(home / "app.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
+        if "--receive" in sys.argv:
+            return 0
         info(None, "這個資料目錄已在使用。請查看工作列或系統匣的循跡視窗。")
         return 1
 
@@ -72,7 +86,7 @@ def main():
                 assert result["snapshot"] == "完成"
                 assert len(win.db.run(rid)["result"]["changes"]) == 2
                 win.navigate(1)
-                assert win.memory.left.count() >= 4
+                assert len(win.memory.left.entries) >= 4
                 win.home_button.click()
                 assert win.welcome.isVisible() and win.pid is None
                 win.welcome.resume.click()

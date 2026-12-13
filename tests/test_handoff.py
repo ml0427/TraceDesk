@@ -1,0 +1,354 @@
+"""Isolated Codex RPC and MCP protocol tests. No real chat, profile or quota."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tracedesk import handoff
+from tracedesk.engine import Pipeline, accept
+from tracedesk.files import Problem, capture
+from tracedesk.handoff import enqueue, reply, serve
+from tracedesk.reports import report
+from tracedesk.store import Store
+from tracedesk.threads import compose, read_turns, thread_id
+
+THREAD = "12345678-1234-4567-8042-123456789abc"
+
+
+def params(root):
+    return {
+        "name": "tracedesk_handoff",
+        "arguments": {"workspace": str(root)},
+        "_meta": {"threadId": THREAD},
+    }
+
+
+def message(n, text, stamp=None):
+    return dict(
+        type="userMessage",
+        id=str(n),
+        content=[dict(type="text", text=text)],
+        startedAtMs=(stamp or n) * 1000,
+    )
+
+
+def source(tid, cutoff):
+    def rpc(method, args):
+        assert args["threadId"] == tid
+        if method == "thread/read":
+            assert not args["includeTurns"]
+            return {"thread": {"id": tid, "preview": "不應匯入的摘要", "turns": []}}
+        assert method == "thread/turns/list" and args["itemsView"] == "summary"
+        assert args["sortDirection"] == "desc"
+        if args["cursor"] is None:
+            return {
+                "data": [
+                    dict(
+                        id="b",
+                        startedAt=10,
+                        items=[
+                            message(9, "後來的修正"),
+                            dict(
+                                type="agentMessage",
+                                content=[dict(type="text", text="開發者宣稱已完成")],
+                            ),
+                            message(10, "x" * 6600),
+                            message(11, "password=" + "x" * 24),
+                            message(12, "交接後的要求", time.time() + 100),
+                        ],
+                    )
+                ],
+                "nextCursor": "older",
+            }
+        return {
+            "data": [
+                dict(id="a", startedAt=2, items=[message(1, "原本的需求"), message(2, "第二點")])
+            ]
+        }
+
+    return read_turns(rpc, tid, cutoff)
+
+
+@pytest.fixture
+def project(tmp_path):
+    db = Store(tmp_path / "state")
+    root = tmp_path / "專案"
+    root.mkdir()
+    f = root / "app.py"
+    f.write_text("def run(): return 0\n")
+    pid = db.add(root, "測試", "初始快照", "", capture(root), {"auto_memory": False})
+    f.write_text("def run(): return 123\n")
+    return root, db, pid
+
+
+class Client:
+    def __init__(self):
+        self.calls = []
+        self.imports = 0
+        self.sent = []
+
+    def notify_pass(self, tid, text, before_write):
+        before_write()
+        self.sent.append((tid, text))
+
+    def ask(self, prompt, schema, *other):
+        self.calls.append(prompt)
+        return {
+            "verdict": "PASS",
+            "findings": [],
+            "reader": dict(goal="", change="", effects=[], clarification="", concern=""),
+            "summary": "核對完成",
+        }, {}
+
+    def messages(self, tid, cutoff):
+        self.imports += 1
+        return source(tid, cutoff)
+
+
+def test_read_user_only_bounds_and_cutoff():
+    data = source(THREAD, 20)
+    text, meta = compose(data)
+    assert meta["ids"] == ["1", "2", "9"] and meta["partial"]
+    assert meta["turns"] == ["a", "b"]
+    assert all(t not in text for t in ("開發者", "摘要", "password", "交接後", "xxxx"))
+    assert text.index("原本") < text.index("後來")
+    assert "原本" not in compose(data, {"2"})[0]
+    with pytest.raises(Problem):
+        compose(data, set())
+
+
+def test_scope_and_explicit_custom_selection():
+    src = dict(
+        thread=THREAD,
+        messages=[
+            dict(text=f"需求 {i}", stamp=i, id=str(i), turn=str(i)) for i in range(20, 0, -1)
+        ],
+        more=False,
+        omitted=0,
+    )
+    _, meta = compose(src)
+    assert meta["ids"] == [str(i) for i in range(13, 21)]
+    assert compose(src, {"1", "20"})[1]["ids"] == ["1", "20"]
+    for m in src["messages"]:
+        m["text"] = "abc" * 1000
+    assert len(compose(src)[1]["ids"]) == 1
+    with pytest.raises(Problem):
+        compose(src, {"2", "4"})
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "",
+        None,
+        123,
+        "codex://threads/not-an-id",
+        "https://host/" + THREAD,
+        THREAD + "?extra=1",
+        "../" + THREAD,
+    ],
+)
+def test_only_local_thread_links(invalid):
+    with pytest.raises(Problem):
+        thread_id(invalid)
+    assert thread_id("codex://threads/" + THREAD + "/") == THREAD
+
+
+def test_protocol_offers_only_receipt():
+    def ask(name, **args):
+        return reply(dict(jsonrpc="2.0", id=1, method=name, params=args))
+
+    assert (
+        ask("initialize", protocolVersion="2025-06-18")["result"]["protocolVersion"] == "2025-06-18"
+    )
+    assert ask("ping")["result"] == {}
+    tools = ask("tools/list")["result"]["tools"]
+    assert [t["name"] for t in tools] == ["tracedesk_handoff"]
+    assert list(tools[0]["inputSchema"]["properties"]) == ["workspace"]
+    assert ask("results/read")["error"]["code"] == -32601
+    assert reply({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    for bad in (None, [], "", {"method": "bad"}):
+        assert reply(bad)["error"]["code"] == -32600
+    sink = io.BytesIO()
+    stream = io.BytesIO(
+        b"not json\n" + b"x" * 200000 + b'\n{"jsonrpc":"2.0","method":"ping","id":1}\n'
+    )
+    assert serve((stream, sink)) == 0
+    assert len(sink.getvalue().splitlines()) == 3
+
+
+def test_only_registered_and_opted_in_workspaces(project):
+    root, db, pid = project
+    p = params(root)
+    for bad in (
+        p | {"name": "approve"},
+        p | {"_meta": {}},
+        p | {"arguments": p["arguments"] | {"prompt": "fake"}},
+        params(root.parent),
+        params(root / ".."),
+        params("."),
+        params(root / "missing"),
+    ):
+        with pytest.raises(Problem):
+            enqueue(db, bad, lambda _: pytest.fail("woke up"))
+    db.configure(pid, {"handoff": False})
+    with pytest.raises(Problem):
+        enqueue(db, p, lambda _: pytest.fail("woke up"))
+    assert not db.runs(pid)
+
+
+def test_freeze_at_receipt_idempotence_and_launch(project):
+    root, db, pid = project
+    calls = []
+
+    def wake(store):
+        calls.append(store.next_handoff())
+
+    q = dict(method="tools/call", jsonrpc="2.0", id="receipt", params=params(root))
+    response = reply(q, lambda: db, wake)["result"]
+    assert not response["isError"]
+    assert "已交接" in response["content"][0]["text"]
+    assert "沿用" in enqueue(db, params(root), wake)
+    assert len(db.runs(pid)) == 1 and calls[0] == calls[1]
+    rid = calls[0]["id"]
+    assert db.run(rid)["state"] == "排隊中"
+    (root / "app.py").write_text("unrelated_after_handoff")
+    second = enqueue(db, params(root), wake)
+    assert "已交接" in second and db.next_handoff()["id"] == rid
+    client = Client()
+    assert Pipeline(db, rid, client=client).execute() == "已過期"
+    assert len(client.calls) == 2 and client.imports == 1 and not client.sent
+    assert all(
+        "原本的需求" in p
+        and "後來的修正" in p
+        and "交接後的要求" not in p
+        and "return 123" in p
+        and "unrelated_after_handoff" not in p
+        for p in client.calls
+    )
+    assert db.next_handoff()["id"] != rid
+    assert "MCP 交接" in report(db, rid) and THREAD in report(db, rid)
+    with pytest.raises(Problem):
+        accept(db, rid)
+    new = db.next_handoff()["id"]
+    assert Pipeline(db, new, client=client).execute() == "待結案"
+    accept(db, new)
+    assert not db.next_handoff() and db.project(pid)["base"] == db.project(pid)["current"]
+
+
+def test_unavailable_source_never_makes_up_requirements(project):
+    root, db, pid = project
+    enqueue(db, params(root), lambda _: None)
+    rid = db.next_handoff()["id"]
+    client = Client()
+
+    def unavailable(*args):
+        raise Problem("對話暫時不存在")
+
+    client.messages = unavailable
+    assert Pipeline(db, rid, client=client).execute() == "失敗"
+    assert not client.calls
+    assert "對話暫時不存在" in db.run(rid)["result"]["error"]
+    assert Pipeline(db, rid, client=Client()).execute() == "待結案"
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_automatic_test_requires_separate_permission(project, allowed, monkeypatch):
+    root, db, pid = project
+    db.configure(pid, {"tests": "python -V", "handoff_tests": allowed})
+    ran = []
+
+    def run(*args):
+        ran.append(True)
+        return dict(code=0, output="ok")
+
+    monkeypatch.setattr("tracedesk.engine.test_snapshot", run)
+    enqueue(db, params(root), lambda _: None)
+    rid = db.next_handoff()["id"]
+    client = Client()
+    assert Pipeline(db, rid, client=client).execute() == "待結案"
+    assert not client.sent
+    assert bool(ran) == allowed
+    assert ("未允許交接" in report(db, rid)) != allowed
+
+
+def test_real_stdio_process_is_side_effect_free_on_discovery(tmp_path):
+    env = os.environ.copy()
+    env["TRACEDESK_HOME"] = str(tmp_path / "unused")
+    args = [sys.executable, str(Path(__file__).resolve().parents[1] / "app.py"), "--mcp"]
+    lines = [
+        dict(jsonrpc="2.0", id=i, method=m, params={})
+        for i, m in enumerate(["initialize", "tools/list", "ping"])
+    ]
+    data = b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+    out = subprocess.run(args, input=data, env=env, capture_output=True, timeout=20, check=True)
+    replies = [json.loads(line) for line in out.stdout.splitlines()]
+    assert [r["id"] for r in replies] == [0, 1, 2]
+    assert not (tmp_path / "unused").exists()
+
+
+def test_install_refuses_unrelated_entry(monkeypatch):
+    monkeypatch.setattr(handoff, "find_codex", lambda: "fake")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps([dict(name="tracedesk", transport={"type": "http"})]).encode(), b""
+        )
+
+    monkeypatch.setattr(handoff.subprocess, "run", run)
+    for enabled in (True, False):
+        with pytest.raises(Problem, match="同名"):
+            handoff.install(enabled)
+    assert all(cmd[2] == "list" for cmd in calls)
+
+
+@pytest.mark.parametrize("mode", ["handoff", "legacy_handoff", "legacy_import", "legacy_waiting"])
+def test_review_and_conclusion_never_message_origin(project, mode):
+    from tracedesk.engine import REVIEW_ONLY
+
+    root, db, pid = project
+    db.configure(pid, {"silent_report": True})
+    if mode == "legacy_import":
+        text, meta = compose(source(THREAD, 20))
+        rid = db.new_run(pid, REVIEW_ONLY, text, {"imported": meta, "notify_import": True})
+    else:
+        enqueue(db, params(root), lambda _: None)
+        rid = db.next_handoff()["id"]
+        result = db.run(rid)["result"]
+        assert "notify" not in result["handoff"]
+        if mode.startswith("legacy"):
+            result["handoff"]["notify"] = True
+            if mode == "legacy_waiting":
+                result.update(delivery_code="waiting", retry_at=1)
+            db.update(rid, result=result)
+    client = Client()
+    assert Pipeline(db, rid, client=client).execute() == "待結案"
+    assert len(client.calls) == 2 and not client.sent
+    accept(db, rid)
+    run = db.run(rid)
+    assert run["state"] == "已結案" and "delivery" not in run["result"]
+    assert not client.sent and len(client.calls) == 2
+    assert THREAD in report(db, rid)
+    assert not any("靜默回報" in event["message"] for event in db.events(rid))
+
+
+def test_reading_old_report_keeps_audit_trail_without_sending(project):
+    root, db, pid = project
+    enqueue(db, params(root), lambda _: None)
+    rid = db.next_handoff()["id"]
+    client = Client()
+    assert Pipeline(db, rid, client=client).execute() == "待結案"
+    old = db.run(rid)["result"]
+    old["delivery"] = "未能確認送達"
+    db.update(rid, result=old)
+    accept(db, rid)
+    assert "未能確認送達" in report(db, rid)
+    assert not client.sent

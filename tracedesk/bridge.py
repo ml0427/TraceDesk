@@ -38,7 +38,71 @@ def clean_env():
     return out
 
 
+def desktop_codex():
+    """Locate the signed-in user's installed desktop package even outside a Codex terminal."""
+    if os.name != "nt":
+        return []
+    import ctypes as ct
+
+    try:
+        api = ct.WinDLL("kernel32")
+        family = "OpenAI.Codex_2p2nqsd0c76g0"
+        count, length = ct.c_uint32(), ct.c_uint32()
+        query = api.GetPackagesByPackageFamily
+        # First call reports ERROR_INSUFFICIENT_BUFFER and the two required lengths.
+        if query(family, ct.byref(count), None, ct.byref(length), None) != 122:
+            return []
+        names = (ct.c_wchar_p * count.value)()
+        buf = ct.create_unicode_buffer(length.value)
+        if query(family, ct.byref(count), names, ct.byref(length), buf):
+            return []
+        paths = []
+        for name in names[: count.value]:
+            capacity = ct.c_uint32(32768)
+            root = ct.create_unicode_buffer(capacity.value)
+            if api.GetPackagePathByFullName(name, ct.byref(capacity), root) == 0:
+                exe = Path(root.value) / "app" / "resources" / "codex.exe"
+                if exe.is_file():
+                    paths.append(str(exe))
+        return paths
+    except (OSError, AttributeError):
+        return []
+
+
+def cli_version(exe):
+    try:
+        result = subprocess.run(
+            [exe, "--version"],
+            cwd=tempfile.gettempdir(),
+            env=clean_env(),
+            creationflags=HIDDEN,
+            timeout=4,
+            capture_output=True,
+            check=True,
+        )
+        match = re.search(rb"\bcodex-cli\s+(\d+)\.(\d+)\.(\d+)", result.stdout)
+        if match:
+            return tuple(map(int, match.groups()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ()
+
+
 def find_codex():
+    # Compare the normal CLI with the installed app. An older npm CLI may expose
+    # only a compatibility model. Never probe arbitrary later PATH executables.
+    candidates = [path_codex(), *desktop_codex()]
+    choices = list(dict.fromkeys(exe for exe in candidates if exe))
+    if not choices:
+        raise Problem(
+            "找不到 Codex CLI。請先安裝新版 Codex CLI，執行 codex login，再重新開啟循跡。"
+        )
+    if len(choices) == 1:
+        return choices[0]
+    return max(choices, key=cli_version)
+
+
+def path_codex():
     # Prefer a real executable. Do not launch .ps1 / .cmd through a shell.
     if os.name != "nt":
         command = shutil.which("codex")
@@ -71,7 +135,7 @@ def find_codex():
                     exe = next(base.glob(pat), None)
                     if exe:
                         return str(exe.resolve())
-    raise Problem("找不到 Codex CLI。請先安裝新版 Codex CLI，執行 codex login，再重新開啟循跡。")
+    return None
 
 
 def redact(text):
@@ -209,6 +273,38 @@ def validate(value, schema, field="結果"):
     return value
 
 
+MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}")
+
+
+def catalog(rpc):
+    """Only offer the signed-in CLI's visible, selectable models."""
+    models = {}
+    cursor = None
+    seen = set()
+    while True:
+        page = rpc("model/list", {"includeHidden": False, "cursor": cursor, "limit": 100})
+        for item in page["data"]:
+            model = item.get("model") or item.get("id", "")
+            if item.get("hidden") or not MODEL_ID.fullmatch(model):
+                continue
+            efforts = [e["reasoningEffort"] for e in item.get("supportedReasoningEfforts", [])]
+            models[model] = dict(
+                title=item.get("displayName") or model,
+                default=bool(item.get("isDefault")),
+                efforts=efforts,
+                preferred=item.get("defaultReasoningEffort", "medium"),
+            )
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+        if cursor in seen or len(seen) >= 50:
+            raise Problem("模型清單分頁異常。")
+        seen.add(cursor)
+    if not models:
+        raise Problem("Codex CLI 沒有回傳可選模型。")
+    return models
+
+
 class Codex:
     def __init__(self, exe=None):
         self.exe = exe or find_codex()
@@ -235,6 +331,95 @@ class Codex:
                 "只接受 ChatGPT 登入。請先在終端執行 codex login，選擇 ChatGPT 登入後再試。"
             )
         return "ChatGPT 已登入"
+
+    def models(self):
+        return self.server(catalog, "模型清單")
+
+    def messages(self, thread_id, cutoff=None):
+        from .threads import read_turns
+
+        return self.server(lambda rpc: read_turns(rpc, thread_id, cutoff), "對話需求")
+
+    def server(self, operation, label):
+        self.status()
+        args = [
+            self.exe,
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            'forced_login_method="chatgpt"',
+            "-c",
+            'model_provider="openai"',
+            "--disable",
+            "plugins",
+            "--disable",
+            "hooks",
+        ]
+        with tempfile.TemporaryDirectory(prefix="tracedesk-rpc-") as tmp:
+            proc = subprocess.Popen(
+                args,
+                cwd=tmp,
+                env=clean_env(),
+                creationflags=HIDDEN,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            responses = queue.Queue()
+            deadline = time.monotonic() + 15
+            seq = 0
+
+            def read():
+                try:
+                    for line in proc.stdout:
+                        try:
+                            data = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(data, dict) and "id" in data and "method" not in data:
+                            responses.put(data)
+                finally:
+                    responses.put(None)
+
+            def send(msg):
+                proc.stdin.write(json.dumps(msg).encode() + b"\n")
+                proc.stdin.flush()
+
+            def rpc(method, params):
+                nonlocal seq
+                seq += 1
+                send(dict(method=method, params=params, id=seq))
+                while True:
+                    try:
+                        result = responses.get(timeout=max(0, deadline - time.monotonic()))
+                    except queue.Empty:
+                        raise Problem("取得" + label + "逾時。") from None
+                    if result is None:
+                        raise Problem(f"Codex 連線中斷（{method}）。")
+                    if result["id"] == seq:
+                        if "error" in result:
+                            raise Problem(
+                                f"無法取得{label}（{method}），請確認同一帳號、本機對話與 Codex CLI 版本。"
+                            )
+                        return result["result"]
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            try:
+                from . import VERSION
+
+                rpc("initialize", {"clientInfo": {"name": "tracedesk", "version": VERSION}})
+                send({"method": "initialized"})
+                return operation(rpc)
+            finally:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    terminate(proc)
+                reader.join(timeout=1)
+                proc.stdout.close()
 
     def ask(self, prompt, schema, settings, control, log):
         control.boundary()
@@ -288,7 +473,7 @@ class Codex:
                 args += ["-c", key + "=" + json.dumps(val)]
             model = settings["model"].strip()
             if model:
-                if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}", model):
+                if not MODEL_ID.fullmatch(model):
                     raise Problem("模型名稱格式錯誤。")
                 args += ["-m", model]
             args += ["-"]

@@ -156,7 +156,14 @@ def git(root: Path, *args: str, data: bytes | None = None, timeout: int = 45) ->
     if not exe:
         raise Problem("找不到 Git。請安裝 Git for Windows 並重新啟動。")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_OPTIONAL_LOCKS="0",
+        GCM_INTERACTIVE="never",
+        GIT_ALLOW_PROTOCOL="https:ssh:file",
+        GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no",
+    )
     try:
         ret = subprocess.run(
             [
@@ -194,10 +201,10 @@ def resolve_ref(root: Path, ref: str) -> str:
     if not git_root(root):
         raise Problem("不是 Git 根目錄，請使用工作目錄快照。")
     ref = ref.strip()
-    if not ref or ref.startswith("-") or "\0" in ref:
+    if not ref or ref.startswith("-") or "\0" in ref or len(ref) > 1024:
         raise Problem("請選擇有效的 Git 版本。")
     oid = git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
-    if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
         raise Problem("無法解析 Git 版本。")
     return oid
 
@@ -211,7 +218,7 @@ def refs(root: Path) -> list[tuple[str, str]]:
     except Problem:
         git(root, "rev-parse", "--git-dir")
         return []
-    rows.append((f"目前提交  ·  HEAD  ·  {head[:10]}", "HEAD"))
+    rows.append(("目前提交  ·  HEAD", "HEAD"))
     names = git(
         root,
         "for-each-ref",
@@ -225,10 +232,12 @@ def refs(root: Path) -> list[tuple[str, str]]:
         kind = "標籤" if ref.startswith("refs/tags/") else "分支"
         rows.append((kind + "  ·  " + ref.split("/", 2)[-1], ref))
     for line in (
-        git(root, "log", "-80", "--format=%H %s", "HEAD").decode("utf8", "replace").splitlines()
+        git(root, "log", "-80", "--format=%H %cs  ·  %s", head)
+        .decode("utf8", "replace")
+        .splitlines()
     ):
         sha, _, title = line.partition(" ")
-        rows.append((f"提交  ·  {sha[:10]}  ·  {title[:64]}", sha))
+        rows.append((f"提交  ·  {title[:72]}", sha))
     return rows
 
 

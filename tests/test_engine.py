@@ -8,9 +8,18 @@ from types import SimpleNamespace
 import pytest
 
 from tracedesk.bridge import Codex, Control, clean_env, run_process
-from tracedesk.engine import BUILD, FIX, LEARN, LOCAL, REVIEW_ONLY, Pipeline, Problem, accept
+from tracedesk.disputes import DISMISS, RECHECK, RISK, VERDICT, recalled, unresolved
+from tracedesk.engine import (
+    LEARN,
+    LOCAL,
+    REVIEW_ONLY,
+    Pipeline,
+    Problem,
+    accept,
+    submit_dispute,
+)
 from tracedesk.files import Stopped, capture
-from tracedesk.knowledge import MEMORY, PATCH, REVIEW
+from tracedesk.knowledge import REVIEW
 from tracedesk.reports import report
 from tracedesk.store import Store
 
@@ -34,22 +43,24 @@ def card(q="return price - 2"):
     )
 
 
-def proposal(old="1", new="2"):
-    return dict(
-        summary="實作私有說明",
-        edits=[
-            dict(action="replace", path="main.py", before="price - " + old, after="price - " + new)
-        ],
-    )
-
-
 def review(verdict="PASS", findings=None):
-    return dict(summary="本關私有說明", verdict=verdict, findings=findings or [])
+    return dict(
+        summary="本關私有說明",
+        verdict=verdict,
+        reader=dict(goal="", change="", effects=[], clarification="", concern=""),
+        findings=findings or [],
+    )
 
 
 def finding():
     return dict(
-        level="阻擋", path="main.py", line=2, issue="不符", evidence="折扣錯誤", fix="改成 3"
+        level="阻擋",
+        path="main.py",
+        line=2,
+        issue="不符",
+        action="確認折扣金額",
+        evidence="折扣錯誤",
+        fix="改成 3",
     )
 
 
@@ -97,24 +108,23 @@ def test_no_charge_when_no_changes(ctx):
 def test_independent_order_and_no_self_approval(ctx):
     c = ctx
     c.db.configure(c.pid, {"rules": "只調折扣"})
-    f = Fake(proposal(), review(), review(), {"cards": [card(), card("編造的引文")]})
-    run = task(c, BUILD, f)
-    assert run["state"] == "待套用"
-    assert [schema for _, schema in f.calls] == [PATCH, REVIEW, REVIEW, MEMORY]
-    assert "只審查業務邏輯" in f.calls[1][0]
-    assert "只審查既有寫法" in f.calls[2][0]
-    assert "本關私有說明" not in f.calls[2][0] and "實作私有說明" not in f.calls[1][0]
-    assert all("沿用既有方法" in p and "只調折扣" in p for p, _ in f.calls[:3])
-    assert "price - 1" in c.file.read_text()
+    ctx.file.write_bytes(b"def discount(price):\r\n    return price - 2\r\n")
+    content = ctx.file.read_bytes()
+    f = Fake(review(), review())
+    run = task(c, REVIEW_ONLY, f)
+    assert run["state"] == "待結案"
+    assert [schema for _, schema in f.calls] == [REVIEW, REVIEW]
+    assert "只審查業務邏輯" in f.calls[0][0]
+    assert "只審查既有寫法" in f.calls[1][0]
+    assert "本關私有說明" not in f.calls[1][0]
+    assert all("沿用既有方法" in p and "只調折扣" in p for p, _ in f.calls)
     assert c.db.project(c.pid)["current"] == c.base
-    assert len(run["result"]["new_cards"]) == 1
-    assert "候選修改" in report(c.db, run["id"])
+    assert "候選修改" not in report(c.db, run["id"])
     accept(c.db, run["id"])
-    assert "price - 2" in c.file.read_text()
-    assert c.db.run(run["id"])["state"] == "已套用"
-    assert c.db.project(c.pid)["current"] != c.base
-    assert not c.db.cards(c.base)
-    assert c.db.cards(run["target"])[0]["line"] == 2
+    assert c.db.run(run["id"])["state"] == "已結案"
+    assert c.file.read_bytes() == content and not (c.db.folder / "backups").exists()
+    assert c.db.project(c.pid)["current"] == c.base
+    assert not c.db.cards(c.base) and not c.db.cards(run["target"])
     assert c.db.snapshot(c.base).files["main.py"].endswith("price - 1\n")
     with pytest.raises(Problem):
         accept(c.db, run["id"])
@@ -153,42 +163,25 @@ def test_failed_test_does_not_advance(ctx):
     assert ctx.db.project(ctx.pid)["current"] == ctx.base
 
 
-def test_fix_round_rechecks_both_roles(ctx):
-    f = Fake(
-        proposal(),
-        review("BLOCK", [finding()]),
-        review(),
-        proposal("2", "3"),
-        review(),
-        review(),
-        {"cards": []},
-    )
-    run = task(ctx, BUILD, f)
-    assert run["state"] == "待套用"
-    assert len(run["result"]["rounds"]) == 2 and len(f.calls) == 7
-    assert "折扣錯誤" in f.calls[3][0]
-    assert "折扣錯誤" not in f.calls[4][0] and "折扣錯誤" not in f.calls[5][0]
-    assert ctx.db.snapshot(run["target"]).files["main.py"].endswith("price - 3\n")
+@pytest.mark.parametrize("old_mode", ["實作需求", "修正問題", "提交審查"])
+def test_legacy_write_and_watch_modes_are_disabled(ctx, old_mode):
+    before = ctx.file.read_bytes()
+    f = Fake()
+    assert task(ctx, old_mode, f)["state"] == "失敗"
+    assert not f.calls and ctx.file.read_bytes() == before
 
 
-def test_exhausted_fixes_stay_blocked(ctx):
-    ctx.db.configure(ctx.pid, {"fixes": 0})
-    r = task(ctx, BUILD, Fake(proposal(), review("BLOCK"), review()))
-    assert r["state"] == "需處理" and "price - 1" in ctx.file.read_text()
+def test_reviewer_cannot_propose_edits(ctx):
+    ctx.file.write_text("untrusted")
+    evasion = review() | {"edits": [{"action": "create", "path": "extra.py"}]}
+    run = task(ctx, REVIEW_ONLY, Fake(evasion))
+    assert run["state"] == "失敗"
+    assert not (ctx.root / "extra.py").exists()
 
 
-def test_dirty_source_shows_full_requirement_and_correction(ctx):
-    ctx.file.write_text("def discount(price):\n    return price - 9\n")
-    f = Fake(proposal("9", "2"), review(), review(), {"cards": []})
-    run = task(ctx, FIX, f)
-    assert run["state"] == "待套用"
-    for prompt, schema in f.calls[1:3]:
-        assert all("price - " + s in prompt for s in ["1", "9", "2"])
-        assert "補充比較" in prompt
-
-
-def test_stale_working_tree_before_apply(ctx):
-    r = task(ctx, BUILD, Fake(proposal(), review(), review(), {"cards": []}))
+def test_stale_working_tree_before_conclusion(ctx):
+    ctx.file.write_text("first edit")
+    r = task(ctx, REVIEW_ONLY, Fake(review(), review()))
     ctx.file.write_text("someone edited")
     with pytest.raises(Problem, match="工作目錄"):
         accept(ctx.db, r["id"])
@@ -198,20 +191,20 @@ def test_stale_working_tree_before_apply(ctx):
 
 def test_rule_change_forces_new_review(ctx):
     ctx.file.write_text("new")
-    r = task(ctx, REVIEW_ONLY, Fake(review(), review(), {"cards": []}))
-    assert r["state"] == "待驗收"
+    r = task(ctx, REVIEW_ONLY, Fake(review(), review()))
+    assert r["state"] == "待結案"
     ctx.db.configure(ctx.pid, {"rules": "新規定"})
     with pytest.raises(Problem, match="規範"):
         accept(ctx.db, r["id"])
 
 
-def test_auto_accept_only_manual_review_with_tests(ctx):
+def test_legacy_auto_accept_option_cannot_advance_baseline(ctx):
     ctx.db.configure(ctx.pid, {"tests": 'python -c "print(123)"', "autoaccept": True})
     ctx.file.write_text("new")
-    r = task(ctx, REVIEW_ONLY, Fake(review(), review(), {"cards": []}))
-    assert r["state"] == "已驗收" and ctx.db.project(ctx.pid)["current"] == r["target"]
+    r = task(ctx, REVIEW_ONLY, Fake(review(), review()))
+    assert r["state"] == "待結案" and ctx.db.project(ctx.pid)["current"] == ctx.base
     ctx.file.write_text("next")
-    assert task(ctx, REVIEW_ONLY, Fake(review(), review(), {"cards": []}), "")["state"] == "待驗收"
+    assert task(ctx, REVIEW_ONLY, Fake(review(), review()), "")["state"] == "待結案"
 
 
 def test_incomplete_memory_retries_only_missing_work(ctx):
@@ -234,7 +227,7 @@ def test_stale_memory_dropped_and_current_rules_preserved(ctx):
     task(c, LEARN, Fake({"cards": [card("return price - 1")]}))
     assert len(c.db.cards(c.base)) == 1
     c.file.write_text("x=8\n")
-    run = task(c, REVIEW_ONLY, Fake(review(), review(), {"cards": []}))
+    run = task(c, REVIEW_ONLY, Fake(review(), review()))
     accept(c.db, run["id"])
     assert c.db.cards(run["target"]) == []
     assert c.db.cards(c.base)[0]["quote"] == "return price - 1"
@@ -248,14 +241,14 @@ def test_retry_uses_successful_stages(ctx):
     assert run["state"] == "失敗"
     f = Fake(review(), {"cards": []})
     r = task(ctx, REVIEW_ONLY, f, rid=run["id"])
-    assert r["state"] == "待驗收" and len(f.calls) == 2
-    assert r["result"]["calls"] == 3
+    assert r["state"] == "待結案" and len(f.calls) == 1
+    assert r["result"]["calls"] == 2
 
 
 def test_cancel_is_not_pass(ctx):
     control = Control()
     control.stop.set()
-    run = task(ctx, BUILD, Fake(), control=control)
+    run = task(ctx, REVIEW_ONLY, Fake(), control=control)
     assert run["state"] == "已停止"
 
 
@@ -350,12 +343,12 @@ def test_cancel_and_timeout_child_process(tmp_path):
 def test_modified_guide_is_visible_and_never_autoaccepted(ctx):
     ctx.db.configure(ctx.pid, {"tests": 'python -c "print(123)"', "autoaccept": True})
     (ctx.root / "AGENTS.md").write_text("新版規則", encoding="utf8")
-    f = Fake(review(), review(), {"cards": []})
+    f = Fake(review(), review())
     r = task(ctx, REVIEW_ONLY, f)
-    assert r["state"] == "待驗收"
+    assert r["state"] == "待結案"
     assert r["result"]["rule_changes"] == ["AGENTS.md"]
     for prompt, _ in f.calls[:2]:
-        assert "沿用既有方法" in prompt and "新版規則" in prompt and "工作目錄，尚未驗收" in prompt
+        assert "沿用既有方法" in prompt and "新版規則" in prompt and "本次待審查版本" in prompt
 
 
 def test_nested_local_guide_supplied_to_all_roles(ctx):
@@ -363,30 +356,197 @@ def test_nested_local_guide_supplied_to_all_roles(ctx):
     folder.mkdir()
     (folder / "AGENTS.md").write_text("請沿用 nested 模組", encoding="utf8")
     (folder / "file.py").write_text("x=1", encoding="utf8")
-    f = Fake(proposal(), review(), review(), {"cards": []})
-    r = task(ctx, BUILD, f)
-    assert r["state"] == "待套用"
+    f = Fake(review(), review())
+    r = task(ctx, REVIEW_ONLY, f)
+    assert r["state"] == "待結案"
     assert all("請沿用 nested 模組" in prompt for prompt, _ in f.calls[:3])
 
 
 def test_large_rules_stop_without_truncation(ctx):
     (ctx.root / "AGENTS.md").write_text("重要規範" * 10000, encoding="utf8")
     f = Fake()
-    r = task(ctx, BUILD, f)
+    r = task(ctx, REVIEW_ONLY, f)
     assert r["state"] == "失敗" and "規範超過" in r["result"]["error"]
     assert not f.calls
 
 
-def test_retry_does_not_replay_invalid_edits(ctx):
-    bad = task(ctx, BUILD, Fake(proposal("never found", "2")))
+def test_retry_does_not_replay_invalid_review(ctx):
+    ctx.file.write_text("new")
+    bad = task(ctx, REVIEW_ONLY, Fake(review() | dict(summary="")))
     assert bad["state"] == "失敗"
-    second = Fake(proposal(), review(), review(), {"cards": []})
-    run = task(ctx, BUILD, second, rid=bad["id"])
-    assert run["state"] == "待套用"
-    assert len(second.calls) == 4
+    second = Fake(review(), review())
+    assert task(ctx, REVIEW_ONLY, second, rid=bad["id"])["state"] == "待結案"
+    assert len(second.calls) == 2
 
 
 def test_reject_invalid_review_schema(ctx):
-    run = task(ctx, BUILD, Fake(proposal(), {"verdict": "PASS", "summary": "Missing list"}))
+    ctx.file.write_text("new")
+    run = task(ctx, REVIEW_ONLY, Fake({"verdict": "PASS", "summary": "Missing list"}))
     assert run["state"] == "失敗"
     assert ctx.db.project(ctx.pid)["current"] == ctx.base
+
+
+def rejected(c, *findings):
+    c.file.write_text("def discount(price):\n    return price - 2\n", encoding="utf8")
+    fake = Fake(review(), review("BLOCK", list(findings)))
+    r = task(c, REVIEW_ONLY, fake)
+    assert r["state"] == "需處理"
+    return r["id"]
+
+
+def respond(c, rid, action, fake, note="折扣優惠有調整", idx=0):
+    rd = c.db.run(rid)["result"]["rounds"][-1]
+    key = list(unresolved(rd))[idx]
+    submit_dispute(c.db, rid, key, action, note)
+    return Pipeline(c.db, rid, client=fake).execute()
+
+
+def judgment(outcome="確認誤判"):
+    return dict(outcome=outcome, reason="確認候選折扣", path="main.py", quote="return price - 2")
+
+
+def test_recheck_preserves_original_then_accepts_and_recalls(ctx):
+    extra = ctx.root / "pathKey.ts"
+    extra.write_text(r"replace(/\//g, '\\')", encoding="utf8")
+    rid = rejected(ctx, finding())
+    fake = Fake(judgment())
+    note = "請核對 pathKey.ts 的正規化"
+    assert respond(ctx, rid, RECHECK, fake, note) == "待結案"
+    assert [s for _, s in fake.calls] == [VERDICT]
+    assert note in fake.calls[0][0] and extra.read_text() in fake.calls[0][0]
+    assert "折扣錯誤" in fake.calls[0][0]
+    assert "確認誤判" in report(ctx.db, rid)
+    assert not ctx.db.rulings(ctx.pid)
+    r = ctx.db.run(rid)["result"]
+    assert r["rounds"][-1]["checks"][1]["verdict"] == "BLOCK"
+    assert not unresolved(r["rounds"][-1])
+    accept(ctx.db, rid)
+    rules = ctx.db.rulings(ctx.pid)
+    assert note in recalled(rules, capture(ctx.root))
+    (ctx.root / "different.py").write_text("x=1")
+    follow = Fake(review(), review())
+    assert task(ctx, REVIEW_ONLY, follow)["state"] == "待結案"
+    assert note in follow.calls[1][0]
+    extra.write_text("changed")
+    assert not recalled(rules, capture(ctx.root))
+
+
+def test_manual_override_one_issue_only(ctx):
+    rid = rejected(ctx, finding(), finding() | dict(issue="另一項"))
+    assert respond(ctx, rid, DISMISS, Fake()) == "需處理"
+    rd = ctx.db.run(rid)["result"]["rounds"][-1]
+    assert len(unresolved(rd)) == 1
+    assert [f for _, f in unresolved(rd).values()] == [finding() | dict(issue="另一項")]
+    assert respond(ctx, rid, RISK, Fake({"cards": []}), "可容忍的誤差") == "待結案"
+    accept(ctx.db, rid)
+    assert "可容忍的誤差" not in recalled(ctx.db.rulings(ctx.pid), capture(ctx.root))
+    with pytest.raises(Problem):
+        submit_dispute(ctx.db, rid, "1.1.0", RISK, "再次")
+
+
+@pytest.mark.parametrize(
+    "answer", [judgment("原判成立"), judgment("證據不足"), judgment() | dict(quote="missing")]
+)
+def test_recheck_keeps_unresolved(ctx, answer):
+    rid = rejected(ctx, finding())
+    assert respond(ctx, rid, RECHECK, Fake(answer)) == "需處理"
+    assert len(unresolved(ctx.db.run(rid)["result"]["rounds"][-1])) == 1
+    assert respond(ctx, rid, DISMISS, Fake({"cards": []})) == "待結案"
+
+
+def test_recheck_stale_source_and_policy(ctx):
+    rid = rejected(ctx, finding())
+    with pytest.raises(Problem):
+        respond(ctx, rid, RISK, Fake(), "  ")
+    ctx.db.configure(ctx.pid, dict(rules="不同"))
+    with pytest.raises(Problem):
+        respond(ctx, rid, RISK, Fake())
+    ctx.db.configure(ctx.pid, dict(rules=""))
+    ctx.file.write_text("changed")
+    with pytest.raises(Problem, match="過期"):
+        respond(ctx, rid, RISK, Fake())
+    assert not ctx.db.run(rid)["result"].get("rulings")
+
+
+def test_recheck_cannot_waive_pins(ctx):
+    ctx.db.configure(ctx.pid, dict(pins=[dict(path="main.py", quote="price - 1")]))
+    rid = rejected(ctx, finding())
+    assert respond(ctx, rid, RISK, Fake()) == "需處理"
+    assert not unresolved(ctx.db.run(rid)["result"]["rounds"][-1])
+    with pytest.raises(Problem):
+        accept(ctx.db, rid)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_summary_only_and_retest(ctx, monkeypatch, code):
+    ctx.db.configure(ctx.pid, dict(tests="demo", autoaccept=True))
+    ran = []
+
+    def test_once(*args):
+        ran.append(1)
+        return {"code": code, "output": "tested"}
+
+    monkeypatch.setattr("tracedesk.engine.test_snapshot", test_once)
+    rid = rejected(ctx)
+    assert respond(ctx, rid, DISMISS, Fake({"cards": []})) == ("需處理" if code else "待結案")
+    assert len(ran) == 2
+    assert ctx.db.project(ctx.pid)["current"] == ctx.base
+
+
+def test_recheck_resumes_after_stop(ctx):
+    rid = rejected(ctx, finding())
+    assert respond(ctx, rid, RECHECK, Fake(Stopped("停止"))) == "已停止"
+    f = Fake(judgment())
+    assert Pipeline(ctx.db, rid, client=f).execute() == "待結案"
+    assert [schema for _, schema in f.calls] == [VERDICT]
+    before = ctx.file.read_bytes()
+    accept(ctx.db, rid)
+    assert ctx.file.read_bytes() == before
+    assert len(ctx.db.rulings(ctx.pid)) == 1
+
+
+def test_legacy_review_can_be_disputed_only_if_still_exact(ctx):
+    from tracedesk.files import digest
+    from tracedesk.store import dump
+
+    rid = rejected(ctx, finding())
+    r = ctx.db.run(rid)["result"]
+    r.pop("scope")
+    cfg = ctx.db.project(ctx.pid)["settings"]
+    r["policy"] = digest(dump({k: cfg[k] for k in ("rules", "tests", "pins")}))
+    ctx.db.update(rid, result=r)
+    ctx.db.configure(ctx.pid, {"rules": "new"})
+    with pytest.raises(Problem):
+        respond(ctx, rid, DISMISS, Fake())
+    ctx.db.configure(ctx.pid, {"rules": ""})
+    assert respond(ctx, rid, RECHECK, Fake(judgment())) == "待結案"
+    accept(ctx.db, rid)
+    assert ctx.db.project(ctx.pid)["current"] == ctx.base
+
+
+def test_both_reviewers_see_actual_unchanged_path_normalizer(ctx):
+    normalizer = r"export function pathKey(s) {return s.replace(/\//g, '\\').replace(/\\+/g, '\\').replace(/\\$/, '');}"
+    util = ctx.root / "pathKey.ts"
+    util.write_text(normalizer)
+    ctx.file.write_text("import { pathKey } from './pathKey';\nlet key=pathKey(input);\n")
+    ctx.pid = ctx.db.add(ctx.root, "掃描", "初始快照", "", capture(ctx.root))
+    ctx.file.write_text(ctx.file.read_text() + r"const start=key.indexOf('\\');")
+    client = Fake(review(), review())
+    assert task(ctx, REVIEW_ONLY, client)["state"] == "待結案"
+    assert all(normalizer in p and r"key.indexOf('\\')" in p for p, _ in client.calls)
+
+
+def test_previous_imported_requests_never_leak_into_later_reviews(ctx):
+    ctx.file.write_text("x=2")
+    rid = ctx.db.new_run(
+        ctx.pid,
+        REVIEW_ONLY,
+        "earlier imported input",
+        {"imported": {"ids": ["u"], "thread": "abc"}},
+    )
+    assert Pipeline(ctx.db, rid, client=Fake(review(), review())).execute() == "待結案"
+    accept(ctx.db, rid)
+    ctx.file.write_text("x=3")
+    client = Fake(review(), review())
+    assert task(ctx, REVIEW_ONLY, client)["state"] == "待結案"
+    assert all("earlier imported input" not in p for p, _ in client.calls)
