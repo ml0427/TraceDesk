@@ -1,0 +1,25 @@
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# PyInstaller build outputs
+/build/
+/dist/
+/TraceDesk*.exe
+
+# Local configuration and project memory
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+*.log
+Thumbs.db
+Desktop.ini
