@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import VERSION
 from .baseline import FIXED, branches, remote_status, sync
 from .bridge import Codex, Control
 from .dialogs import ImportDialog, IntervalDialog, ProjectDialog, Settings
@@ -81,6 +82,7 @@ from .ui_kit import (
     row,
     view,
 )
+from .update_ui import UpdateController
 
 
 class BranchArt(QWidget):
@@ -180,6 +182,7 @@ class Welcome(QWidget):
                 row(),
                 label("記憶存於本機   /   AI 工作使用 ChatGPT 訂閱", "small"),
                 None,
+                btn("檢查更新  v" + VERSION, owner.updates.manual, "link"),
                 btn("查看使用說明", owner.help, "link"),
             ),
         )
@@ -479,6 +482,7 @@ class Main(QMainWindow):
         self.monitor = None
         put(header, None, self.login, self.mini, self.about)
         self.central = QStackedWidget()
+        self.updates = UpdateController(self)
         self.welcome = Welcome(self)
         self.main = QWidget()
         self.central.addWidget(self.welcome)
@@ -578,6 +582,7 @@ class Main(QMainWindow):
         QTimer.singleShot(0, self.receive)
         if check_login:
             QTimer.singleShot(0, self.login_check)
+            self.updates.schedule()
 
     def login_check(self):
         if not self.login.isEnabled():
@@ -1278,7 +1283,14 @@ class Main(QMainWindow):
         )
 
     def receive(self):
-        if self.busy or self.closing or self.watching or QApplication.activeModalWidget():
+        self.updates.yield_to_handoff()
+        if (
+            self.busy
+            or self.closing
+            or self.watching
+            or QApplication.activeModalWidget()
+            or self.updates.downloading
+        ):
             return
         receipt = self.db.next_handoff()
         if receipt:
@@ -1337,6 +1349,9 @@ class Main(QMainWindow):
                 self.add(path)
 
     def closeEvent(self, event):
+        if self.updates.downloading:
+            event.ignore()
+            return
         if self.busy:
             event.ignore()
             if self.tray:
@@ -1375,7 +1390,12 @@ class Main(QMainWindow):
         )
         put(
             col(d, 10, 18),
-            label("循跡 TraceDesk", "section"),
+            put(
+                row(),
+                label("循跡 TraceDesk  v" + VERSION, "section"),
+                None,
+                btn("檢查更新", lambda: (d.accept(), self.updates.manual()), "link"),
+            ),
             view(content),
             put(
                 row(),

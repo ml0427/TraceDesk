@@ -802,3 +802,72 @@ def test_mcp_settings_reports_real_state_and_changes_only_on_click(qtbot, window
     assert not dlg.handoff_tests.isEnabled()
     dlg.save()
     assert not window.db.project(pid)["settings"]["handoff"]
+
+
+def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
+    from tracedesk import updates
+
+    c = window.updates
+    monkeypatch.setattr(updates, "VERSION", "2.3.0")
+    r = updates.Release("3.4.5", "測試說明", 5, "f" * 64)
+    window.busy = True
+    c.checked(r)
+    assert not c.dialog.isVisible() and c.delay.isActive()
+    window.busy = False
+    c.notify()
+    assert c.dialog.isVisible()
+    assert c.dialog.notes.toPlainText() == "測試說明"
+    c.dialog.later.click()
+    c.checked(r)
+    assert not c.dialog.isVisible()
+    c.manual()
+    assert c.dialog.isVisible()
+    c.dialog.auto.setChecked(False)
+    c.dialog.reject()
+    c.checked(updates.Release("3.5.0", "新版", 5, "f" * 64))
+    assert not c.dialog.isVisible()
+    assert window.db.pref("update_auto") is False
+    assert window.db.pref("update_skipped") == "3.4.5"
+
+
+def test_pending_handoff_defers_automatic_reminder(window, monkeypatch):
+    from tracedesk import updates
+
+    c = window.updates
+    c.checked(updates.Release("98.0.0", "新版", 3, "f" * 64))
+    assert c.dialog.isVisible()
+    monkeypatch.setattr(window.db, "next_handoff", lambda: {"id": 1})
+    c.yield_to_handoff()
+    assert not c.dialog.isVisible() and c.delay.isActive()
+    assert not window.db.pref("update_skipped")
+    c.manual()
+    c.yield_to_handoff()
+    assert c.dialog.isVisible()
+    c.dialog.reject()
+
+
+def test_update_offline_retry_and_guard(window, qtbot, monkeypatch, tmp_path):
+    from tracedesk import updates
+
+    c = window.updates
+
+    def offline():
+        raise OSError("離線")
+
+    monkeypatch.setattr(updates, "latest", offline)
+    c.automatic()
+    qtbot.waitUntil(lambda: not c.checking)
+    assert c.status == "離線" and not c.dialog.isVisible()
+    monkeypatch.setattr(updates, "latest", lambda: updates.Release("98.0.0", "提示", 3, "f" * 64))
+    c.manual()
+    qtbot.waitUntil(lambda: not c.checking)
+    assert c.dialog.notes.toPlainText() == "提示"
+    temp = tmp_path / "test.part"
+    temp.write_bytes(b"abc")
+    window.busy = True
+    try:
+        c.ready(temp)
+        assert not temp.exists() and not window.closing
+    finally:
+        window.busy = False
+        c.dialog.reject()

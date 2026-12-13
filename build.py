@@ -25,6 +25,25 @@ def main():
         os.environ["PATH"] = os.pathsep.join(
             map(str, (Path(sys.executable).parent, Path(sys.base_prefix), win / "System32", win))
         )
+    if os.name != "nt":
+        raise RuntimeError("請在 Windows 建置正式版")
+    csc = win / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    helpers = []
+    for name, source, target in [("MCP", "Mcp", "winexe"), ("Updater", "Updater", "winexe")]:
+        binary = build / f"TraceDesk-{name}.exe"
+        subprocess.run(
+            [
+                str(csc),
+                "/nologo",
+                "/optimize+",
+                "/codepage:65001",
+                f"/target:{target}",
+                f"/out:{binary}",
+                str(HERE / f"native/{source}.cs"),
+            ],
+            check=True,
+        )
+        helpers.extend(["--add-data", str(binary) + os.pathsep + "."])
     from PySide6.QtWidgets import QApplication
 
     from tracedesk.ui_kit import logo
@@ -39,6 +58,13 @@ def main():
         "PyInstaller",
         "--noconfirm",
         "--onefile",
+        *helpers,
+        "--copy-metadata",
+        "cryptography",
+        "--copy-metadata",
+        "cffi",
+        "--copy-metadata",
+        "pycparser",
         "--windowed",
         "--noupx",
         "--name",

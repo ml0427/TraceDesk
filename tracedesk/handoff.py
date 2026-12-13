@@ -45,7 +45,15 @@ def app_command(flag):
 def install(install=True):
     """Only change this app's own stdio entry. Never overwrite an unrelated server."""
     exe = find_codex()
-    cmd = app_command("--mcp")
+    legacy = app_command("--mcp")
+    portable = (
+        getattr(sys, "frozen", False)
+        and os.name == "nt"
+        and Path(sys.executable).name.lower() == "tracedesk.exe"
+    )
+    cmd = (
+        [str(Path(sys.executable).with_name("TraceDesk-MCP.exe")), "--mcp"] if portable else legacy
+    )
 
     def run(*args):
         try:
@@ -69,19 +77,24 @@ def install(install=True):
         if not entry:
             return False
         transport = entry.get("transport", {})
+        previous = portable and Path(transport.get("command", "")) == Path(legacy[0])
         if (
             transport.get("type") != "stdio"
-            or Path(transport.get("command", "")) != Path(cmd[0])
+            or (not previous and Path(transport.get("command", "")) != Path(cmd[0]))
             or transport.get("args", []) != cmd[1:]
         ):
             raise Problem("Codex 已有另一個同名 tracedesk 服務，循跡未變更該設定。")
         if install is not False and not entry.get("enabled", True):
             raise Problem("此服務已停用，請在 Codex 啟用 tracedesk。")
-        return True
+        return "legacy" if previous else True
 
     configured = owned()
     if install is None:
         return configured
+    if install and portable:
+        from .updates import helper
+
+        helper("TraceDesk-MCP.exe")
     if install != configured:
         result = run("add", NAME, "--", *cmd) if install else run("remove", NAME)
         if result.returncode or owned() != install:

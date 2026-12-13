@@ -525,6 +525,11 @@ class Settings(QDialog):
             self.remove_btn.setEnabled(True)
 
         def ready(result):
+            if result == "legacy":
+                finish(
+                    "目前為舊版連接。按「連接 Codex」切換到新版，重新連線後即可在待機時更新循跡。"
+                )
+                return
             enabled = result if on is None else on
             finish(
                 "已連接 Codex。開新對話後可說「交給循跡檢查」。"

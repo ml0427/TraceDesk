@@ -33,9 +33,20 @@ Get-Content "$env:TRACEDESK_HOME\self-test*.txt" -Encoding UTF8
 Remove-Item Env:TRACEDESK_HOME
 ```
 
+## 正式版與更新
+
+建置環境需有 64 位元 Windows、.NET Framework 4.x 的 csc.exe、Python 3.11 和 requirements-dev.txt。build.py 將 native/ 的兩個小程式編譯並嵌入單一 TraceDesk.exe。開發模式不自動檢查。安裝版透過公開的 GitHub Releases 下載，無須 GitHub 登入。
+
+首次建立全新發行管道才用 python release.py --init-key。既有管道不可重新建鑰。發行金鑰平時以 Windows DPAPI CurrentUser 保護於 %LOCALAPPDATA%\TraceDesk-Signing\ed25519.dpapi，與應用程式資料分開。不要提交或公開金鑰。必須使用原帳號與可解密的 Windows 設定檔進行簽署。遺失私鑰時既有版本無法自動信任新金鑰，需另行提供手動換版。
+
+1. 更新 tracedesk/__init__.py 的 VERSION 及正式版說明。執行 ruff check .、ruff format --check .、python -m pytest -q 與 python build.py。隔離測試成品與 MCP。
+2. 執行 python release.py --notes 版本說明.md。自訂輸出目錄可加 --dist。簽署的 latest.json 包含版本、說明、檔案大小與 SHA-256。它的簽章供循跡內部驗證，不代表 Windows Authenticode 憑證。
+3. 確認提交、標籤 vX.Y.Z 與成品版本一致，在 ml0427/TraceDesk 建立草稿 Release，只附 TraceDesk.exe 與 latest.json。下載草稿並核對簽章及實際成品後再發布為 latest。推送 main 不會自動發版。
+4. 不登入 GitHub 讀取 /releases/latest/download/latest.json 並用 tracedesk.updates.parse_manifest 驗證。下載 /releases/download/vX.Y.Z/TraceDesk.exe，核對大小及 SHA-256。測試從舊版升級時使用隔離的 TRACEDESK_HOME、CODEX_HOME 與可寫的暫存目錄，確認重開與資料保留。
+
 ## MCP 與隔離測試
 
-正式連接請用「設定 → MCP 交接」。打包後的 TraceDesk.exe --mcp 以標準輸入輸出提供單一 tracedesk_handoff 工具，唯一參數是已加入的 workspace 絕對路徑。對話識別碼從 Codex 放在 params._meta.threadId 的值取得。不要將對話或程式碼塞入工具參數。
+正式連接請用「設定 → MCP 交接」。TraceDesk-MCP.exe --mcp 持有連線，每收到一行請求就執行一次 TraceDesk.exe --mcp，回覆後結束子程序並釋放主程式檔案。打包後的 TraceDesk.exe --mcp 以標準輸入輸出提供單一 tracedesk_handoff 工具，唯一參數是已加入的 workspace 絕對路徑。對話識別碼從 Codex 放在 params._meta.threadId 的值取得。不要將對話或程式碼塞入工具參數。
 
 開發版也可用 .venv\Scripts\python.exe app.py --mcp。需要測試 Codex 登記和移除時，請在測試子程序中設定獨立的 CODEX_HOME 與 TRACEDESK_HOME，並在 MCP 測試服務明確傳入兩個環境變數。不要把開發版的連接蓋過使用者已安裝的執行檔。MCP 本身不呼叫模型，呼叫工具後由桌面程式處理佇列。
 
