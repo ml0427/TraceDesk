@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS handoffs(
  token TEXT NOT NULL, run INTEGER PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
  received INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS handoff_key ON handoffs(token,received);
+CREATE TABLE IF NOT EXISTS waivers(
+ project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE,
+ branch TEXT NOT NULL, path TEXT NOT NULL, before_hash TEXT NOT NULL,
+ after_hash TEXT NOT NULL, run INTEGER NOT NULL, PRIMARY KEY(project,branch,path));
 PRAGMA user_version=2;
 """
 
@@ -92,6 +96,11 @@ class Store:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            # Upgrade from the visible baseline only. Historical worktrees may
+            # contain local files the user has never agreed to index.
+            db.execute("""UPDATE projects SET settings=json_set(settings,'$.file_index',
+                json((SELECT json_group_array(key) FROM versions v,json_each(v.files)
+                 WHERE v.id=projects.current))) WHERE json_type(settings,'$.file_index') IS NULL""")
 
     @contextmanager
     def connection(self, write=False):
@@ -166,12 +175,14 @@ class Store:
         with self.connection(True) as db:
             return self._save(db, pid, snap)
 
-    def snapshot(self, vid):
+    def snapshot(self, vid, *, paths=None):
         with self.connection() as db:
             row = db.execute("SELECT * FROM versions WHERE id=?", (vid,)).fetchone()
             if not row:
                 raise Problem("找不到版本快照。")
             manifest = json.loads(row["files"])
+            if paths is not None:
+                manifest = {n: h for n, h in manifest.items() if n in paths}
             content = {}
             hashes = list(set(manifest.values()))
             for i in range(0, len(hashes), 500):
@@ -184,7 +195,10 @@ class Store:
             snap = Snapshot(
                 {n: content[h] for n, h in manifest.items()}, json.loads(row["skipped"]), row["rev"]
             )
-            if snap.signature() != row["sig"]:
+            if paths is not None:
+                if any(digest(text) != manifest[n] for n, text in snap.files.items()):
+                    raise Problem("本機版本完整性檢查失敗。")
+            elif snap.signature() != row["sig"]:
                 raise Problem("本機版本完整性檢查失敗。")
             return snap
 
@@ -202,7 +216,14 @@ class Store:
         with self.connection(True) as db:
             pid = db.execute(
                 "INSERT INTO projects(root,label,ref,patterns,settings,created) VALUES(?,?,?,?,?,?)",
-                (str(root), label, ref, patterns, dump(DEFAULTS | (settings or {})), now()),
+                (
+                    str(root),
+                    label,
+                    ref,
+                    patterns,
+                    dump(DEFAULTS | (settings or {}) | {"file_index": sorted(snap.files)}),
+                    now(),
+                ),
             ).lastrowid
             vid = self._save(db, pid, snap)
             db.execute("UPDATE projects SET base=?,current=? WHERE id=?", (vid, vid, pid))
@@ -218,6 +239,8 @@ class Store:
     def project(self, pid):
         row = self.one("SELECT * FROM projects WHERE id=?", pid)
         saved = json.loads(row["settings"])
+        if "file_index" not in saved:
+            saved["file_index"] = sorted(self.manifest(row["current"])["files"])
         row["settings"] = DEFAULTS | saved
         # Old projects with no AI memory may have been deliberately used offline.
         if "auto_memory" not in saved:
@@ -226,11 +249,81 @@ class Store:
             )
         return row
 
-    def configure(self, pid, opts):
+    def _change_patterns(self, db, p, after, patterns):
+        from .baseline import inherited, scoped_snapshot
+        from .files import reason
+
+        pid = p["id"]
+        if db.execute(
+            "SELECT 1 FROM runs WHERE project=? AND state IN ('排隊中','執行中') LIMIT 1", (pid,)
+        ).fetchone():
+            raise Problem("請先等待執行中或排隊中的任務結束，再調整排除規則。")
+        if any(reason(pin["path"], patterns) for pin in after["pins"]):
+            raise Problem("排除規則包含已鎖定原文，請先解除該檔案的鎖定。")
+        # Only an individual unexclude is consent for a previously unseen file.
+        # Removing a directory/glob must leave new descendants pending.
+        old_rules = set(p["patterns"].splitlines())
+        new_rules = set(patterns.splitlines())
+        restored = {
+            name
+            for name, why in self.manifest(p["current"])["skipped"].items()
+            if why == "自訂排除"
+            and not reason(name, patterns)
+            and ("/" + name in old_rules or "!/" + name in new_rules)
+        }
+        after["file_index"] = sorted(set(after["file_index"]) | restored)
+        mapped = {}
+
+        def project_version(vid):
+            if vid in mapped:
+                return mapped[vid]
+            snap = scoped_snapshot(self, p, vid, patterns, set(after["file_index"]))
+            if any(
+                name.rsplit("/", 1)[-1].casefold() in ("agents.md", "agents.override.md")
+                and why == "自訂排除"
+                for name, why in snap.skipped.items()
+            ):
+                raise Problem("排除規則包含 AGENTS.md 或 AGENTS.override.md，請縮小排除範圍。")
+            new = mapped[vid] = self._save(db, pid, snap)
+            if new != vid:
+                cards, done = inherited(self, vid, snap)
+                self._merge_memory(db, new, cards, done)
+            return new
+
+        base = project_version(p["base"])
+        after["scoped_base"] = base
+        fixed = not self.manifest(p["base"])["rev"]
+        if fixed:
+            after["folder_version"] = base
+        current = (
+            base
+            if fixed and not self.manifest(p["current"])["rev"]
+            else project_version(p["current"])
+        )
+        if not json.loads(
+            db.execute("SELECT files FROM versions WHERE id=?", (current,)).fetchone()[0]
+        ):
+            raise Problem("排除後沒有可分析的文字檔，請縮小排除範圍。")
+        for row in db.execute("SELECT * FROM branches WHERE project=?", (pid,)).fetchall():
+            db.execute(
+                "UPDATE branches SET tip=?,anchor=?,learn=0 WHERE project=? AND ref=?",
+                (project_version(row["tip"]), project_version(row["anchor"]), pid, row["ref"]),
+            )
+        after["exclusion_revision"] = p["settings"].get("exclusion_revision", 0) + 1
+        db.execute("UPDATE projects SET patterns=?,current=? WHERE id=?", (patterns, current, pid))
+        db.execute(
+            "INSERT INTO revisions(project,version,reason,stamp) VALUES(?,?,?,?)",
+            (pid, current, "專案排除規則更新\n" + (patterns or "（清空）"), now()),
+        )
+
+    def configure(self, pid, opts, *, patterns=None):
         with self.connection(True) as db:
             row = db.execute("SELECT settings,current FROM projects WHERE id=?", (pid,)).fetchone()
-            before = self.project(pid)["settings"]
+            p = self.project(pid)
+            before = p["settings"]
             after = before | opts
+            if patterns is not None and patterns != p["patterns"]:
+                self._change_patterns(db, p, after, patterns)
             if before["pins"] != after["pins"]:
                 if len(dump(after["pins"])) > 10000:
                     raise Problem("鎖定的原文合計超過 10,000 字。請縮小選取內容。")
@@ -255,6 +348,61 @@ class Store:
                     (pid, row["current"], "手動規範更新\n" + (after["rules"] or "（清空）"), now()),
                 )
             db.execute("UPDATE projects SET settings=? WHERE id=?", (dump(after), pid))
+
+    def decide_index(self, project, selected, dismissed):
+        """Save a user choice and project newly approved paths onto tracked commits."""
+        from .baseline import inherited
+        from .changes import project_root
+        from .files import MAX_FILES, MAX_TOTAL, capture, reason
+
+        pid = project["id"]
+        with self.connection(True) as db:
+            p = self.project(pid)
+            if (p["current"], p["patterns"], p["settings"]) != (
+                project["current"],
+                project["patterns"],
+                project["settings"],
+            ):
+                raise Problem("專案設定已變動，請重新確認新增檔案。")
+            settings = p["settings"]
+            if any(reason(n, p["patterns"]) for n in selected | dismissed):
+                raise Problem("新增檔案與排除規則衝突，請重新確認。")
+            settings["index_dismissed"] = sorted(
+                (set(settings.get("index_dismissed", [])) | dismissed) - selected
+            )
+            selected = selected - set(settings["file_index"])
+            if selected:
+                settings["file_index"] = sorted(set(settings["file_index"]) | selected)
+                remap = {}
+
+                def include(vid):
+                    if vid in remap:
+                        return remap[vid]
+                    m = self.manifest(vid)
+                    if not m["rev"]:
+                        return vid
+                    # Preserve the original bytes of every indexed file. Read only
+                    # the newly selected paths, at this exact immutable commit.
+                    extra = capture(project_root(p), m["rev"], p["patterns"], allowed=selected)
+                    if not extra.files and not selected.intersection(extra.skipped):
+                        remap[vid] = vid
+                        return vid
+                    old = self.snapshot(vid)
+                    snap = Snapshot(old.files | extra.files, old.skipped | extra.skipped, old.rev)
+                    if snap.size > MAX_TOTAL or len(snap.files) > MAX_FILES:
+                        raise Problem("納入後超過 96 MiB 或 30,000 個文字檔，請縮小選取範圍。")
+                    new = remap[vid] = self._save(db, pid, snap)
+                    self._merge_memory(db, new, *inherited(self, vid, snap))
+                    return new
+
+                current = include(p["current"])
+                db.execute("UPDATE projects SET current=? WHERE id=?", (current, pid))
+                for row in db.execute("SELECT * FROM branches WHERE project=?", (pid,)).fetchall():
+                    db.execute(
+                        "UPDATE branches SET tip=?,anchor=? WHERE project=? AND ref=?",
+                        (include(row["tip"]), include(row["anchor"]), pid, row["ref"]),
+                    )
+            db.execute("UPDATE projects SET settings=? WHERE id=?", (dump(settings), pid))
 
     def forget(self, pid):
         with self.connection(True) as db:
@@ -287,6 +435,20 @@ class Store:
             "SELECT id,mode,request,state,created,updated,parent,source,target FROM runs WHERE project=? ORDER BY id DESC",
             pid,
         )
+
+    def delete_run(self, pid, rid):
+        """Remove one report and its history without changing shared snapshots or waivers."""
+        with self.connection(True) as db:
+            row = db.execute(
+                "SELECT state FROM runs WHERE project=? AND id=?", (pid, rid)
+            ).fetchone()
+            if not row:
+                raise Problem("找不到此專案的任務紀錄。")
+            if row["state"] in ("執行中", "排隊中"):
+                raise Problem("執行中或排隊中的任務無法刪除。")
+            db.execute("DELETE FROM revisions WHERE project=? AND run=?", (pid, rid))
+            # Events, cached responses and MCP receipts reference runs with ON DELETE CASCADE.
+            db.execute("DELETE FROM runs WHERE project=? AND id=?", (pid, rid))
 
     def update(self, rid, **kwargs):
         if not set(kwargs) <= {"state", "result", "parent", "source", "target", "request"}:
@@ -354,6 +516,15 @@ class Store:
     def history(self, pid):
         return self.all("SELECT * FROM revisions WHERE project=? ORDER BY id DESC", pid)
 
+    def last_memory(self, pid, vid):
+        rows = self.all(
+            "SELECT state, json_extract(result, '$.remaining') AS remaining FROM runs "
+            "WHERE project=? AND parent=? AND mode='建立記憶' ORDER BY id DESC LIMIT 1",
+            pid,
+            vid,
+        )
+        return rows[0] if rows else None
+
     def done(self, vid):
         found = self.all("SELECT units FROM coverage WHERE version=?", vid)
         return json.loads(found[0]["units"]) if found else []
@@ -374,8 +545,8 @@ class Store:
             vid = self._save(db, pid, snap)
             if (
                 db.execute(
-                    "UPDATE projects SET ref=?,current=? WHERE id=? AND ref=? AND current=?",
-                    (ref, vid, pid, project["ref"], project["current"]),
+                    "UPDATE projects SET ref=?,current=? WHERE id=? AND ref=? AND current=? AND patterns=?",
+                    (ref, vid, pid, project["ref"], project["current"], project["patterns"]),
                 ).rowcount
                 != 1
             ):
@@ -390,25 +561,25 @@ class Store:
                    VALUES(?,?,?,?,?,?)""",
                 (pid, ref, vid, anchor or vid, int(learn), now()),
             )
-            current_cards = db.execute(
-                "SELECT cards FROM knowledge WHERE version=?", (vid,)
-            ).fetchone()
-            existing = json.loads(current_cards[0]) if current_cards else []
-            merged = {dump(c): c for c in cards + existing}
-            current_done = db.execute(
-                "SELECT units FROM coverage WHERE version=?", (vid,)
-            ).fetchone()
-            units = set(done) | (set(json.loads(current_done[0])) if current_done else set())
-            db.execute(
-                "INSERT OR REPLACE INTO knowledge VALUES(?,?)", (vid, dump(list(merged.values())))
-            )
-            db.execute("INSERT OR REPLACE INTO coverage VALUES(?,?)", (vid, dump(sorted(units))))
+            self._merge_memory(db, vid, cards, done)
             if project["current"] != vid or project["ref"] != ref:
                 db.execute(
                     "INSERT INTO revisions(project,version,reason,stamp) VALUES(?,?,?,?)",
-                    (pid, vid, "同步本機分支  " + ref, now()),
+                    (pid, vid, "同步基準分支  " + ref, now()),
                 )
         return vid
+
+    @staticmethod
+    def _merge_memory(db, vid, cards, done):
+        current_cards = db.execute("SELECT cards FROM knowledge WHERE version=?", (vid,)).fetchone()
+        existing = json.loads(current_cards[0]) if current_cards else []
+        merged = {dump(c): c for c in cards + existing}
+        current_done = db.execute("SELECT units FROM coverage WHERE version=?", (vid,)).fetchone()
+        units = set(done) | (set(json.loads(current_done[0])) if current_done else set())
+        db.execute(
+            "INSERT OR REPLACE INTO knowledge VALUES(?,?)", (vid, dump(list(merged.values())))
+        )
+        db.execute("INSERT OR REPLACE INTO coverage VALUES(?,?)", (vid, dump(sorted(units))))
 
     def claim_memory(self, project):
         """Return zero if idle, -1 for initial coverage, otherwise the prior tip."""
@@ -484,10 +655,15 @@ class Store:
             ).fetchone()
             if previous:
                 return previous[0], False
-            row = db.execute("SELECT ref,settings FROM projects WHERE id=?", (pid,)).fetchone()
+            row = db.execute(
+                "SELECT ref,settings,patterns FROM projects WHERE id=?", (pid,)
+            ).fetchone()
             if (
                 not row
                 or row["ref"] != project["ref"]
+                or row["patterns"] != project["patterns"]
+                or json.loads(row["settings"]).get("file_index")
+                != project["settings"]["file_index"]
                 or not json.loads(row["settings"]).get("handoff", True)
             ):
                 raise Problem("專案設定已變更，請重新交接。")

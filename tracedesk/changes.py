@@ -26,9 +26,13 @@ def project_root(p):
     return root
 
 
+class StaleReview(Problem):
+    """The user may start a new review without changing the old result."""
+
+
 def verify(snap, other):
     if snap.signature() != other.signature() or snap.skipped != other.skipped:
-        raise Problem("工作目錄已變動，這份結果已過期。沒有覆蓋檔案，請重新審查。")
+        raise StaleReview("工作目錄已變動，這份結果已過期。沒有覆蓋檔案，請重新審查。")
 
 
 def parse_tests(command):

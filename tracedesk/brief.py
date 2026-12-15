@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass, field
 
 from .bridge import Codex, Control, validate
-from .disputes import DISMISS, RISK, ROLES, unresolved
+from .display_order import path_key
+from .disputes import DISMISS, FIX, REMEMBER, RISK, ROLES, SKIP, unresolved
 from .files import SECRET, Problem, digest
 from .knowledge import HEADER, READER, READER_GUIDE
 from .store import dump
@@ -116,6 +117,8 @@ def verification(rd):
 
 def headline(run, rd):
     state, mode, r = run["state"], run["mode"], run["result"]
+    if state == "已略過":
+        return "所有變更都符合已記住的略過條件，本次未進行 AI 審查。"
     if state == "無差異":
         return "這次比較的內容沒有差異，沒有進行功能審查。"
     if state == "已過期":
@@ -132,6 +135,8 @@ def headline(run, rd):
         return f"目前已整理 {r.get('card_count', 0)} 筆專案記憶。"
     if mode == "盤點差異":
         return f"共有 {len(r.get('changes', []))} 個檔案不同。本次只比較內容，尚未檢查功能。"
+    if state == "單項複核完成":
+        return "原審查意見已處理完畢。各項結果只適用於複核當時的版本，未重新審查整份工作區。"
     if state == "需處理":
         return "審查尚未通過，請先處理下列事項。"
     if state not in ("待結案", "已結案", "已驗收", "已套用") or not rd.get("ok"):
@@ -140,6 +145,10 @@ def headline(run, rd):
         return "已同意保留部分風險，這些問題仍可能發生。"
     if r.get("rule_changes"):
         return "檢查已完成，專案規範的調整需要人工確認。"
+    if any(rule["outcome"] in (SKIP, REMEMBER) for rule in r.get("rulings", [])):
+        return "已依你的決定略過部分意見，詳見「特別確認」。"
+    if r.get("ignored_changes"):
+        return "已審查其餘變更，下列略過的檔案未經 AI 審查。"
     if r.get("rulings"):
         return "先前的疑慮已處理，目前沒有待修正的問題。"
     if rd.get("test") is None:
@@ -153,6 +162,8 @@ def business_report(store, rid):
     scope = r.get("scope", {})
     project = store.project(run["project"])["label"]
     meta = [run["state"], run["updated"][:16].replace("T", " ").replace("-", "/")]
+    if prior := r.get("prior_review"):
+        meta.append(f"重新審查 #{prior['id']}")
     if scope.get("kind") == "range":
         start, end = version(scope["left"]), version(scope["right"])
         if start and end and start != end:
@@ -164,6 +175,16 @@ def business_report(store, rid):
     brief = Brief(
         project + "｜" + headings.get(mode, "審查報告"), "  ·  ".join(meta), headline(run, rd)
     )
+    outstanding = unresolved(rd)
+    latest = {rule["key"]: rule for rule in r.get("rulings", []) if rule.get("action") == FIX}
+    if latest:
+        rows = []
+        for i, rule in enumerate(latest.values(), 1):
+            issue = plain(rule["issue"]) or "原問題請見技術詳情。"
+            reason = plain(rule["reason"]) or "複核依據請見技術詳情。"
+            rows.append((f"{i}　{rule['outcome']}", f"{issue}　{reason}"))
+        brief.add(f"單項複核結果　·　剩餘 {len(outstanding)} 項意見待處理", rows)
+    brief.add("已略過 AI 審查的檔案", sorted(r.get("ignored_changes", []), key=path_key))
     attention = []
     if r.get("rule_changes"):
         attention.append("專案規範也有修改，請確認這是預期的調整。")
@@ -177,6 +198,7 @@ def business_report(store, rid):
         attention.append("仍有內容尚未整理，可到「專案記憶」繼續補齊。")
     brief.add("需要確認", attention)
     checks = rd.get("checks", [])
+    brief.add("上次問題的核對結果", (plain(c["summary"]) for c in checks if c.get("revisited")))
     if not checks or mode in headings:
         return brief
 
@@ -189,7 +211,7 @@ def business_report(store, rid):
             brief.can_summarize = True
 
     issues, suggestions = [], []
-    for c, f in unresolved(rd).values():
+    for c, f in outstanding.values():
         issue = plain(f["issue"]) if f["path"] else plain(c.get("reader", {}).get("concern", ""))
         if not issue:
             issue = (
@@ -198,7 +220,9 @@ def business_report(store, rid):
         action = plain(f.get("action", "")) or "請查看技術詳情。"
         issues.append(issue + " " + action)
     if rd.get("test") and rd["test"]["code"] != 0:
-        issues.append("指定的測試沒有通過，請先確認失敗原因，再重新檢查。")
+        issues.append(
+            ("原審查" if latest else "") + "指定的測試沒有通過，請先確認失敗原因，再重新檢查。"
+        )
     for c in checks:
         for f in c["findings"]:
             if f["level"] == "建議":
@@ -219,7 +243,11 @@ def business_report(store, rid):
     clarifications = [plain(b["clarification"]) for b in readers]
     for rule in r.get("rulings", []):
         outcome = rule["outcome"]
-        if outcome in (DISMISS, RISK, "確認誤判"):
+        if outcome in (SKIP, REMEMBER):
+            clarifications.append(
+                outcome + "　" + (plain(rule.get("issue", "")) or "請見技術詳情。")
+            )
+        elif outcome in (DISMISS, RISK, "確認誤判"):
             label = {RISK: "已接受風險", DISMISS: "人工判定為誤判", "確認誤判": "複核確認為誤判"}[
                 outcome
             ]
@@ -232,5 +260,5 @@ def business_report(store, rid):
         for t in goals + [b["change"] for b in readers] + [run["request"]]
     ):
         rows.append(("效能改善幅度", "本次審查未另行量測"))
-    brief.add("驗證狀況", rows)
+    brief.add("原審查的驗證狀況（單項複核未重跑測試）" if latest else "驗證狀況", rows)
     return brief

@@ -1,0 +1,218 @@
+"""Resolve the original batch and show full referenced methods before excerpts."""
+
+import re
+from html import unescape
+from pathlib import PurePosixPath
+
+from .knowledge import context, delta_text, diff_chunks, order, symbols
+from .method_context import definitions, enclosing_names, method_names
+
+MAX_REFERENCES = 10
+
+
+def batch_paths(check, old, new):
+    if "paths" in check:
+        return check["paths"]
+    # Older reports stored only the one-based position in the diff stream.
+    for i, (paths, _) in enumerate(diff_chunks(old, new), 1):
+        if i == check["part"]:
+            return paths
+    return []
+
+
+def referenced(paths, query):
+    query = unescape(query)
+    words = set(re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", query))
+    for path in paths:
+        name = PurePosixPath(path)
+        # A bare identifier is useful for a class, but e.g. "application"
+        # in a MIME type must not implicitly select application.yml.
+        if name.name in query and re.search(
+            r"(?<![A-Za-z0-9_$.-])" + re.escape(name.name) + r"(?![A-Za-z0-9_$.-])", query
+        ):
+            yield path
+        elif (
+            len(name.stem) >= 4
+            and name.stem in words
+            and name.stem[0].isupper()
+            and name.suffix.lower() in {".java", ".kt", ".cs", ".ts", ".tsx", ".vue"}
+        ):
+            yield path
+
+
+def defining_paths(snap, names):
+    if not names:
+        return set()
+    return {
+        path
+        for path, text in snap.files.items()
+        if path.lower().endswith(".java")
+        and any(n in text for n in names)
+        and definitions(text, names)
+    }
+
+
+def with_changed_methods(query, old, current, paths):
+    """A new helper can be the subject of a summary without being named in it."""
+    changed = {}
+    for path in paths:
+        if path.endswith(".java") and old.files.get(path) != current.files.get(path):
+            patch = delta_text(old, current, path, context=0)
+            for name in re.findall(
+                r"(?m)^\+[ \t]*(?:public|private|protected)\s+[^\n=(]*?\s+([\w$]+)\s*\(", patch
+            ):
+                changed[name] = None
+    return query + "\n" + " ".join(name + "()" for name in list(changed)[:24])
+
+
+def _window(text, offset, limit):
+    """Keep the target even when a single hunk or line is larger than the budget."""
+    if len(text) <= limit:
+        return text
+    start = max(0, min(offset - limit // 3, len(text) - limit))
+    return (
+        ("…［前略］\n" if start else "")
+        + text[start : start + limit]
+        + ("\n…［後略］" if start + limit < len(text) else "")
+    )
+
+
+def finding_diff(old, new, finding, *, label="原問題檔案差異", limit=5500):
+    """Use the frozen comparison, centering a long patch on the reported target line."""
+    path = finding["path"]
+    if not path:
+        return ""
+    patch = delta_text(old, new, path)
+    if not patch:
+        return ""
+    pos = 0
+    best = float("inf")
+    offset = 0
+    line = 0
+    for row in patch.splitlines(keepends=True):
+        if match := re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", row):
+            line = int(match[1])
+        elif row.startswith((" ", "+", "-")) and pos and line:
+            distance = abs(line - finding["line"])
+            if distance < best:
+                offset, best = pos, distance
+            if not row.startswith("-"):
+                line += 1
+        pos += len(row)
+    return f"\n{label}  {path}\n" + _window(patch, offset, limit)
+
+
+def focus_names(snap, finding):
+    """Use source identifiers, independent of how the user phrased the dispute."""
+    path, line = finding["path"], finding["line"]
+    if not path:
+        return []
+    text = snap.files.get(path, "")
+    if path.lower().endswith(".java"):
+        names = enclosing_names(text, line)
+    else:
+        names = [name for name, start in symbols(path, text) if 0 <= line - start <= 30][-1:]
+    stem = PurePosixPath(path).stem
+    if re.fullmatch(r"[^\W\d][\w$]{2,}", stem):
+        names.append(stem)
+    return list(dict.fromkeys(names))
+
+
+def reference_hits(old, snap, finding):
+    """Lexical matches in the supplied snapshot only, not proof of runtime calls."""
+    path = finding["path"]
+    names = list(dict.fromkeys(focus_names(snap, finding) + focus_names(old, finding)))
+    if not names:
+        return "", []
+    others = [p for p in snap.files if p != path]
+    tests = {p for p in others if order(p)[0] == 3}
+    summary = [
+        f"在主檔以外 {len(others)} 個檔案的全文搜尋識別字，其中 {len(tests)} 個依路徑歸為測試。"
+        "呼叫形式只比對名稱後接左括號或 ::new。命中可能包含註解、匯入、宣告或同名項目，"
+        "請核對實際用法。未命中不涵蓋動態呼叫或範圍外檔案。"
+    ]
+    hits = {}
+    # A minified source can have thousands of declarations on a single line.
+    for name in names[:6]:
+        if len(name) > 200:
+            continue
+        word = r"(?<![\w$])" + re.escape(name) + r"(?![\w$])"
+        token = re.compile(word)
+        call = re.compile(word + r"\s*(?:\(|::\s*new\b)")
+        count = test_count = calls = 0
+        for p in others:
+            text = snap.files[p]
+            if name not in text or not (match := token.search(text)):
+                continue
+            count += 1
+            test_count += p in tests
+            direct = call.search(text)
+            calls += direct is not None
+            if p not in hits or (direct and not hits[p][0]):
+                hits[p] = (bool(direct), (direct or match).start())
+        summary.append(
+            f"{name}  命中 {count} 個檔案，其中測試 {test_count} 個。含呼叫形式 {calls} 個檔案。"
+        )
+    paths = sorted(hits, key=lambda p: (not hits[p][0], p not in tests, p))[:MAX_REFERENCES]
+    if paths:
+        summary.append("以下為部分原文，優先列出呼叫形式與測試。")
+    examples = []
+    for p in paths:
+        text, offset = snap.files[p], hits[p][1]
+        line = text.count("\n", 0, offset) + 1
+        examples.append(f"{p} 第 {line} 行附近\n" + _window(text, offset, 320))
+    return "\n".join(summary) + "\n" + "\n".join(examples)[:3800], paths
+
+
+def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
+    """Keep complete definitions in scope even when ordinary excerpts miss them."""
+    paths = [p for p in ordered if p in snap.files]
+    chunks = []
+    left = budget
+    names = method_names(query)
+    if finding and (main := finding["path"]) in paths:
+        text = snap.files[main]
+        title = f"\n--- {main} ---\n"
+        if len(text) + len(title) <= min(left, 20000):
+            piece = title + text
+            paths.remove(main)
+        else:
+            line = max(1, finding["line"])
+            offset = sum(len(s) for s in text.splitlines(keepends=True)[: line - 1])
+            piece = (
+                title + f"原問題第 {line} 行附近（行號可能移動）\n" + _window(text, offset, 4200)
+            )
+            names = focus_names(snap, finding) + names
+        chunks.append(piece)
+        left -= len(piece)
+    if not names or not any(p.lower().endswith(".java") for p in paths):
+        return "".join(chunks) + context(snap, paths, left, False, query)
+    for p in paths:
+        if not p.lower().endswith(".java"):
+            continue
+        source = snap.files[p]
+        methods = definitions(source, names)
+        if not methods:
+            continue
+        other = definitions(compare.files.get(p, ""), names) if compare is not None else {}
+        for name in dict.fromkeys(names):
+            if name not in methods:
+                continue
+            blocks = methods[name]
+            body = "\n".join(blocks)
+            if other.get(name) == blocks:
+                body = "方法實作與最新工作區逐字相同，見最新工作區原文。"
+            piece = f"\n--- {p} · {name} ---\n{body}\n"
+            if len(piece) <= left - 1000:
+                chunks.append(piece)
+                left -= len(piece)
+    # Share the rest between the actual batch files. A long first file must
+    # not crowd out a controller or a second service.
+    for i, path in enumerate(paths):
+        if left < 400:
+            break
+        portion = max(400, left // (len(paths) - i))
+        piece = context(snap, [path], portion, False, query)
+        chunks.append(piece)
+        left -= len(piece)
+    return "".join(chunks)

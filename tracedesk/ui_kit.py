@@ -240,8 +240,10 @@ def line():
     return w
 
 
-def view(text="", code=False):
+def view(text="", code=False, *, wrap=True):
     w = QPlainTextEdit()
+    if not wrap:
+        w.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
     w.setReadOnly(True)
     if code:
         w.setObjectName("code")
@@ -444,7 +446,15 @@ class Timeline(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         step = min(39, max(20, (self.height() - 24) / max(1, len(self.items) - 1)))
-        done = self.state in ("完成", "已套用", "已驗收", "已結案", "無差異")
+        done = self.state in (
+            "完成",
+            "已套用",
+            "已驗收",
+            "已結案",
+            "無差異",
+            "已略過",
+            "單項複核完成",
+        )
         for i, title in enumerate(self.items):
             y = 12 + i * step
             active = i == self.index and not done

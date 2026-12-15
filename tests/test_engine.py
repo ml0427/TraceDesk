@@ -356,6 +356,7 @@ def test_nested_local_guide_supplied_to_all_roles(ctx):
     folder.mkdir()
     (folder / "AGENTS.md").write_text("請沿用 nested 模組", encoding="utf8")
     (folder / "file.py").write_text("x=1", encoding="utf8")
+    ctx.db.decide_index(ctx.db.project(ctx.pid), {"nested/AGENTS.md", "nested/file.py"}, set())
     f = Fake(review(), review())
     r = task(ctx, REVIEW_ONLY, f)
     assert r["state"] == "待結案"
@@ -405,8 +406,191 @@ def judgment(outcome="確認誤判"):
     return dict(outcome=outcome, reason="確認候選折扣", path="main.py", quote="return price - 2")
 
 
+def test_single_review_preserves_twelve_other_findings(ctx, monkeypatch):
+    from tracedesk.disputes import FIX
+    from tracedesk.single_review import FIX_RESULT
+
+    (ctx.root / "other.py").write_text("unrelated_private_code")
+    ctx.db.decide_index(ctx.db.project(ctx.pid), {"other.py"}, set())
+    rid = rejected(ctx, *(finding() | {"issue": f"problem_{i:02d}"} for i in range(13)))
+    old = ctx.db.run(rid)
+    original = old["result"]["rounds"][-1]
+    keys = list(unresolved(original))
+    opened = set()
+    real_open = Path.open
+
+    def monitor(path, *args, **kwargs):
+        if path.is_relative_to(ctx.root):
+            opened.add(path.name)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", monitor)
+    monkeypatch.setattr(Pipeline, "run_tests", lambda *a: pytest.fail("unexpected full tests"))
+
+    def fail_review(*args, **kwargs):
+        pytest.fail("unexpected full review")
+
+    monkeypatch.setattr("tracedesk.engine.diff_chunks", fail_review)
+    for idx, version in [(5, 3), (8, 4)]:
+        ctx.file.write_text(f"return price - {version}")
+        fake = Fake(
+            dict(
+                outcome="已修正", reason="已核對", path="main.py", quote=f"return price - {version}"
+            )
+        )
+        assert respond(ctx, rid, FIX, fake, "", idx) == "需處理"
+        assert len(fake.calls) == 1
+        prompt, schema = fake.calls[0]
+        assert schema == FIX_RESULT
+        key = keys.pop(idx)
+        assert unresolved(original)[key][1]["issue"] in prompt
+        assert "problem_00" not in prompt and "unrelated_private_code" not in prompt
+        assert f"return price - {version}" in prompt
+        assert "return price - 2" in prompt
+        current = ctx.db.run(rid)
+        assert current["target"] == old["target"]
+        rd = current["result"]["rounds"][-1]
+        assert list(unresolved(rd)) == keys
+        assert rd["checks"][-1]["findings"] == original["checks"][-1]["findings"]
+        assert "other.py" not in opened
+        assert len(ctx.db.runs(ctx.pid)) == 1
+    assert len(keys) == 11
+    assert "單項複核" in report(ctx.db, rid)
+
+
+def test_single_review_checks_evidence_and_never_grants_full_pass(ctx, monkeypatch):
+    from tracedesk.disputes import FIX
+
+    rid = rejected(ctx, finding())
+    ctx.file.write_text("return price - 3")
+    answer = dict(outcome="已修正", reason="有修正", path="main.py", quote="no such text")
+    assert respond(ctx, rid, FIX, Fake(answer), "") == "需處理"
+    assert ctx.db.run(rid)["result"]["rulings"][-1]["outcome"] == "證據不足"
+    monkeypatch.setattr(Pipeline, "run_tests", lambda *a: pytest.fail("unexpected full tests"))
+    assert (
+        respond(ctx, rid, FIX, Fake(answer | {"quote": "return price - 3"}), "") == "單項複核完成"
+    )
+    with pytest.raises(Problem):
+        accept(ctx.db, rid)
+
+
+def test_single_review_rejects_edits_during_call_and_can_retry(ctx):
+    from tracedesk.disputes import FIX
+
+    rid = rejected(ctx, finding())
+    ctx.file.write_text("return price - 3")
+
+    class Late:
+        def ask(self, *args):
+            ctx.file.write_text("return price - 4")
+            return dict(
+                outcome="已修正", reason="有修正", path="main.py", quote="return price - 3"
+            ), {}
+
+    assert respond(ctx, rid, FIX, Late(), "") == "失敗"
+    assert "複核期間" in ctx.db.run(rid)["result"]["error"]
+    assert len(unresolved(ctx.db.run(rid)["result"]["rounds"][-1])) == 1
+    fake = Fake(
+        dict(outcome="仍有問題", reason="未按原需求", path="main.py", quote="return price - 4")
+    )
+    assert Pipeline(ctx.db, rid, client=fake).execute() == "需處理"
+    assert len(fake.calls) == 1 and "return price - 4" in fake.calls[0][0]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_batch_review_uses_java_implementations_not_mime_type(ctx, legacy):
+    from tracedesk.disputes import FIX
+    from tracedesk.single_review import FIX_RESULT
+
+    root = ctx.root
+    (root / "application.yml").write_bytes(b"do_not_select: 1")
+    (root / "unrelated.java").write_bytes(b"class Unrelated {}")
+    (root / "Controller.java").write_bytes(b"class Controller {}")
+    (root / "Service.java").write_bytes(b"class Service {}")
+    helper = 'public String encodeFormParameters() { return "used helper"; }'
+    (root / "Utils.java").write_text("class Utils {\n" + "// padding\n" * 3200 + helper + "\n}")
+    ctx.pid = ctx.db.add(root, "test", "main", "", capture(root))
+    (root / "Controller.java").write_text("class Controller { String input; }")
+    (root / "Service.java").write_text(
+        "class Service {\npublic String buildSingleOrderData() { return encodeFormParameters(); }\n"
+        "public void loadMemberData() { doLookup(); }\n}"
+    )
+    (root / "Unapproved.java").write_bytes(b"class Unapproved { public void loadMemberData() {} }")
+    summary = "請核對buildSingleOrderData及encodeFormParameters的實作"
+    first = task(ctx, REVIEW_ONLY, Fake(review(), review("UNCERTAIN") | {"summary": summary}))
+    rid = first["id"]
+    r = first["result"]
+    rd = r["rounds"][-1]
+    key = next(iter(unresolved(rd)))
+    assert set(rd["checks"][-1]["paths"]) == {"Controller.java", "Service.java"}
+    if legacy:
+        for check in rd["checks"]:
+            del check["paths"]
+        ctx.db.update(rid, result=r)
+    bad = dict(outcome="證據不足", reason="舊裁決只看到 application.yml", path="", quote="")
+    assert respond(ctx, rid, FIX, Fake(bad), "編碼為 application/x-www-form-urlencoded") == "需處理"
+    fake = Fake(dict(outcome="已釐清", reason="已沿用", path="Utils.java", quote=helper))
+    assert respond(ctx, rid, FIX, fake, "") == "單項複核完成"
+    assert len(fake.calls) == 1 and fake.calls[0][1] == FIX_RESULT
+    live = fake.calls[0][0].split("最新工作區原文\n")[-1]
+    assert helper in live and "doLookup();" in live and "Controller.java" in live
+    assert "do_not_select" not in live and "Unapproved" not in live
+    rule = ctx.db.run(rid)["result"]["rulings"][-1]
+    assert rule["key"] == key
+    assert set(ctx.db.manifest(rule["reviewed_version"])["files"]) == {
+        "Controller.java",
+        "Service.java",
+        "Utils.java",
+        "AGENTS.md",
+    }
+
+
+def test_rereview_uses_current_code_and_carries_counterevidence(ctx):
+    from tracedesk.brief import business_report
+    from tracedesk.rereview import prepare
+
+    rid = rejected(ctx, finding())
+    assert respond(ctx, rid, RECHECK, Fake(judgment("原判成立")), "原反證") == "需處理"
+    old = ctx.db.run(rid)
+    key = next(iter(unresolved(old["result"]["rounds"][-1])))
+    ctx.file.write_text("def discount(price):\n    return price - 3\n")
+    with pytest.raises(Problem, match="過期"):
+        submit_dispute(ctx.db, rid, key, RECHECK, "最新反證")
+    initial = prepare(ctx.db.project(ctx.pid), old, (key, RECHECK, "最新反證"))
+    new = ctx.db.new_run(ctx.pid, REVIEW_ONLY, old["request"], initial)
+    fake = Fake(review(), review() | {"summary": "原本的折扣問題已修正。"})
+    assert Pipeline(ctx.db, new, client=fake).execute() == "待結案"
+    assert len(fake.calls) == 2 and all(schema == REVIEW for _, schema in fake.calls)
+    prompt = fake.calls[-1][0]
+    assert all(
+        s in prompt for s in ("原反證", "最新反證", "不符", "return price - 3", old["request"])
+    )
+    assert "return price - 2" not in prompt
+    assert "原本的折扣問題已修正" in business_report(ctx.db, new).text()
+    assert "最新反證" in report(ctx.db, new)
+    assert ctx.db.run(new)["parent"] == old["parent"]
+    assert ctx.db.run(new)["target"] != old["target"]
+    assert "rulings" not in ctx.db.run(new)["result"]
+    assert ctx.db.run(rid) == old
+    ctx.db.delete_run(ctx.pid, rid)
+    accept(ctx.db, new)
+
+
+def test_rereview_obeys_new_exclusion_and_original_branch(ctx):
+    from tracedesk.rereview import prepare
+
+    rid = rejected(ctx, finding())
+    old = ctx.db.run(rid)
+    ctx.db.configure(ctx.pid, {}, patterns="/main.py")
+    p = ctx.db.project(ctx.pid)
+    assert not prepare(p, old)["prior_review"]["questions"]
+    with pytest.raises(Problem, match="原比較基準"):
+        prepare(p | {"ref": "other"}, old)
+
+
 def test_recheck_preserves_original_then_accepts_and_recalls(ctx):
     extra = ctx.root / "pathKey.ts"
+    ctx.db.decide_index(ctx.db.project(ctx.pid), {"pathKey.ts"}, set())
     extra.write_text(r"replace(/\//g, '\\')", encoding="utf8")
     rid = rejected(ctx, finding())
     fake = Fake(judgment())
@@ -429,6 +613,19 @@ def test_recheck_preserves_original_then_accepts_and_recalls(ctx):
     assert note in follow.calls[1][0]
     extra.write_text("changed")
     assert not recalled(rules, capture(ctx.root))
+
+
+def test_skip_only_selected_finding_without_recheck(ctx):
+    from tracedesk.disputes import SKIP
+    from tracedesk.waivers import remembered
+
+    rid = rejected(ctx, finding(), finding() | dict(issue="其他意見"))
+    client = Fake()
+    assert respond(ctx, rid, SKIP, client, "") == "需處理"
+    assert not client.calls and not remembered(ctx.db, ctx.pid)
+    assert len(unresolved(ctx.db.run(rid)["result"]["rounds"][-1])) == 1
+    assert respond(ctx, rid, SKIP, client, "") == "待結案"
+    assert not client.calls
 
 
 def test_manual_override_one_issue_only(ctx):

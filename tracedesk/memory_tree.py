@@ -7,6 +7,7 @@ from PySide6.QtCore import QCollator, QLocale, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem
 
+from .display_order import path_key
 from .ui_kit import MINT
 
 KINDS = ("全部", "AI 記憶", "手動規範", "版本紀錄", "檔案索引", "排除清單", "鎖定原文", "爭議裁決")
@@ -34,7 +35,7 @@ class MemoryEntry:
         return (
             not query
             or query in (self.full_title + self.text + self.path).casefold()
-            or (self.kind == 4 and query in snap.files[self.path].casefold())
+            or (self.kind == 4 and query in snap.files.get(self.path, "").casefold())
         )
 
 
@@ -60,7 +61,7 @@ def ordered(entries, sort):
             )
             return group, category, entry.category, title, source, entry.title
         if entry.kind in (4, 5, 6):
-            return group, key(entry.path), entry.path
+            return group, path_key(entry.path)
         # Version history and dispute decisions already arrive newest first.
         return (group,)
 
@@ -92,7 +93,7 @@ class MemoryTree(QTreeWidget):
         self.itemClicked.connect(self.toggle_group)
         self.groups = {}
         self.open_by_context = {}
-        self.searching = False
+        self.query = ""
         self.entries = []
         self.context = None
 
@@ -100,26 +101,43 @@ class MemoryTree(QTreeWidget):
         if item.childCount():
             item.setExpanded(not item.isExpanded())
 
+    def needs_horizontal_scroll(self):
+        item = self.currentItem()
+        if not item:
+            return False
+        if item.childCount():
+            first = self.entries[item.child(0).data(0, ROLE)]
+            return first.kind in (4, 5, 6)
+        return self.current_entry().kind in (0, 5)  # 專案概覽、排除項目
+
     def current_entry(self):
         item = self.currentItem()
         if item and not item.childCount():
             return self.entries[item.data(0, ROLE)]
         return None
 
-    def populate(self, entries, context, searching):
+    def populate(self, entries, context, query):
         pid, version, kind, sort = context
+        searching = bool(query)
         selected = (
             self.current_entry() if self.context and self.context[:2] == (pid, version) else None
         )
-        if self.context and not self.searching:
+        anchor = None
+        if selected and selected.kind in (4, 5) and self.context == context and self.query == query:
+            current = self.currentItem()
+            rect = self.visualItemRect(current)
+            if rect.intersects(self.viewport().rect()):
+                anchor = self.indexFromItem(current).row(), rect.top()
+        if self.context and not self.query:
             self.open_by_context[self.context] = {
                 name: node.isExpanded() for name, node in self.groups.items()
             }
         self.context = context
-        self.searching = searching
+        self.query = query
         self.entries = entries
         self.groups = {}
         target = None
+        moved = None
         first = None
         with QSignalBlocker(self):
             self.clear()
@@ -152,6 +170,8 @@ class MemoryTree(QTreeWidget):
                     first = leaf
                 if entry == selected:
                     target = leaf
+                elif anchor is not None and entry.kind in (4, 5) and entry.path == selected.path:
+                    moved = leaf
 
             saved = self.open_by_context.get(context, {})
             for group, header in self.groups.items():
@@ -166,6 +186,18 @@ class MemoryTree(QTreeWidget):
                 header.setText(0, label)
                 start_open = len(entries) <= 12 or (tag == 1 and sort == "依標題")
                 header.setExpanded(searching or saved.get(group, start_open))
+            if target is None and anchor is not None:
+                # The file moved between the index and exclusions. Keep its
+                # sibling slot, even if other groups above it gained/lost rows.
+                parent = (
+                    self.invisibleRootItem()
+                    if kind
+                    else self.groups.get((selected.kind, KINDS[selected.kind]))
+                )
+                if parent and parent.childCount():
+                    target = parent.child(min(anchor[0], parent.childCount() - 1))
+                else:
+                    target = moved
             if target is None:
                 target = first if searching else self.topLevelItem(0)
             if target:
@@ -173,3 +205,11 @@ class MemoryTree(QTreeWidget):
                     target.parent().setExpanded(True)
                 self.setCurrentItem(target)
                 self.scrollToItem(target)
+                if anchor is not None:
+                    self.doItemsLayout()
+                    rect = self.visualItemRect(target)
+                    bar = self.verticalScrollBar()
+                    offset = rect.top() - anchor[1]
+                    if self.verticalScrollMode() == self.ScrollMode.ScrollPerItem:
+                        offset = round(offset / max(1, rect.height()))
+                    bar.setValue(bar.value() + offset)

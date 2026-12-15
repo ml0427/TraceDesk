@@ -54,6 +54,41 @@ def window(qtbot, themed_app, tmp_path, monkeypatch):
     return w
 
 
+def test_index_confirmation_on_worker_and_reopen(qtbot, window, monkeypatch):
+    from tracedesk.index_dialog import IndexDialog
+
+    w = window
+    pid = create_demo(w.db)
+    root = Path(w.db.project(pid)["root"])
+    (root / "a.py").write_bytes(b"a=1")
+    (root / "b.py").write_bytes(b"b=1")
+    w.refresh(pid)
+    qtbot.waitUntil(lambda: not w.watching, timeout=15000)
+    seen = []
+
+    def confirm(dlg):
+        seen.append([dlg.files.item(i).text() for i in range(dlg.files.count())])
+        dlg.files.item(0).setCheckState(Qt.CheckState.Checked)
+        dlg.remember.setChecked(True)
+        dlg.accept()
+        return True
+
+    monkeypatch.setattr(IndexDialog, "exec", confirm)
+    w.dash.mode.setCurrentText(LOCAL)
+    w.run_new()
+    qtbot.waitUntil(lambda: not w.busy, timeout=20000)
+    assert seen == [["a.py", "b.py"]]
+    run = w.db.run(w.rid)
+    assert run["state"] == "完成", run
+    assert "a.py" in run["result"]["changes"] and "b.py" not in run["result"]["changes"]
+    w.navigate(1)
+    assert "a.py" in {r.path for r in w.memory.records if r.kind == 4}
+    w.memory.new_files.click()
+    qtbot.waitUntil(lambda: not w.busy, timeout=15000)
+    assert seen[-1] == ["b.py"]
+    assert "b.py" in {r.path for r in w.memory.records if r.kind == 4}
+
+
 def test_demo_navigate_and_monitor(qtbot, window):
     w = window
     assert w.welcome.isVisible()
@@ -276,7 +311,9 @@ def test_pause_stop_and_retry(qtbot, window, monkeypatch):
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert w.db.run(w.rid)["state"] == "已停止"
     monkeypatch.setattr(Codex, "ask", lambda *a: ({"cards": []}, {}))
-    w.begin(LEARN, "", w.rid)
+    assert w.dash.more.text() == "重新初始化"
+    monkeypatch.setattr("tracedesk.window.confirm", lambda *args: True)
+    w.dash.more.click()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert w.db.run(w.rid)["state"] == "完成"
 
@@ -529,6 +566,93 @@ def test_model_dropdown_refresh_and_persist(qtbot, window, monkeypatch):
     assert opts["model"] == "new-model" and opts["effort"] == "max"
 
 
+@pytest.mark.parametrize("action", ["提出反證", "確認結案", "整份重新審查", "只複核這一項"])
+def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    w = window
+    pid = create_demo(w.db)
+    w.refresh(pid)
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: Codex("fake"))
+    calls = []
+
+    def answer(self, prompt, *args):
+        calls.append(prompt)
+        if len(calls) > 2 and action in ("提出反證", "只複核這一項"):
+            return dict(
+                outcome="已修正", reason="已核對修正", path="cart.py", quote="fixed_now = True"
+            ), {}
+        findings = []
+        if len(calls) == 1 and action != "確認結案":
+            findings.append(
+                dict(
+                    level="阻擋",
+                    path="cart.py",
+                    line=2,
+                    issue="舊問題",
+                    action="確認",
+                    evidence="證據",
+                    fix="建議",
+                )
+            )
+        return dict(
+            verdict="BLOCK" if findings else "PASS",
+            summary="已核對",
+            findings=findings,
+            reader=dict(goal="", change="", effects=[], clarification="", concern=""),
+        ), {}
+
+    monkeypatch.setattr(Codex, "ask", answer)
+    w.dash.prompt.setPlainText("原始需求")
+    w.run_new()
+    qtbot.waitUntil(lambda: not w.busy and not w.watching, timeout=20000)
+    old = w.db.run(w.rid)
+    w.dash.prompt.setPlainText("其他草稿")
+    path = Path(w.db.project(pid)["root"]) / "cart.py"
+    path.write_bytes(path.read_bytes() + b"\nfixed_now = True\n")
+    choices = []
+
+    def confirm(_, title, text, button):
+        choices.append(button)
+        return True
+
+    monkeypatch.setattr("tracedesk.window.confirm", confirm)
+
+    def click():
+        dlg = QApplication.activeModalWidget()
+        buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+        try:
+            if action == "只複核這一項":
+                dlg.tabs.setCurrentWidget(dlg.disputes)
+            buttons[action].click()
+            if action == "提出反證":
+                dlg.disputes.note.setPlainText("修正後的反證")
+                buttons["送出反證並獨立複核"].click()
+        finally:
+            if dlg.isVisible():
+                dlg.reject()
+
+    QTimer.singleShot(20, click)
+    w.result()
+    if action in ("提出反證", "只複核這一項"):
+        qtbot.waitUntil(lambda: not w.busy, timeout=20000)
+        assert choices == (["只複核這一項"] if action == "提出反證" else [])
+        assert w.rid == old["id"] and len(w.db.runs(pid)) == 1
+        assert w.db.run(w.rid)["state"] == "單項複核完成"
+        assert len(calls) == 3 and "fixed_now" in calls[2] and "舊問題" in calls[2]
+        if action == "提出反證":
+            assert "修正後的反證" in calls[2]
+        return
+    qtbot.waitUntil(lambda: w.rid != old["id"] and not w.busy, timeout=20000)
+    assert choices == ([] if action == "整份重新審查" else ["重新審查"])
+    assert w.db.run(old["id"]) == old
+    assert w.db.run(w.rid)["state"] == "待結案"
+    assert len(calls) == 4
+    assert all("原始需求" in p and "fixed_now" in p and "其他草稿" not in p for p in calls[2:])
+    assert w.dash.prompt.toPlainText() == "其他草稿"
+
+
 def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QPushButton
@@ -740,11 +864,21 @@ def test_branch_picker_changes_only_comparison_target(qtbot, window, tmp_path):
         "test",
     )
     git(root, "branch", "feature")
+    git(root, "branch", "feature10")
+    git(root, "branch", "Feature2")
+    git(root, "update-ref", "refs/remotes/origin/a", "HEAD")
     pid = w.db.add(
         root, "example", "main", "", capture(root, "main"), dict(auto_memory=False, remote=False)
     )
     w.refresh(pid)
     qtbot.waitUntil(lambda: not w.watching, timeout=15000)
+    assert [w.branch.itemData(i) for i in range(w.branch.count())] == [
+        "feature",
+        "Feature2",
+        "feature10",
+        "main",
+        "遠端 · origin/a",
+    ]
     index = w.branch.findData("feature")
     w.branch.setCurrentIndex(index)
     w.branch.activated.emit(index)
@@ -871,3 +1005,328 @@ def test_update_offline_retry_and_guard(window, qtbot, monkeypatch, tmp_path):
     finally:
         window.busy = False
         c.dialog.reject()
+
+
+def test_resume_partial_memory_after_reopen(qtbot, window, monkeypatch):
+    from tracedesk.knowledge import units
+
+    w = window
+    pid = create_demo(w.db)
+    vid = w.db.project(pid)["current"]
+    segments = list(units(w.db.snapshot(vid)))
+    w.db.remember(vid, [], {segments[0][-1]})
+    w.db.update(w.db.new_run(pid, LEARN, ""), state="已停止")
+    w.refresh(pid)
+    qtbot.waitUntil(lambda: not w.watching)
+    assert w.dash.more.text() == "繼續建立記憶"
+    monkeypatch.setattr("tracedesk.window.confirm", lambda *args: True)
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: Codex("fake"))
+    prompts = []
+
+    def ask(self, prompt, *args):
+        prompts.append(prompt)
+        return {"cards": []}, {}
+
+    monkeypatch.setattr(Codex, "ask", ask)
+    w.dash.more.click()
+    qtbot.waitUntil(lambda: not w.busy, timeout=20000)
+    files = w.db.snapshot(vid).files
+    assert len(prompts) == 1
+    assert files[segments[0][0]] not in prompts[0]
+    assert all(files[name] in prompts[0] for name, *_ in segments[1:])
+    assert set(w.db.done(vid)) == {unit[-1] for unit in segments}
+    assert w.dash.more.text() == "查看記憶"
+
+
+def test_remove_selected_from_home(qtbot, window, monkeypatch):
+    w = window
+    keep = create_demo(w.db)
+    pid = create_demo(w.db)
+    root = Path(w.db.project(pid)["root"])
+    original = (root / "cart.py").read_bytes()
+    w.refresh(keep)
+    qtbot.waitUntil(lambda: not w.watching)
+    w.go_home()
+    w.welcome.recent.setCurrentIndex(w.welcome.recent.findData(pid))
+    answers = iter([False, True])
+    monkeypatch.setattr("tracedesk.window.confirm", lambda *args: next(answers))
+    w.welcome.remove.click()
+    assert len(w.db.projects()) == 2
+    w.welcome.remove.click()
+    assert w.welcome.isVisible() and w.welcome.recent.currentData() == keep
+    assert [p["id"] for p in w.db.projects()] == [keep]
+    assert (root / "cart.py").read_bytes() == original
+    assert w.db.add(root, "again", "初始版本", "", capture(root)) != pid
+
+
+def test_exclusion_group_lists_folders_before_sibling_files(window, tmp_path, qtbot):
+    from tracedesk.files import Snapshot
+
+    prefix = "src/test/java/org/example/store/order/cloud/"
+    paths = [
+        ".mvn/wrapper/maven-wrapper.jar",
+        prefix + "ArchTest.java",
+        prefix + "config/WebConfigurerTestController.java",
+        prefix + "IntegrationTest.java",
+        prefix + "service/Order103ErrorHandoffTest.java",
+        prefix + "StatusCodesTest.java",
+        prefix + "web/rest/TestUtil.java",
+        prefix + "web/rest/WithAuthenticatedMockUser.java",
+        prefix + "web/rest/WithUnauthenticatedMockUser.java",
+        "src/test/resources/config/application.yml",
+        "src/test/resources/logback.xml",
+    ]
+    expected = [paths[i] for i in (0, 2, 4, 6, 7, 8, 1, 3, 5, 9, 10)]
+    root = tmp_path / "project"
+    root.mkdir()
+    counts = {
+        ".java": 62,
+        ".yml": 12,
+        "": 6,
+        ".jrxml": 5,
+        ".properties": 3,
+        ".xml": 3,
+        ".md": 2,
+        ".config": 1,
+        ".cmd": 1,
+        ".html": 1,
+    }
+    files = {f"src/file{i}{ext}": "x" for ext, count in counts.items() for i in range(count)}
+    snap = Snapshot(files, dict.fromkeys(paths, "略過"))
+    pid = window.db.add(root, "test", "初始快照", "", snap)
+    window.refresh(pid)
+    window.navigate(1)
+    m = window.memory
+    m.left.setCurrentItem(m.left.groups[(5, "排除清單")])
+    assert m.right.toPlainText().splitlines()[2:] == expected
+    m.right.setFixedWidth(440)
+    bar = m.right.horizontalScrollBar()
+    qtbot.waitUntil(bar.isVisible, timeout=2000)
+    doc = m.right.document()
+    assert doc.lineCount() == doc.blockCount() == len(paths) + 2
+    bar.setValue(bar.maximum())
+    assert bar.value() > 0
+    m.left.setCurrentItem(m.left.topLevelItem(0))
+    assert m.left.current_entry().title == "專案概覽"
+    qtbot.waitUntil(lambda: bar.isVisible() and bar.maximum() > 0)
+    assert "納入 96 個文字檔" in m.right.toPlainText()
+    assert doc.findBlockByNumber(1).text().endswith(".html 1")
+    assert doc.lineCount() == doc.blockCount()
+    bar.setValue(bar.maximum())
+    assert bar.value() > 0
+    m.left.setCurrentItem(m.left.topLevelItem(1))
+    qtbot.waitUntil(lambda: not bar.isVisible())
+    assert m.right.lineWrapMode() == m.right.LineWrapMode.WidgetWidth
+    m.kind.setCurrentText("排除清單")
+    m.search.setText("cloud/")
+    assert [entry.path for entry in m.left.entries] == expected[1:9]
+
+
+def test_memory_file_context_menu_round_trip(qtbot, window, tmp_path, monkeypatch):
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "sub").mkdir()
+    for name in ("app.py", "sub/app.py", "other.py", "icon.png"):
+        (root / name).write_bytes(b"original")
+    pid = window.db.add(root, "test", "初始快照", "", capture(root))
+    window.refresh(pid)
+    window.navigate(1)
+    m = window.memory
+    tree = m.left
+    answers = iter([False, True, True])
+    monkeypatch.setattr("tracedesk.panels.confirm", lambda *a: next(answers))
+
+    def right_click(item):
+        tree.scrollToItem(item)
+        pos = tree.visualItemRect(item).center()
+        QApplication.sendEvent(
+            tree.viewport(),
+            QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse, pos, tree.viewport().mapToGlobal(pos)
+            ),
+        )
+        qtbot.waitUntil(m.path_menu.isVisible)
+        return m.path_menu.actions()[0]
+
+    def choose(item, text):
+        action = right_click(item)
+        assert action.text() == text and action.isEnabled()
+        qtbot.mouseClick(
+            m.path_menu, Qt.MouseButton.LeftButton, pos=m.path_menu.actionGeometry(action).center()
+        )
+        qtbot.waitUntil(lambda: not window.busy and not window.watching, timeout=15000)
+
+    m.kind.setCurrentText("檔案索引")
+    qtbot.waitUntil(lambda: not window.watching)
+    tree.setCurrentItem(tree.topLevelItem(0))
+    choose(tree.findItems("app.py", Qt.MatchFlag.MatchExactly)[0], "加入排除")
+    assert window.db.project(pid)["patterns"] == ""
+    choose(tree.findItems("app.py", Qt.MatchFlag.MatchExactly)[0], "加入排除")
+    assert "app.py" not in m.snap.files and "sub/app.py" in m.snap.files
+    m.kind.setCurrentText("排除清單")
+    assert not right_click(tree.findItems("icon.png", Qt.MatchFlag.MatchExactly)[0]).isEnabled()
+    m.path_menu.close()
+    choose(tree.findItems("app.py", Qt.MatchFlag.MatchExactly)[0], "取消排除")
+    assert window.db.project(pid)["patterns"] == ""
+    assert "app.py" in m.snap.files and (root / "app.py").read_bytes() == b"original"
+    assert m.snap.skipped == {"icon.png": "二進位或產物"}
+    m.kind.setCurrentText("全部")
+    m.version.setCurrentIndex(1)
+    group = tree.groups[(4, "檔案索引")]
+    group.setExpanded(True)
+    assert not right_click(group.child(0)).isEnabled()
+    m.path_menu.close()
+
+
+@pytest.mark.parametrize("category", ["全部", "檔案索引", "排除清單"])
+def test_exclusion_keeps_next_row_in_place(qtbot, window, tmp_path, monkeypatch, category):
+    root = tmp_path / "scroll"
+    root.mkdir()
+    for i in range(100):
+        (root / f"file{i}.py").write_text("sample")
+    (root / "keep.txt").write_text("keep")
+    exclude = category != "排除清單"
+    patterns = "" if exclude else "*.py"
+    pid = window.db.add(root, "test", "初始快照", patterns, capture(root, patterns=patterns))
+    window.refresh(pid)
+    window.navigate(1)
+    m = window.memory
+    tree = m.left
+    tree.setFixedHeight(240)
+    m.kind.setCurrentText(category)
+    if category == "全部":
+        tree.groups[(4, "檔案索引")].setExpanded(True)
+    else:
+        m.search.setText("file")
+    monkeypatch.setattr("tracedesk.panels.confirm", lambda *a: True)
+    qtbot.waitUntil(lambda: not window.watching)
+    item = tree.findItems("file55.py", Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive)[0]
+    tree.setCurrentItem(item)
+    tree.scrollToItem(item, tree.ScrollHint.PositionAtCenter)
+    y = tree.visualItemRect(item).top()
+    assert y > 0 and tree.verticalScrollBar().value() > 0
+    for i in (55, 56):
+        m.file_menu(tree.visualItemRect(tree.currentItem()).center())
+        action = m.path_menu.actions()[0]
+        assert action.text() == ("加入排除" if exclude else "取消排除")
+        qtbot.mouseClick(
+            m.path_menu, Qt.MouseButton.LeftButton, pos=m.path_menu.actionGeometry(action).center()
+        )
+        qtbot.waitUntil(lambda: not window.busy and not window.watching, timeout=15000)
+        assert tree.current_entry().path == f"file{i + 1}.py"
+        assert tree.visualItemRect(tree.currentItem()).top() == y
+        assert tree.verticalScrollBar().value() > 0
+    if category == "全部":
+        m.search.setText("file57.py")
+        m.change_exclusion(m.loaded_project, "file57.py", True, "加入排除")
+        qtbot.waitUntil(lambda: not window.busy and not window.watching, timeout=15000)
+        assert tree.current_entry().kind == 5 and tree.current_entry().path == "file57.py"
+    if category == "檔案索引":
+        last = tree.topLevelItem(tree.topLevelItemCount() - 1)
+        tree.setCurrentItem(last)
+        tree.scrollToBottom()
+        m.change_exclusion(m.loaded_project, "file99.py", True, "加入排除")
+        qtbot.waitUntil(lambda: not window.busy and not window.watching, timeout=15000)
+        assert tree.current_entry().path == "file98.py"
+        assert tree.verticalScrollBar().value() == tree.verticalScrollBar().maximum()
+
+
+def test_diff_selection_and_exclusion_reasons_follow_natural_paths(qtbot):
+    from tracedesk.display_order import excluded_text
+    from tracedesk.files import Snapshot
+    from tracedesk.panels import ChangesPanel
+
+    paths = ["A10.txt", "a2.txt", "z/part10.py", "z/Part2.py", "z/logs/1.txt"]
+    expected = [paths[i] for i in (4, 3, 2, 1, 0)]
+    new = Snapshot({path: f"content-{i}" for i, path in enumerate(paths)})
+    panel = ChangesPanel(Snapshot(), new)
+    qtbot.addWidget(panel)
+    assert panel.paths == expected
+    for i, path in enumerate(expected):
+        panel.files.setCurrentRow(i)
+        assert panel.files.currentItem().toolTip() == path
+        assert new.files[path] in panel.code.toPlainText()
+    assert excluded_text({"a.txt": "密鑰", "z/": "目錄", "x/a.jar": "二進位"}).splitlines() == [
+        "二進位   x/a.jar",
+        "目錄   z/",
+        "密鑰   a.txt",
+    ]
+
+
+@pytest.mark.parametrize("action", ["本次略過", "記住並略過"])
+def test_skip_ui_confirm_and_layout(qtbot, themed_app, monkeypatch, action):
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QPushButton
+
+    from tracedesk.panels import DisputePanel
+
+    finding = dict(
+        path="src/application-dev.yml",
+        line=5,
+        issue="本機設定",
+        level="阻擋",
+        evidence="環境不同",
+        fix="確認",
+    )
+    rd = dict(
+        number=1,
+        checks=[
+            dict(role="邏輯審查", part=1, verdict="BLOCK", findings=[finding]),
+            dict(role="寫法審查", part=1, verdict="BLOCK", findings=[], summary="整批摘要"),
+        ],
+    )
+    scope = dict(kind="workspace", base="a" * 40, tip="b" * 40)
+    finished = []
+    dlg = SimpleNamespace(finish=finished.append)
+    panel = DisputePanel(dlg, rd, dict(scope=scope))
+    qtbot.addWidget(panel)
+    panel.resize(760, 440)
+    panel.show()
+    qtbot.waitUntil(panel.isVisible)
+    assert panel.width() <= 760
+    assert panel.remember.isVisible()
+    panel.pick.setCurrentIndex(1)
+    assert panel.remember.isHidden()
+    panel.pick.setCurrentIndex(0)
+    btn = next(b for b in panel.findChildren(QPushButton) if b.text() == action)
+    assert btn.isVisible() and panel.rect().contains(btn.geometry())
+    prompts = []
+
+    def confirm(parent, title, message, ok):
+        prompts.append(message)
+        return len(prompts) == 2
+
+    monkeypatch.setattr("tracedesk.panels.confirm", confirm)
+    btn.click()
+    assert not finished
+    btn.click()
+    assert finished == ["dispute"] and dlg.dispute == ("1.0.0", action, "")
+    if action == "記住並略過":
+        assert finding["path"] in prompts[0] and "未暫存" in prompts[0]
+    for kind in ("range", "workspace"):
+        unsupported = DisputePanel(
+            dlg,
+            rd,
+            dict(
+                scope=dict(
+                    kind=kind, base=scope["base"] if kind == "range" else "", tip=scope["tip"]
+                )
+            ),
+        )
+        qtbot.addWidget(unsupported)
+        assert unsupported.remember.isHidden()
+
+
+def test_skip_report_shows_files_without_passing(qtbot, window):
+    pid = create_demo(window.db)
+    rid = window.db.new_run(pid, REVIEW_ONLY, "", {"ignored_changes": ["src/application-dev.yml"]})
+    window.db.update(rid, state="已略過")
+    dialog = ResultDialog(window, window.db, rid)
+    qtbot.addWidget(dialog)
+    assert "未進行 AI 審查" in dialog.summary and "通過" not in dialog.summary
+    assert "src/application-dev.yml" in dialog.summary
+    assert "src/application-dev.yml" in dialog.technical.toPlainText()

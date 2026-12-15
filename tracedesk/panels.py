@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QSplitter,
     QTabWidget,
@@ -22,10 +23,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .baseline import candidates
 from .brief import business_report, summarize_legacy
-from .disputes import DISMISS, RECHECK, RISK, describe, matches, unresolved
+from .display_order import excluded_text, path_key
+from .disputes import DISMISS, FIX, RECHECK, REMEMBER, RISK, SKIP, describe, matches, unresolved
 from .engine import LEARN, LOCAL, MODES, REVIEW_ONLY, check_request
-from .files import Problem
+from .files import Problem, reason, toggle_exclusion
+from .index_dialog import IndexDialog
 from .knowledge import delta_text, index_details, overview, units
 from .memory_tree import KINDS, SORTS, MemoryEntry, MemoryTree, ordered
 from .reports import report
@@ -53,7 +57,7 @@ from .ui_kit import (
 def color(state):
     if state in ("需處理", "失敗", "中斷", "已停止"):
         return RED
-    if state in ("待套用", "待驗收", "執行中", "待結案", "排隊中", "已過期"):
+    if state in ("待套用", "待驗收", "執行中", "待結案", "排隊中", "已過期", "已略過"):
         return GOLD
     if state in ("完成", "已驗收", "已套用", "已結案"):
         return MINT
@@ -65,7 +69,7 @@ class ChangesPanel(QWidget):
         super().__init__(parent)
         self.old = old
         self.new = new
-        self.paths = old.delta(new)
+        self.paths = sorted(old.delta(new), key=path_key)
         self.files = QListWidget()
         self.files.setMinimumWidth(148)
         self.code = view("", True)
@@ -120,6 +124,13 @@ class DisputePanel(QWidget):
         self.dialog = dialog
         self.options = unresolved(rd)
         self.rulings = result.get("rulings", [])
+        scope = result.get("scope", {})
+        self.workspace = scope.get("kind") == "workspace"
+        self.git_workspace = self.workspace and bool(scope.get("base") and scope.get("tip"))
+        self.remember = btn(REMEMBER, lambda: self.send(REMEMBER))
+        self.remember.setToolTip(
+            "之後僅在相同檔案仍是同一份本機未暫存修改時，自動略過該檔案的 AI 審查。"
+        )
         self.drafts = {}
         self.current = None
         self.pick = combo([])
@@ -141,20 +152,39 @@ class DisputePanel(QWidget):
         self.note.setMinimumHeight(72)
         self.pick.currentIndexChanged.connect(self.select)
         self.select()
+        selection = put(row(), (self.pick, 1))
+        if self.workspace:
+            put(
+                selection,
+                btn(
+                    FIX,
+                    lambda: self.send(FIX),
+                    "primary",
+                    "用最新工作區檢查選取的問題，保留其他項目的審查結果。反證可留空。",
+                ),
+            )
         put(
             col(self, 9, (2, 10, 2, 0)),
-            self.pick,
+            selection,
             (self.detail, 2),
-            label("反證或裁決理由", "section"),
+            put(
+                row(),
+                label("反證或裁決理由", "section"),
+                None,
+                btn("複製意見", self.copy_finding, "link"),
+            ),
             (self.note, 1),
             label(
-                "複核只檢查這一項。解除所有阻擋後會重新檢查指定測試，最後由你結案。",
+                "修正後可按「只複核這一項」檢查最新工作區，反證可留空。略過不會送交 AI 複核。"
+                if self.workspace
+                else "略過可不填理由，不會送交 AI 複核。解除所有阻擋後仍會檢查指定測試。",
                 "muted",
                 True,
             ),
             put(
                 row(),
-                btn("複製意見", self.copy_finding),
+                btn(SKIP, lambda: self.send(SKIP)),
+                self.remember,
                 None,
                 btn(RISK, lambda: self.send(RISK), "danger"),
                 btn(DISMISS, lambda: self.send(DISMISS)),
@@ -167,17 +197,19 @@ class DisputePanel(QWidget):
             self.drafts[self.current] = self.note.toPlainText()
         key = self.current = self.pick.currentData()
         check, f = self.options[key]
+        self.remember.setVisible(self.git_workspace and bool(f["path"]))
         text = [f["issue"]]
         if f["evidence"]:
             text += ["依據  " + f["evidence"], "建議  " + f["fix"]]
         else:
-            text += ["此批次只有審查摘要，請針對整份摘要提供反證。"]
+            text += ["這項意見來自批次摘要。複核會依原批次和提及的方法查找相關檔案。"]
         for ruling in reversed(self.rulings):
             if ruling["key"] == key:
-                text += [
-                    "上次裁決  " + ruling["outcome"] + "\n" + ruling["reason"],
-                    "先前反證\n" + ruling["note"],
-                ]
+                text.append("上次裁決  " + ruling["outcome"] + "\n" + ruling["reason"])
+                if ruling.get("git_evidence"):
+                    text.append(ruling["git_evidence"])
+                if ruling["note"]:
+                    text.append("先前反證\n" + ruling["note"])
         self.detail.setPlainText("\n\n".join(text))
         self.note.setPlainText(self.drafts.get(key, ""))
 
@@ -188,8 +220,10 @@ class DisputePanel(QWidget):
         )
 
     def send(self, action):
+        if action == FIX and not self.workspace:
+            return
         note = self.note.toPlainText().strip()
-        if not note:
+        if not note and action not in (SKIP, REMEMBER, FIX):
             info(self, "請先填寫反證或裁決理由。")
             self.note.setFocus()
             return
@@ -198,15 +232,19 @@ class DisputePanel(QWidget):
         except Problem as exc:
             info(self, exc)
             return
-        if action != RECHECK:
-            detail = (
-                "將此項記為誤判，結案後可供日後審查參考。"
-                if action == DISMISS
-                else "保留原審查意見，記錄你決定承擔的風險。這次例外不會成為日後的豁免。"
-            )
-            if not confirm(
-                self, action + "？", detail + "\n\n只解除這一項阻擋，不會直接修改專案。", action
-            ):
+        if action not in (RECHECK, FIX):
+            path = self.options[self.current][1]["path"]
+            detail = {
+                SKIP: "只略過本次選取的意見。下次審查仍會檢查相同改動。",
+                REMEMBER: (
+                    f"{path}\n\n本次只解除選取的意見。之後在同一專案和基準分支，"
+                    "若此路徑的修改前後內容都相同，且是 Git 已追蹤、僅在本機未暫存的修改，"
+                    "AI 會略過整個檔案。暫存、提交或內容改變後會重新審查。"
+                ),
+                DISMISS: "將此項記為誤判，結案後可供日後審查參考。",
+                RISK: "保留原審查意見，記錄你決定承擔的風險。這次例外不會成為日後的豁免。",
+            }[action]
+            if not confirm(self, action + "？", detail + "\n\n不會修改原始專案。", action):
                 return
         self.dialog.dispute = (self.current, action, note)
         self.dialog.finish("dispute")
@@ -289,7 +327,8 @@ class ResultDialog(QDialog):
             and unresolved(rd)
         ):
             self.disputes = DisputePanel(self, rd, r)
-            tabs.addTab(self.disputes, f"處理爭議（{len(self.disputes.options)}）")
+            heading = "處理爭議／單項複核" if self.disputes.workspace else "處理爭議"
+            tabs.addTab(self.disputes, f"{heading}（{len(self.disputes.options)}）")
         if run["target"]:
             new = db.snapshot(run["target"])
             if run["source"] and run["source"] != run["target"] and not r.get("scope"):
@@ -302,7 +341,7 @@ class ResultDialog(QDialog):
                     tabs.setCurrentIndex(tabs.count() - 1)
             if new.skipped:
                 tabs.addTab(
-                    view("\n".join(f"{why}   {name}" for name, why in new.skipped.items()), True),
+                    view(excluded_text(new.skipped), True, wrap=False),
                     "排除範圍",
                 )
         log = "\n".join(e["stamp"][11:19] + "   " + e["message"] for e in db.events(rid))
@@ -322,6 +361,16 @@ class ResultDialog(QDialog):
         actions = put(row(), export, None, copy, btn("關閉", self.reject, "plain"))
         if not busy:
             scope = r.get("scope", {})
+            workspace = mode == REVIEW_ONLY and scope.get("kind") == "workspace"
+            if workspace and state not in ("排隊中", "執行中"):
+                put(
+                    actions,
+                    btn(
+                        "整份重新審查",
+                        lambda: self.finish("rereview"),
+                        tip="沿用原需求、比較基準和反證，立即審查最新工作區。",
+                    ),
+                )
             branch = (
                 db.branch(run["project"], scope["branch"]) if scope.get("kind") == "range" else None
             )
@@ -345,20 +394,22 @@ class ResultDialog(QDialog):
                 and state in ("失敗", "中斷", "已停止")
                 and (r.get("scope") or not run["source"])
             ):
-                if mode != LEARN:
+                if mode != LEARN and not workspace:
                     put(actions, btn("重審工作區", lambda: self.finish("review")))
                 put(actions, btn("重試任務", lambda: self.finish("retry"), "primary"))
             elif hasattr(self, "disputes"):
                 open_panel = btn(
                     "提出反證", lambda: tabs.setCurrentWidget(self.disputes), "primary"
                 )
-                put(actions, btn("重審工作區", lambda: self.finish("review")), open_panel)
+                if not workspace:
+                    put(actions, btn("重審工作區", lambda: self.finish("review")))
+                put(actions, open_panel)
                 tabs.currentChanged.connect(
                     lambda: open_panel.setVisible(tabs.currentWidget() != self.disputes)
                 )
             elif mode == LEARN:
                 put(actions, btn("查看記憶", lambda: self.finish("memory"), "primary"))
-            elif state not in ("排隊中", "執行中"):
+            elif not workspace and state not in ("排隊中", "執行中"):
                 put(
                     actions,
                     btn(
@@ -448,6 +499,9 @@ class History(QWidget):
         self.search.setPlaceholderText("搜尋任務或需求")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter)
+        self.delete_btn = btn("刪除", self.delete_selected, "danger")
+        self.delete_btn.setEnabled(False)
+        self.table.itemSelectionChanged.connect(self.update_delete)
         self.rows = []
         put(
             col(self, 12),
@@ -457,6 +511,7 @@ class History(QWidget):
                 row(),
                 label("雙擊查看完整報告、差異與執行紀錄。", "muted"),
                 None,
+                self.delete_btn,
                 btn("查看結果", self.open, "primary"),
             ),
         )
@@ -485,6 +540,49 @@ class History(QWidget):
             self.table.addTopLevelItem(item)
         if self.table.topLevelItemCount():
             self.table.setCurrentItem(self.table.topLevelItem(0))
+        self.update_delete()
+
+    def update_delete(self):
+        selected = self.table.selectedItems()
+        self.delete_btn.setEnabled(
+            not self.owner.busy
+            and bool(selected)
+            and selected[0].text(2) not in ("執行中", "排隊中")
+        )
+
+    def delete_selected(self):
+        owner = self.owner
+        selected = self.table.selectedItems()
+        if owner.busy or not selected or not self.delete_btn.isEnabled():
+            return
+        item = selected[0]
+        pid = owner.pid
+        rid = item.data(0, Qt.ItemDataRole.UserRole)
+        index = self.table.indexOfTopLevelItem(item)
+        if not confirm(
+            self,
+            "刪除任務紀錄",
+            f"確定刪除任務 #{rid}  {item.text(1)}  ·  {item.text(0)}？\n\n"
+            "這筆報告、執行紀錄與相關裁決將永久刪除。專案檔案、快照、AI 記憶與記住的略過規則會保留。",
+            "刪除",
+        ):
+            return
+        if owner.busy or owner.pid != pid:
+            return
+        try:
+            owner.db.delete_run(pid, rid)
+        except Problem as exc:
+            info(self, exc)
+            self.load()
+            return
+        if owner.rid == rid:
+            owner.reload_last_run()
+        else:
+            owner.footer()
+        self.load()
+        if self.table.topLevelItemCount():
+            index = min(index, self.table.topLevelItemCount() - 1)
+            self.table.setCurrentItem(self.table.topLevelItem(index))
 
     def open(self):
         item = self.table.currentItem()
@@ -508,6 +606,9 @@ class Memory(QWidget):
         self.search.setPlaceholderText("搜尋記憶、檔名、程式碼")
         self.search.setClearButtonEnabled(True)
         self.left = MemoryTree()
+        self.left.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.left.customContextMenuRequested.connect(self.file_menu)
+        self.path_menu = QMenu(self.left)
         self.right = view("", True)
         split = QSplitter()
         split.addWidget(self.left)
@@ -519,6 +620,7 @@ class Memory(QWidget):
         split.setHandleWidth(12)
         self.hint = label("", "muted", True)
         self.sync = btn("補齊記憶", owner.learn, "primary")
+        self.new_files = btn("確認新增檔案", self.confirm_files, "link")
         self.rules = btn("編輯手動規範", lambda: owner.settings(1))
         self.pin = btn(
             "鎖定原文", self.toggle_pin, tip="選取檔案索引中的程式文字，或直接鎖定 AI 記憶的原文。"
@@ -529,7 +631,15 @@ class Memory(QWidget):
             put(row(), self.version, self.kind, self.sort, (self.search, 1)),
             put(row(), (self.hint, 1), self.toggle),
             (split, 1),
-            put(row(), btn("匯出記憶", self.export, "link"), None, self.pin, self.rules, self.sync),
+            put(
+                row(),
+                btn("匯出記憶", self.export, "link"),
+                self.new_files,
+                None,
+                self.pin,
+                self.rules,
+                self.sync,
+            ),
         )
         self.version.currentIndexChanged.connect(self.load)
         self.kind.currentIndexChanged.connect(self.refresh)
@@ -547,6 +657,7 @@ class Memory(QWidget):
             return
         p = self.db.project(self.owner.pid)
         vid = p["base"] if self.version.currentIndex() == 1 else p["current"]
+        self.loaded_project = p["id"], vid
         self.snap = s = self.db.snapshot(vid)
         cards = self.db.cards(vid)
         covered = len(self.db.done(vid))
@@ -561,7 +672,7 @@ class Memory(QWidget):
             MemoryEntry(
                 0,
                 "專案概覽",
-                overview(s)
+                overview(s, display=True)
                 + "\n\n專案位置\n"
                 + p["root"]
                 + "\n\n基準版本\n"
@@ -600,11 +711,13 @@ class Memory(QWidget):
         for rule in self.db.rulings(self.owner.pid):
             status = (
                 "僅限當次"
-                if rule["outcome"] == RISK
+                if rule["outcome"] in (RISK, SKIP)
                 else "原文相符"
                 if matches(rule, s)
                 else "原文已變更"
             )
+            if rule["outcome"] == REMEMBER:
+                status = "已記錄略過條件"
             if rule["outcome"] in ("原判成立", "證據不足"):
                 status = "歷史紀錄"
             self.records.append(
@@ -625,12 +738,119 @@ class Memory(QWidget):
                     "",
                 )
             )
-        for n in s.files:
+        self.new_files.setVisible(self.version.currentIndex() == 0)
+        extra = set()
+        skipped = dict(s.skipped)
+        if self.version.currentIndex() == 0:
+            for n in set(p["settings"]["file_index"]) - s.files.keys() - s.skipped.keys():
+                why = reason(n, p["patterns"])
+                if why:
+                    skipped[n] = why
+                else:
+                    extra.add(n)
+        for n in s.files.keys() | extra:
             self.records.append(MemoryEntry(4, n, "", n))
-        for n, reason in s.skipped.items():
-            self.records.append(MemoryEntry(5, n, n + "\n\n排除原因  " + reason, n))
+        for n, why in skipped.items():
+            self.records.append(MemoryEntry(5, n, n + "\n\n排除原因  " + why, n))
         self.records = ordered(self.records, self.sort.currentText())
         self.refresh()
+
+    def confirm_files(self):
+        if self.owner.busy or not self.owner.pid:
+            return
+        p = self.db.project(self.owner.pid)
+        self.owner.set_busy(True)
+
+        def failed(message):
+            self.owner.set_busy(False)
+            info(self, message)
+
+        def done(_):
+            self.owner.set_busy(False)
+            self.owner.watch()
+
+        def choose(paths):
+            if not paths:
+                failed("目前沒有索引以外的新增檔案。")
+                return
+            dlg = IndexDialog(self, paths)
+            if not dlg.exec():
+                self.owner.set_busy(False)
+                return
+            Job(self, lambda _: self.db.decide_index(p, dlg.selected, dlg.dismissed), done, failed)
+
+        Job(self, lambda _: candidates(self.db, p), choose, failed)
+
+    def file_menu(self, pos):
+        item = self.left.itemAt(pos)
+        if not item or item.childCount():
+            return
+        self.left.setCurrentItem(item)
+        entry = self.left.current_entry()
+        if not entry or entry.kind not in (4, 5):
+            return
+        path = entry.path
+        exclude = entry.kind == 4
+        title = "加入排除" if exclude else "取消排除"
+        menu = self.path_menu
+        menu.clear()
+        disabled = ""
+        if self.version.currentIndex() != 0:
+            disabled = "請切換到目前基準"
+        elif self.owner.busy:
+            disabled = "任務執行中"
+        elif not exclude and path.endswith("/"):
+            disabled = "目錄規則請至設定 → 排除管理"
+        elif not exclude and self.snap.skipped.get(path, "自訂排除") != "自訂排除":
+            disabled = self.snap.skipped.get(path, "非自訂排除")
+        elif not exclude and reason(path):
+            disabled = reason(path)
+        elif exclude and path.split("/")[-1].casefold() in ("agents.md", "agents.override.md"):
+            disabled = "專案規範不可排除"
+        elif exclude and any(pin["path"] == path for pin in self.pins):
+            disabled = "請先解除原文鎖定"
+        if disabled:
+            menu.addAction(f"{title}（{disabled}）").setEnabled(False)
+        else:
+            target = self.loaded_project
+            menu.addAction(title).triggered.connect(
+                lambda: self.change_exclusion(target, path, exclude, title)
+            )
+        menu.popup(self.left.viewport().mapToGlobal(pos))
+
+    def change_exclusion(self, target, path, exclude, title):
+        if self.owner.busy or self.owner.pid != target[0]:
+            return
+        p = self.db.project(self.owner.pid)
+        if target != (p["id"], p["current"]) or self.version.currentIndex() != 0:
+            info(self, "基準已變更，請重新選取檔案。")
+            return
+        try:
+            patterns = toggle_exclusion(p["patterns"], path, exclude)
+            check_request(patterns)
+        except Problem as exc:
+            info(self, exc)
+            return
+        if not confirm(
+            self,
+            title + "？",
+            f"{path}\n\n只變更此路徑，適用於專案所有分支。儲存後會更新基準，舊任務需重新審查。原始檔案會保留。",
+            title,
+        ):
+            return
+        self.owner.set_busy(True)
+        self.hint.setText("正在更新排除範圍…")
+
+        def done(_):
+            self.owner.set_busy(False)
+            self.hint.setText(f"已{title}  ·  {path}")
+            self.owner.watch()
+
+        def failed(message):
+            self.owner.set_busy(False)
+            info(self, message)
+
+        Job(self, lambda _: self.db.configure(p["id"], {}, patterns=patterns), done, failed)
 
     def change_sort(self, sort):
         self.db.set_pref("memory_sort", sort)
@@ -659,13 +879,18 @@ class Memory(QWidget):
         entries = [e for e in self.records if (not k or e.kind == k) and e.matches(q, self.snap)]
         self.hint.setText(f"找到 {len(entries):,} 筆符合的紀錄" if q else self.summary)
         context = (self.owner.pid, self.version.currentIndex(), k, self.sort.currentText())
-        self.left.populate(entries, context, bool(q))
+        self.left.populate(entries, context, q)
         self.adjust_toggle()
         self.detail()
 
     def detail(self, *_):
         self.pin.hide()
         entry = self.left.current_entry()
+        self.right.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.NoWrap
+            if self.left.needs_horizontal_scroll()
+            else QPlainTextEdit.LineWrapMode.WidgetWidth
+        )
         if entry is None:
             group = self.left.currentItem()
             if group:
@@ -686,7 +911,10 @@ class Memory(QWidget):
             self.pin.setText(
                 "解除鎖定" if dict(path=path, quote=entry.quote) in self.pins else "鎖定引文"
             )
-        if tag == 4:
+        if tag == 4 and path not in self.snap.files:
+            self.pin.hide()
+            text = title + "\n\n已納入檔案索引，目前基準沒有此檔案。"
+        elif tag == 4:
             src = self.snap.files[path]
             q = self.search.text().strip()
             loc = src.lower().find(q.lower()) if q else 0

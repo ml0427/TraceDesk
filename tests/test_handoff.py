@@ -111,6 +111,40 @@ class Client:
         return source(tid, cutoff)
 
 
+def test_handoff_only_freezes_approved_paths_before_confirmation(project):
+    root, db, pid = project
+    (root / "new.py").write_bytes(b"include_after_confirmation")
+    (root / "other.py").write_bytes(b"never_disclose")
+    assert "確認" in enqueue(db, params(root), wake=lambda _: None)
+    rid = db.next_handoff()["id"]
+    assert set(db.manifest(db.run(rid)["target"])["files"]) == {"app.py"}
+    client = Client()
+
+    def choose(paths):
+        assert paths == {"new.py", "other.py"}
+        return {"new.py"}, set()
+
+    assert Pipeline(db, rid, client=client, choose=choose).execute() == "待結案", db.run(rid)
+    assert all(
+        "include_after_confirmation" in p and "never_disclose" not in p for p in client.calls
+    )
+    assert set(db.run(rid)["result"]["changes"]) == {"app.py", "new.py"}
+    accept(db, rid)
+
+
+def test_handoff_rejects_mixed_snapshots_after_confirmation(project):
+    root, db, _ = project
+    (root / "new.py").write_bytes(b"include_after_confirmation")
+    enqueue(db, params(root), wake=lambda _: None)
+    rid = db.next_handoff()["id"]
+    (root / "app.py").write_bytes(b"changed_after_handoff")
+    client = Client()
+    pipe = Pipeline(db, rid, client=client, choose=lambda paths: (set(paths), set()))
+    assert pipe.execute() == "失敗"
+    assert "重新交接" in db.run(rid)["result"]["error"]
+    assert not client.calls and not client.imports
+
+
 def test_read_user_only_bounds_and_cutoff():
     data = source(THREAD, 20)
     text, meta = compose(data)

@@ -89,6 +89,156 @@ def disk(root):
     }
 
 
+def test_remember_exact_unstaged_edit_and_recheck_evidence(repo):
+    from tracedesk.disputes import RECHECK, REMEMBER, unresolved
+    from tracedesk.engine import submit_dispute
+    from tracedesk.waivers import forget_rules, remembered
+
+    root, db, pid = repo
+    put(root, "a.py", "local_only_marker = 123\n")
+
+    class Block(Pass):
+        def ask(self, prompt, schema, *args):
+            check, usage = super().ask(prompt, schema, *args)
+            if len(self.calls) == 1:
+                check.update(
+                    verdict="BLOCK",
+                    findings=[
+                        dict(
+                            level="阻擋",
+                            path="a.py",
+                            line=1,
+                            issue="本機改動",
+                            action="核對",
+                            evidence="設定變更",
+                            fix="還原",
+                        )
+                    ],
+                )
+            return check, usage
+
+    class Recheck:
+        def ask(self, prompt, *args):
+            assert "未暫存" in prompt and "HEAD 無差異" in prompt
+            return dict(outcome="證據不足", reason="待人工判斷", path="", quote=""), {}
+
+    rid = db.new_run(pid, REVIEW_ONLY, "檢查設定")
+    assert Pipeline(db, rid, client=Block()).execute() == "需處理"
+    key = next(iter(unresolved(db.run(rid)["result"]["rounds"][-1])))
+    submit_dispute(db, rid, key, RECHECK, "僅本機")
+    assert Pipeline(db, rid, client=Recheck()).execute() == "需處理"
+    assert "未暫存" in db.run(rid)["result"]["rulings"][0]["git_evidence"]
+    submit_dispute(db, rid, key, REMEMBER, "")
+    assert Pipeline(db, rid, client=Pass()).execute() == "待結案"
+    assert remembered(db, pid) == [dict(path="a.py", branch="main", run=rid)]
+    run, client = task(db, pid)
+    assert run["state"] == "已略過" and not client.calls
+    assert run["result"]["ignored_changes"] == ["a.py"]
+    put(root, "b.py", "b=3\n")
+    mixed, client = task(db, pid)
+    assert mixed["state"] == "待結案" and len(client.calls) == 2
+    assert all("local_only_marker" not in prompt and "b=3" in prompt for prompt, _ in client.calls)
+    git(root, "add", "a.py")
+    with pytest.raises(Problem, match="略過條件"):
+        accept(db, mixed["id"])
+    staged, client = task(db, pid)
+    assert "ignored_changes" not in staged["result"]
+    assert "local_only_marker" in client.calls[0][0]
+    git(root, "restore", "--staged", "a.py")
+    put(root, "a.py", "local_only_marker = 456\n")
+    assert "456" in task(db, pid)[1].calls[0][0]
+    forget_rules(db, pid, remembered(db, pid))
+    assert not remembered(db, pid)
+
+
+def test_current_item_uses_live_helpers_and_skips_other_files(repo):
+    from tracedesk.disputes import FIX, unresolved
+    from tracedesk.engine import submit_dispute
+    from tracedesk.single_review import FIX_RESULT
+
+    root, db, pid = repo
+    git(root, "switch", "-c", "feature")
+    put(root, "a.py", "a=90")
+    put(root, "b.py", "b=99")
+    put(root, "gone.py", "unrelated_change = 3")
+
+    class Reviewer(Pass):
+        def ask(self, prompt, schema, *args):
+            if schema == FIX_RESULT:
+                self.calls.append((prompt, schema))
+                return dict(outcome="已修正", reason="查證完成", path="b.py", quote="b=100"), {}
+            answer, usage = super().ask(prompt, schema)
+            if len(self.calls) == 1:
+                answer.update(
+                    verdict="BLOCK",
+                    findings=[
+                        dict(
+                            level="阻擋",
+                            path="a.py",
+                            line=1,
+                            issue="檢查計算",
+                            action="核對",
+                            evidence="a.py 的公式",
+                            fix="調整計算",
+                        )
+                    ],
+                )
+            return answer, usage
+
+    client = Reviewer()
+    rid = db.new_run(pid, REVIEW_ONLY, "計算需求")
+    assert Pipeline(db, rid, client=client).execute() == "需處理"
+    key = next(iter(unresolved(db.run(rid)["result"]["rounds"][-1])))
+    put(root, "b.py", "b=100")
+    put(root, "postman/local.py", "not_indexed = 1")
+    commit(root, "repair")
+    submit_dispute(db, rid, key, FIX, "已調整 b.py，另有 postman/local.py")
+    assert Pipeline(db, rid, client=client).execute() == "單項複核完成", db.run(rid)
+    assert len(client.calls) == 3
+    prompt, schema = client.calls[-1]
+    assert schema == FIX_RESULT and "b=99" in prompt and "b=100" in prompt
+    assert "unrelated_change" not in prompt and "not_indexed" not in prompt
+    version = db.run(rid)["result"]["rulings"][-1]["reviewed_version"]
+    assert set(db.manifest(version)["files"]) == {"a.py", "b.py"}
+
+
+def test_new_commit_needs_approval_before_blob_read(repo, monkeypatch):
+    from tracedesk import files
+
+    root, db, pid = repo
+    before = sync(db, pid)
+    put(root, "new.py", "approved\n")
+    put(root, "hidden.py", "private_marker\n")
+    tip = commit(root, "new files")
+    denied = git(root, "rev-parse", "HEAD:hidden.py").strip()
+    approved = git(root, "rev-parse", "HEAD:new.py").strip()
+    reads = []
+
+    def guard(root, *args, **kwargs):
+        if "cat-file" in args:
+            reads.extend(kwargs["data"].splitlines())
+        return git(root, *args, **kwargs)
+
+    monkeypatch.setattr(files, "git", guard)
+    pending = sync(db, pid)["pending"]
+    assert pending["start"] == before["oid"] and pending["end"] == tip
+    assert denied not in reads and approved not in reads
+    rid = db.new_run(pid, RANGE, "", {"interval": [pending["old"], pending["new"]]})
+    client = Pass()
+
+    def choose(paths):
+        assert paths == {"new.py", "hidden.py"}
+        assert denied not in reads and approved not in reads
+        return {"new.py"}, set()
+
+    assert Pipeline(db, rid, client=client, choose=choose).execute() == "待結案", db.run(rid)
+    assert db.run(rid)["result"]["changes"] == ["new.py"]
+    assert approved in reads and denied not in reads
+    assert all("private_marker" not in p for p, _ in client.calls)
+    accept(db, rid)
+    assert sync(db, pid)["pending"] is None
+
+
 def test_workspace_tracks_all_layers_without_checkout(repo):
     root, db, pid = repo
     git(root, "switch", "-c", "feature")
@@ -99,6 +249,7 @@ def test_workspace_tracks_all_layers_without_checkout(repo):
     put(root, "b.py", "b=201\n")
     (root / "gone.py").unlink()
     put(root, "new.py", "pass\n")
+    db.decide_index(db.project(pid), {"new.py"}, set())
     put(root, "ignore/omitted.py", "ignored\n")
     before = disk(root)
     assert default_branch(root, branches(root)) == "main"
@@ -199,6 +350,7 @@ def test_upstream_only_and_both_changes_are_not_attributed_to_developer(repo):
     git(root, "switch", "feature")
     put(root, "a.py", "a=11\n")
     put(root, "new.py", "n=44\n")
+    db.decide_index(db.project(pid), {"new.py"}, set())
     run, client = task(db, pid)
     scope = run["result"]["scope"]
     assert scope["upstream"] == ["b.py"] and scope["both"] == ["a.py"]
@@ -210,6 +362,7 @@ def test_upstream_only_and_both_changes_are_not_attributed_to_developer(repo):
 def test_accept_rejects_new_tip_or_another_branch_even_if_same_tree(repo):
     root, db, pid = repo
     put(root, "x.py", "data")
+    db.decide_index(db.project(pid), {"x.py"}, set())
     run, _ = task(db, pid)
     git(root, "switch", "-c", "feature")
     with pytest.raises(Problem, match="工作分支"):

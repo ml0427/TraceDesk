@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import time
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer, QUrl
@@ -35,10 +36,11 @@ from PySide6.QtWidgets import (
 )
 
 from . import VERSION
-from .baseline import FIXED, branches, remote_status, sync
+from .baseline import FIXED, branch_sort_key, branches, remote_status, sync
 from .bridge import Codex, Control
+from .changes import StaleReview
 from .dialogs import ImportDialog, IntervalDialog, ProjectDialog, Settings
-from .disputes import unresolved
+from .disputes import FIX, RECHECK, unresolved
 from .engine import (
     LEARN,
     LOCAL,
@@ -52,8 +54,10 @@ from .engine import (
     submit_dispute,
 )
 from .files import Problem, git_root
+from .index_dialog import IndexDialog
 from .panels import History, Memory, ResultDialog, color
 from .reports import usage_text
+from .rereview import prepare as prepare_rereview
 from .store import Store
 from .threads import LINK, thread_id
 from .ui_kit import (
@@ -140,7 +144,16 @@ class Welcome(QWidget):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.resume = btn("開啟專案", owner.open_saved)
-        put(row(self.saved, 12, 14), label("已加入的專案", "muted"), (self.recent, 1), self.resume)
+        self.remove = btn(
+            "移除專案", lambda: owner.remove_project(self.recent.currentData()), "danger"
+        )
+        put(
+            row(self.saved, 12, 14),
+            label("已加入的專案", "muted"),
+            (self.recent, 1),
+            self.resume,
+            self.remove,
+        )
         self.saved.hide()
         put(
             a,
@@ -162,7 +175,7 @@ class Welcome(QWidget):
         put(box, None, main, self.saved, 6)
         features = row(None, 18)
         for n, title, text in [
-            ("01", "追蹤分支", "跟隨本機分支，唯讀比對工作區。"),
+            ("01", "追蹤分支", "選本機或遠端追蹤分支，唯讀比對工作區。"),
             ("02", "分開審查", "每一階段各開新對話，共用必要的程式依據。"),
             ("03", "核對結果", "逐項查看證據，遇到誤判可獨立複核。"),
         ]:
@@ -714,8 +727,16 @@ class Main(QMainWindow):
             text, d.imported, d.original, mode = self.drafts[pid]
             d.prompt.setPlainText(text)
             d.mode.setCurrentText(mode)
-        d.console.clear()
         self.navigate(0)
+        self.reload_last_run()
+        self.watch()
+
+    def reload_last_run(self):
+        d = self.dash
+        pid = self.pid
+        p = self.db.project(pid)
+        d.console.clear()
+        d.mode_changed()
         d.append("工作區就緒  ·  " + p["label"], ink=MINT)
         rows = self.db.runs(pid)
         self.rid = rows[0]["id"] if rows else None
@@ -730,7 +751,6 @@ class Main(QMainWindow):
         else:
             d.append("可以先盤點差異，或帶入原始需求開始審查。", ink=DIM)
         self.footer()
-        self.watch()
 
     def save_draft(self):
         if self.pid:
@@ -753,7 +773,22 @@ class Main(QMainWindow):
         )
         self.dash.footer.setText(text)
         self.dash.footer.setToolTip(text)
-        self.dash.more.setText("查看記憶" if self.db.done(p["current"]) else "建立 AI 記憶")
+        covered = bool(self.db.done(p["current"]))
+        last = self.db.last_memory(p["id"], p["current"])
+        interrupted = last and last["state"] in ("已停止", "中斷", "失敗")
+        self.memory_complete = bool(
+            covered and last and last["state"] == "完成" and last["remaining"] == 0
+        )
+        if self.memory_complete:
+            action = "查看記憶"
+        elif covered:
+            action = "繼續建立記憶"
+        else:
+            action = "重新初始化" if interrupted else "建立 AI 記憶"
+        self.dash.more.setText(action)
+        self.dash.more.setObjectName("primary" if interrupted else "link")
+        self.dash.more.style().unpolish(self.dash.more)
+        self.dash.more.style().polish(self.dash.more)
 
     def add(self, path="", previous=None):
         if self.busy:
@@ -780,6 +815,21 @@ class Main(QMainWindow):
         path = self.db.project(self.pid)["root"]
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
+    def remove_project(self, pid):
+        if self.busy or not pid:
+            return
+        p = self.db.project(pid)
+        if not confirm(
+            self,
+            "移除專案？",
+            f"{p['label']}\n{p['root']}\n\n將永久移除循跡中此專案所有分支的快照、記憶、設定與任務紀錄。原始資料夾和 Git 分支會保留。",
+            "移除專案",
+        ):
+            return
+        self.db.forget(pid)
+        self.drafts.pop(pid, None)
+        self.refresh(home=True)
+
     def settings(self, index=0):
         if self.busy or not self.pid:
             return
@@ -788,14 +838,7 @@ class Main(QMainWindow):
         if not dlg.exec():
             return
         if dlg.action == "forget":
-            if confirm(
-                self,
-                "移除專案？",
-                "將刪除此基準下的所有本機快照、記憶與任務紀錄，無法復原。原始專案會保留。",
-                "移除",
-            ):
-                self.db.forget(self.pid)
-                self.refresh()
+            self.remove_project(self.pid)
         else:
             self.footer()
             if self.pages.currentIndex() == 1:
@@ -806,7 +849,7 @@ class Main(QMainWindow):
     def learn(self):
         if self.busy or not self.pid:
             return
-        if self.pages.currentIndex() == 0 and self.dash.more.text() == "查看記憶":
+        if self.pages.currentIndex() == 0 and self.memory_complete:
             self.navigate(1)
             return
         p = self.db.project(self.pid)
@@ -836,6 +879,7 @@ class Main(QMainWindow):
             d.go,
             d.more,
             self.memory.rules,
+            self.memory.new_files,
             self.memory.pin,
             self.memory.sync,
         ):
@@ -937,9 +981,20 @@ class Main(QMainWindow):
         except Problem as e:
             info(self, e)
             return
+        if (
+            mode == RESOLVE
+            and rid
+            and self.db.run(rid)["result"].get("pending", {}).get("action") == FIX
+        ):
+            mode = FIX
         self.active_mode = mode
         params = dict(initial or {})
-        if mode in (RANGE, REVIEW_ONLY) and not rid and self.dash.imported:
+        if (
+            mode in (RANGE, REVIEW_ONLY)
+            and not rid
+            and self.dash.imported
+            and not params.get("prior_review")
+        ):
             params["imported"] = self.dash.imported | {"edited": request != self.dash.original}
         self.rid = rid or self.db.new_run(self.pid, mode, request, params)
         self.control = Control()
@@ -956,7 +1011,7 @@ class Main(QMainWindow):
                 "  ·  MCP 交接"
                 if self.queue_active
                 else "  ·  重試"
-                if rid and mode != RESOLVE
+                if rid and mode not in (RESOLVE, FIX)
                 else ""
             ),
             ink=MINT,
@@ -965,9 +1020,23 @@ class Main(QMainWindow):
         self.stage = ""
         run_id = self.rid
         control = self.control
+
+        def execute(emit):
+            def choose(paths):
+                reply = Future()
+                emit("index", (paths, reply))
+                while True:
+                    control.check()
+                    try:
+                        return reply.result(timeout=0.2)
+                    except TimeoutError:
+                        continue
+
+            return Pipeline(self.db, run_id, control, emit, choose=choose).execute()
+
         Job(
             self,
-            lambda emit: Pipeline(self.db, run_id, control, emit).execute(),
+            execute,
             self.done,
             self.failure,
             self.progress,
@@ -975,6 +1044,18 @@ class Main(QMainWindow):
 
     def progress(self, kind, msg):
         d = self.dash
+        if kind == "index":
+            paths, reply = msg
+            answer = None
+            try:
+                if self.queue_active:
+                    self.restore()
+                dialog = IndexDialog(self, paths)
+                if dialog.exec():
+                    answer = dialog.selected, dialog.dismissed
+            finally:
+                reply.set_result(answer)
+            return
         if kind == "imported" and self.queue_active:
             text, meta = msg
             d.original = text
@@ -1011,11 +1092,13 @@ class Main(QMainWindow):
         if r.get("rounds"):
             d.flow.mark_round(r["rounds"][-1])
         d.usage.setText(usage_text(r) if self.active_mode != LOCAL else "本機盤點")
-        if state in ("需處理", "待結案", "已過期"):
+        if state in ("需處理", "待結案", "已過期", "已略過", "單項複核完成"):
             d.append("點「查看結果」檢視報告與差異。", ink=GOLD)
             if state == "需處理" and r.get("rounds") and unresolved(r["rounds"][-1]):
                 d.append("有不同看法？在「查看結果 → 提出反證」選擇一項意見複核。", ink=BLUE)
-        if self.active_mode == LEARN and r.get("remaining"):
+        if self.active_mode == LEARN and state == "已停止":
+            d.append(f"已停止，可按「{d.more.text()}」處理未讀區段。", ink=GOLD)
+        elif self.active_mode == LEARN and r.get("remaining"):
             d.append(f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。", ink=GOLD)
         if self.queue_active and r.get("imported"):
             d.append("已保存交接來源與使用者需求，可在報告查看。", ink=DIM)
@@ -1027,7 +1110,7 @@ class Main(QMainWindow):
             )
 
     def restore_draft(self):
-        if not self.queue_active:
+        if not self.queue_active and not self.queue_draft:
             return
         self.queue_active = False
         d = self.dash
@@ -1085,6 +1168,56 @@ class Main(QMainWindow):
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
 
+    def rereview(self, run, dispute=None):
+        if self.busy or self.pid != run["project"]:
+            return
+        try:
+            check_request(run["request"])
+            if dispute:
+                check_request(dispute[2])
+            p = self.db.project(self.pid)
+            initial = prepare_rereview(p, run, dispute)
+            if initial["prior_review"]["base"] != self.db.manifest(p["current"])["rev"]:
+                raise Problem("原比較基準已更新，請確認基準後另開審查。")
+        except Problem as exc:
+            info(self, exc)
+            return
+        d = self.dash
+        if d.prompt.toPlainText().strip():
+            self.queue_draft = d.prompt.toPlainText(), d.imported, d.original, d.mode.currentText()
+        d.mode.setCurrentText(REVIEW_ONLY)
+        d.imported = initial.get("imported")
+        d.original = run["request"]
+        d.prompt.setPlainText(run["request"])
+        d.update_source()
+        self.begin(REVIEW_ONLY, run["request"], initial=initial)
+
+    def stale_prompt(self, run, exc, dispute=None):
+        if run["result"].get("scope", {}).get("kind") != "workspace":
+            info(self, exc)
+            return
+        if dispute and dispute[1] == RECHECK:
+            if confirm(
+                self,
+                "工作區已變動",
+                "要用最新程式碼和剛才的反證，只複核選取的問題嗎？其他項目會保留原有進度。",
+                FIX,
+            ):
+                try:
+                    submit_dispute(self.db, run["id"], dispute[0], FIX, dispute[2])
+                except Problem as error:
+                    info(self, error)
+                    return
+                self.begin(RESOLVE, run["request"], run["id"])
+            return
+        if confirm(
+            self,
+            "審查結果已過期",
+            f"{exc}\n\n沿用任務 #{run['id']} 的需求、比較基準與反證，重新審查最新工作區？原報告會保留。",
+            "重新審查",
+        ):
+            self.rereview(run, dispute)
+
     def result(self, rid=None):
         rid = rid or self.rid
         if not rid:
@@ -1094,6 +1227,9 @@ class Main(QMainWindow):
         if not dlg.exec() or self.busy:
             return
         action = dlg.action
+        if action == "rereview":
+            self.rereview(run)
+            return
         if action == "dismiss":
             self.db.update(rid, state="已捨棄")
             if self.rid == rid:
@@ -1111,15 +1247,30 @@ class Main(QMainWindow):
             self.set_busy(True)
             self.dash.set_state("結案中")
 
+            def try_accept(_):
+                try:
+                    return accept(self.db, rid)
+                except StaleReview as exc:
+                    return exc
+
             def accepted(msg):
+                if isinstance(msg, StaleReview):
+                    self.set_busy(False)
+                    self.dash.set_state("已過期")
+                    self.dash.result.setEnabled(True)
+                    self.stale_prompt(run, msg)
+                    return
                 self.db.event(rid, msg)
                 self.dash.append(msg, ink=MINT)
                 self.done(self.db.run(rid)["state"])
 
-            Job(self, lambda _: accept(self.db, rid), accepted, self.failure)
+            Job(self, try_accept, accepted, self.failure)
         if action == "dispute":
             try:
                 submit_dispute(self.db, rid, *dlg.dispute)
+            except StaleReview as exc:
+                self.stale_prompt(run, exc, dlg.dispute)
+                return
             except Problem as exc:
                 info(self, exc)
                 return
@@ -1199,14 +1350,14 @@ class Main(QMainWindow):
                 return
             self.baseline = data
             self.branch.clear()
-            for ref in data["names"]:
+            for ref in sorted(data["names"], key=branch_sort_key):
                 self.branch.addItem(ref, ref)
             if not data["names"]:
                 self.branch.addItem(FIXED)
             self.branch.setCurrentText(data["ref"])
             self.branch.setEnabled(bool(data["names"]) and not self.busy)
             self.branch.setToolTip(
-                "比較用的本機分支，不會切換工作分支。\n" + data["ref"]
+                "可選本機或遠端追蹤分支，不會切換工作分支。\n" + data["ref"]
                 if data["oid"]
                 else "以加入時的快照為基準"
             )
@@ -1251,7 +1402,7 @@ class Main(QMainWindow):
 
             def populate(names):
                 if self.pid == pid and not self.baseline:
-                    for n in names:
+                    for n in sorted(names, key=branch_sort_key):
                         self.branch.addItem(n, n)
                     self.branch.setEnabled(bool(names) and not self.busy)
 
@@ -1273,7 +1424,7 @@ class Main(QMainWindow):
                 self.remote_check = None
                 self.remote_time = time.monotonic()
                 self.remote.setText(msg)
-                self.remote.setToolTip("唯讀檢查 origin/" + key[1] + "，比較仍使用本機分支。")
+                self.remote.setToolTip("唯讀查詢 origin，基準仍使用已下載的版本。")
 
         Job(
             self,

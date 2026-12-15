@@ -5,22 +5,43 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from .changes import project_root
-from .files import SECRET, Problem, capture, digest, git, git_root, resolve_ref
+from .changes import StaleReview, project_root
+from .display_order import natural_key
+from .files import SECRET, Problem, Snapshot, capture, digest, git, git_root, reason, resolve_ref
 from .knowledge import units
 
 FIXED = "初始快照"
+# Spaces are invalid in Git refs, so even a local branch called origin/main
+# cannot collide with the remote-tracking entry stored in the project.
+REMOTE = "遠端 · "
+
+
+def branch_sort_key(name):
+    return name.startswith(REMOTE), natural_key(name.removeprefix(REMOTE))
+
+
+def branch_ref(name):
+    if name.startswith(REMOTE):
+        return "refs/remotes/" + name.removeprefix(REMOTE)
+    return "refs/heads/" + name
 
 
 def branches(root):
     if not git_root(root):
         return []
-    return (
-        git(root, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads")
-        .decode()
-        .splitlines()
+    rows = git(
+        root, "for-each-ref", "--format=%(refname)%00%(symref)", "refs/heads", "refs/remotes"
     )
+    names = []
+    for row in rows.decode().splitlines():
+        ref, _, symbolic = row.partition("\0")
+        if ref.startswith("refs/heads/"):
+            names.append(ref.removeprefix("refs/heads/"))
+        elif not symbolic:
+            names.append(REMOTE + ref.removeprefix("refs/remotes/"))
+    return names
 
 
 def head(root):
@@ -51,10 +72,10 @@ def selection(db, p, names):
     prior = p["ref"].removeprefix("refs/heads/")
     if prior in names:
         return prior
-    if db.branch(p["id"], p["ref"]):
-        raise Problem("找不到原本的本機分支「" + p["ref"] + "」，請選擇其他基準分支。")
+    if prior.startswith(REMOTE) or db.branch(p["id"], p["ref"]):
+        raise Problem("找不到原本的基準分支「" + p["ref"] + "」，請選擇其他基準分支。")
     if not names and db.manifest(p["base"])["rev"]:
-        raise Problem("找不到本機分支，請確認 Git 資料夾仍存在。")
+        raise Problem("找不到基準分支，請確認 Git 資料夾仍存在。")
     return default_branch(project_root(p), names)
 
 
@@ -80,6 +101,89 @@ def inherited(db, vid, target):
     return cards, done
 
 
+def scoped_snapshot(db, p, vid, patterns, allowed):
+    """Apply new exclusions to the same immutable version, never to today's worktree."""
+    snap = db.snapshot(vid)
+    skipped = dict(snap.skipped)
+    for path, why in snap.skipped.items():
+        if why not in ("自訂排除", "略過目錄"):
+            continue
+        name = path.rstrip("/")
+        if (why == "自訂排除" or reason(name, p["patterns"]) == "自訂排除") and not reason(
+            name, patterns
+        ):
+            if snap.rev:
+                # The excluded bytes were not saved; only this exact commit can restore them.
+                return capture(project_root(p), snap.rev, patterns, allowed=allowed)
+            # An initially excluded folder file has no original bytes. Once included
+            # it is a new workspace file, not a fabricated part of the baseline.
+            del skipped[path]
+    files = {}
+    for path, text in snap.files.items():
+        if path not in allowed:
+            continue
+        # Folder capture prunes matching directories before inspecting children.
+        # A glob such as src/*/generated need not match the child path directly.
+        parent = ""
+        if not snap.rev:
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                name = "/".join(parts[:i])
+                if reason(name, patterns, directory=True) == "自訂排除":
+                    parent = name + "/"
+                    break
+        if parent:
+            skipped[parent] = "略過目錄"
+        elif reason(path, patterns) == "自訂排除":
+            skipped[path] = "自訂排除"
+        else:
+            files[path] = text
+    return Snapshot(files, skipped, snap.rev)
+
+
+def folder_version(p):
+    # Older folder projects persisted accepted worktrees in current; retain their
+    # original baseline until the user explicitly changes its projection.
+    return p["settings"].get("folder_version", p["base"])
+
+
+def index_paths(p):
+    return set(p["settings"]["file_index"])
+
+
+def candidates(db, p, interval=None, check=lambda: None, *, memory=False):
+    """Enumerate eligible paths without requesting file bytes or Git blobs."""
+    root = project_root(p)
+    if interval:
+        refs = []
+        for item in interval:
+            if type(item) is int:
+                m = db.manifest(item)
+                if m["project"] != p["id"] or not m["rev"]:
+                    raise Problem("提交快照不屬於此專案。")
+                item = m["rev"]
+            refs.append(item)
+    else:
+        refs = [] if memory else [""]
+        ref = selection(db, p, branches(root))
+        if ref:
+            refs.append(branch_ref(ref))
+    found = set()
+    for ref in set(refs):
+        capture(root, ref, p["patterns"], check, allowed=set(), pending=found)
+    return found - index_paths(p)
+
+
+def check_index(db, p, *versions):
+    allowed = index_paths(p)
+    for vid in set(versions):
+        m = db.manifest(vid)
+        if m["project"] != p["id"] or any(
+            n not in allowed or reason(n, p["patterns"]) for n in m["files"]
+        ):
+            raise Problem("舊快照含檔案索引以外的內容，請重新審查。")
+
+
 def current_base(db, p, check=lambda: None, name=None):
     """Read a branch at one commit without changing the selected baseline."""
     root = project_root(p)
@@ -87,16 +191,18 @@ def current_base(db, p, check=lambda: None, name=None):
     ref = selection(db, p, names) if name is None else name
     if not ref:
         if names:
-            raise Problem("請選擇本機分支。")
-        return p["ref"], db.snapshot(p["base"])
+            raise Problem("請選擇基準分支。")
+        return p["ref"], db.snapshot(folder_version(p))
     if ref not in names:
-        raise Problem("找不到指定的本機分支。")
-    oid = resolve_ref(root, "refs/heads/" + ref)
+        raise Problem("找不到指定的基準分支。")
+    oid = resolve_ref(root, branch_ref(ref))
     tracked = db.branch(p["id"], ref)
     vid = tracked["tip"] if tracked else p["current"]
-    if db.manifest(vid)["rev"] == oid:
+    manifest = db.manifest(vid)
+    allowed = index_paths(p)
+    if manifest["rev"] == oid and manifest["files"].keys() <= allowed:
         return ref, db.snapshot(vid)
-    return ref, capture(root, oid, p["patterns"], check)
+    return ref, capture(root, oid, p["patterns"], check, allowed=allowed)
 
 
 def sync(db, pid, name=None, check=lambda: None):
@@ -109,10 +215,15 @@ def sync(db, pid, name=None, check=lambda: None):
     if not ref:
         if names or db.manifest(p["base"])["rev"]:
             raise Problem("找不到指定的基準分支。")
-        if p["current"] != p["base"]:
+        fixed = folder_version(p)
+        if p["current"] != fixed:
             # Pre-2.0 folder projects used the last accepted worktree as the baseline.
             db.execute(
-                "UPDATE projects SET current=base WHERE id=? AND current=?", pid, p["current"]
+                "UPDATE projects SET current=? WHERE id=? AND current=? AND patterns=?",
+                fixed,
+                pid,
+                p["current"],
+                p["patterns"],
             )
         return dict(
             ref=p["ref"],
@@ -121,11 +232,11 @@ def sync(db, pid, name=None, check=lambda: None):
             oid="",
             title=FIXED,
             pending=None,
-            changed=p["base"] != p["current"],
-            vid=p["base"],
+            changed=fixed != p["current"],
+            vid=fixed,
         )
     branch = db.branch(pid, ref)
-    oid = resolve_ref(root, "refs/heads/" + ref)
+    oid = resolve_ref(root, branch_ref(ref))
     vid = p["current"]
     changed = (
         not branch or p["ref"] != ref or branch["tip"] != vid or db.manifest(vid)["rev"] != oid
@@ -139,13 +250,13 @@ def sync(db, pid, name=None, check=lambda: None):
         if not branch and ref == p["ref"].removeprefix("refs/heads/"):
             original = db.manifest(p["base"])
             if original["rev"]:
-                anchor = original["id"]
+                anchor = p["settings"].get("scoped_base", original["id"])
             if origin != p["base"]:
-                previous, done = inherited(db, p["base"], snap)
+                previous, done = inherited(db, p["settings"].get("scoped_base", p["base"]), snap)
                 cards.extend(previous)
                 covered.update(done)
         check()
-        if resolve_ref(root, "refs/heads/" + ref) != oid:
+        if resolve_ref(root, branch_ref(ref)) != oid:
             raise Problem("同步期間分支有新提交，請重新整理。")
         prior = (
             branch["tip"]
@@ -157,7 +268,11 @@ def sync(db, pid, name=None, check=lambda: None):
             prior_files = db.manifest(prior)["files"]
             if any(prior_files.get(n) != digest(t) for n, t in snap.files.items()):
                 learn = prior
-        elif not branch and not covered:
+        elif (
+            not branch
+            and not covered
+            and not (ref == p["ref"] and p["settings"].get("exclusion_revision"))
+        ):
             learn = -1
         vid = db.follow(p, ref, snap, anchor, cards, covered, learn)
         branch = db.branch(pid, ref)
@@ -184,19 +299,51 @@ def sync(db, pid, name=None, check=lambda: None):
     )
 
 
+def _https_origin(url):
+    """Use the system Git credential helper, never put origin userinfo in argv."""
+    if re.search(r"[\s\\?#\x00-\x1f\x7f]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or not parts.path.strip("/")
+            or parts.netloc.count("@") > 1
+            or parts.password is not None
+            or parts.port == 0
+        ):
+            return None
+    except ValueError:
+        return None
+    host = parts.netloc.rpartition("@")[2]
+    if not re.fullmatch(r"(?:[\w.-]+|\[[\da-fA-F:.]+\])(?::[0-9]+)?", host):
+        return None
+    return "https://" + host + parts.path
+
+
 def remote_status(root, ref, local):
     """Contact only the configured origin, without fetching objects or moving refs."""
     if not local:
         return ""
+    if ref.startswith(REMOTE):
+        remote_name, _, ref = ref.removeprefix(REMOTE).partition("/")
+        if remote_name != "origin" or not ref:
+            return "僅使用遠端追蹤快照"
     try:
-        url = git(root, "remote", "get-url", "origin").decode().strip()
+        url = git(root, "remote", "get-url", "origin").decode().rstrip("\r\n")
     except Problem:
         return "未設 origin"
+    except UnicodeError:
+        return "略過此遠端位址"
     # Run outside the repo so remote helpers, credentials and sshCommand from
     # untrusted local git config are never executed. Never print a URL.
-    if not (
-        re.fullmatch(r"https://[^/\s@]+/[^\s]+", url)
-        or re.fullmatch(r"ssh://(?:[\w.-]+@)?[\w.-]+(?::\d+)?/[\w./~+-]+", url)
+    if url.lower().startswith("https://"):
+        url = _https_origin(url)
+        if not url:
+            return "略過此遠端位址"
+    elif not (
+        re.fullmatch(r"ssh://(?:[\w.-]+@)?[\w.-]+(?::\d+)?/[\w./~+-]+", url)
         or re.fullmatch(r"[\w.-]+@[\w.-]+:[\w./~+-]+", url)
         or (Path(url).is_absolute() and not url.startswith(("\\\\", "//")))
     ):
@@ -266,7 +413,9 @@ def workspace_scope(root, ref, base, work, patterns, check=lambda: None, at_head
             scope["unrelated"] = True
         else:
             if ancestor != base.rev:
-                common = capture(root, ancestor, patterns, check)
+                common = capture(
+                    root, ancestor, patterns, check, allowed=base.files.keys() | work.files.keys()
+                )
                 upstream = set(common.delta(base)) & set(base.delta(work))
                 local = set(common.delta(work))
                 scope.update(upstream=sorted(upstream - local), both=sorted(upstream & local))
@@ -277,9 +426,9 @@ def freeze_workspace(db, p, check=lambda: None):
     root = project_root(p)
     ref, base = current_base(db, p, check)
     start = head(root)
-    work = capture(root, patterns=p["patterns"], check=check)
+    work = capture(root, patterns=p["patterns"], check=check, allowed=index_paths(p))
     scope = workspace_scope(root, ref, base, work, p["patterns"], check, start)
-    if start != head(root) or (base.rev and resolve_ref(root, "refs/heads/" + ref) != base.rev):
+    if start != head(root) or (base.rev and resolve_ref(root, branch_ref(ref)) != base.rev):
         raise Problem("讀取時工作分支或基準已改變，請重新交接。")
     return base, work, scope
 
@@ -289,7 +438,7 @@ def verify_branch(p, scope):
         return
     root = project_root(p)
     if scope.get("base"):
-        if resolve_ref(root, "refs/heads/" + scope["branch"]) != scope["base"]:
+        if resolve_ref(root, branch_ref(scope["branch"])) != scope["base"]:
             raise Problem("基準分支有新提交，請重新審查。")
     if "tip" in scope and head(root) != (scope["head"], scope["tip"]):
-        raise Problem("工作分支已變更，請重新審查。")
+        raise StaleReview("工作分支已變更，請重新審查。")

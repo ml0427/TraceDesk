@@ -4,10 +4,30 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
-from .baseline import describe, freeze_workspace, sync, verify_branch
+from .baseline import (
+    candidates,
+    check_index,
+    describe,
+    freeze_workspace,
+    index_paths,
+    sync,
+    verify_branch,
+)
 from .bridge import Codex, Control, validate
-from .changes import project_root, test_snapshot, verify
-from .disputes import DISMISS, RECHECK, RISK, ROLES, recalled, record, unresolved
+from .changes import StaleReview, project_root, test_snapshot, verify
+from .disputes import (
+    DISMISS,
+    FIX,
+    FIX_CLOSED,
+    RECHECK,
+    REMEMBER,
+    RISK,
+    ROLES,
+    SKIP,
+    recalled,
+    record,
+    unresolved,
+)
 from .files import SECRET, Problem, Stopped, capture, digest, resolve_ref
 from .knowledge import (
     MEMORY,
@@ -19,8 +39,12 @@ from .knowledge import (
     memory_prompt,
     review_prompt,
 )
+from .rereview import context as previous_questions
+from .single_review import check_one
+from .single_review import finish as finish_single
 from .store import Store, dump
 from .threads import compose
+from .waivers import matching, review_view, validate_rule
 
 LEARN = "建立記憶"
 REVIEW_ONLY = "審查變更"
@@ -32,6 +56,8 @@ MODES = (*REVIEW_MODES, LEARN, LOCAL)
 
 
 def stages(mode):
+    if mode == FIX:
+        return ["讀取快照", FIX, "整理結果"]
     if mode == RESOLVE:
         return ["讀取快照", RESOLVE, "執行測試", "整理結果"]
     if mode == LEARN:
@@ -49,7 +75,12 @@ def check_request(request):
 
 
 def relevant_settings(settings):
-    return digest(dump({k: settings[k] for k in ("rules", "tests", "pins", "handoff_tests")}))
+    policy = {k: settings[k] for k in ("rules", "tests", "pins", "handoff_tests")}
+    if "file_index" in settings:
+        policy["file_index"] = settings["file_index"]
+    if settings.get("exclusion_revision"):
+        policy["exclusion_revision"] = settings["exclusion_revision"]
+    return digest(dump(policy))
 
 
 def pin_violations(settings, snapshot):
@@ -69,15 +100,21 @@ def verify_scope(store, run, p, check=lambda: None):
     if run["mode"] not in REVIEW_MODES or not scope:
         raise Problem("舊版任務僅保留紀錄，請重新審查目前工作區。")
     if r.get("policy") != relevant_settings(p["settings"]):
-        raise Problem("規範、鎖定內容或測試指令已變更，請重新審查。")
+        raise StaleReview("索引、規範、鎖定內容或測試指令已變更，請重新審查。")
+    check_index(store, p, run["parent"], run["target"])
     if scope["kind"] != "range":
         if p["current"] != run["parent"] or p["ref"] != scope["branch"]:
             raise Problem("基準分支已變更，請重新審查。")
         verify_branch(p, scope)
+        frozen = store.snapshot(run["target"])
         verify(
-            store.snapshot(run["target"]),
-            capture(project_root(p), patterns=p["patterns"], check=check),
+            frozen,
+            capture(project_root(p), patterns=p["patterns"], check=check, allowed=index_paths(p)),
         )
+        if r.get("ignored_changes"):
+            active = matching(store, p, scope, store.snapshot(run["parent"]), frozen)
+            if not set(r["ignored_changes"]).issubset(active):
+                raise StaleReview("略過條件或 Git 暫存狀態已變更，請重新審查。")
 
 
 def submit_dispute(store, rid, key, action, note):
@@ -85,7 +122,9 @@ def submit_dispute(store, rid, key, action, note):
     r = run["result"]
     p = store.project(run["project"])
     note = note.strip()
-    if action not in (RECHECK, DISMISS, RISK) or not note:
+    if not note and action in (SKIP, REMEMBER):
+        note = "使用者選擇" + action
+    if action not in (FIX, RECHECK, DISMISS, RISK, SKIP, REMEMBER) or (not note and action != FIX):
         raise Problem("請填寫反證或裁決理由。")
     check_request(note)
     retryable = (
@@ -103,8 +142,15 @@ def submit_dispute(store, rid, key, action, note):
         or not set(ROLES).issubset(c["role"] for c in rd["checks"])
     ):
         raise Problem("沒有可處理的完整審查結果。")
+    if action == FIX:
+        if run["mode"] != REVIEW_ONLY or r.get("scope", {}).get("kind") != "workspace":
+            raise Problem("只有工作區審查可以用最新程式複核單一問題。")
+        r["pending"] = dict(key=key, action=action, note=note)
+        store.update(rid, state="執行中", result=r)
+        return
     if not r.get("scope") and run["mode"] == REVIEW_ONLY and run["source"] == run["target"]:
         # v1.1 review-only reports stored the same two endpoints, but no scope.
+        check_index(store, p, run["parent"], run["target"])
         previous_policy = digest(dump({k: p["settings"][k] for k in ("rules", "tests", "pins")}))
         if r.get("policy") != previous_policy:
             raise Problem("舊任務的規範或測試設定不符，請重新審查。")
@@ -115,6 +161,14 @@ def submit_dispute(store, rid, key, action, note):
         r["scope"] = scope
         r["policy"] = relevant_settings(p["settings"])
     verify_scope(store, run, p)
+    if action == REMEMBER:
+        validate_rule(
+            p,
+            r["scope"],
+            unresolved(rd)[key][1]["path"],
+            store.snapshot(run["parent"]),
+            store.snapshot(run["target"]),
+        )
     r["pending"] = dict(key=key, action=action, note=note)
     store.update(rid, state="執行中", result=r)
 
@@ -146,7 +200,8 @@ def accept(store, rid):
 
 
 class Pipeline:
-    def __init__(self, store: Store, rid, control=None, emit=None, client=None):
+    def __init__(self, store: Store, rid, control=None, emit=None, client=None, choose=None):
+        self.choose = choose
         self.db = store
         self.id = rid
         self.control = control or Control()
@@ -232,6 +287,65 @@ class Pipeline:
         self.r["card_count"] = len(cards)
         return len(cards)
 
+    def confirm_files(self):
+        """Only an interactive choice may extend a project index."""
+        if self.choose is None:
+            return
+        scope = self.r.get("scope", {})
+        handoff = self.r.get("handoff")
+        if handoff:
+            paths = set(scope.get("pending_files", []))
+            if not paths or self.r.get("index_confirmed"):
+                return
+            if self.r["policy"] != relevant_settings(self.opts):
+                raise Problem("交接後專案設定已變更，請重新交接。")
+        elif self.run["target"] or self.r.get("incremental"):
+            return
+        else:
+            paths = candidates(
+                self.db,
+                self.p,
+                self.r.get("interval"),
+                self.control.check,
+                memory=self.mode == LEARN,
+            )
+        paths -= set(self.opts.get("index_dismissed", []))
+        if not paths:
+            return
+        answer = self.choose(frozenset(paths))
+        self.control.check()
+        if answer is None:
+            raise Stopped("已取消新增檔案確認，未執行審查。")
+        selected, dismissed = answer
+        if not (selected | dismissed) <= paths or selected & dismissed:
+            raise Problem("請重新確認新增檔案。")
+        if selected or dismissed:
+            self.db.decide_index(self.p, selected, dismissed)
+            self.p = self.db.project(self.pid)
+            self.opts = self.p["settings"]
+        self.log(f"新增檔案 {len(paths)} 個，納入 {len(selected)} 個，其餘未讀取。")
+        if handoff and selected:
+            # New bytes can only be frozen after confirmation. Never substitute
+            # a newer copy of a file that was already frozen at handoff.
+            base, work, fresh = freeze_workspace(self.db, self.p, self.control.check)
+            for key in ("base", "head", "tip", "branch"):
+                if fresh[key] != scope[key]:
+                    raise Problem("確認新增檔案期間分支已變動，請重新交接。")
+            for snap, vid in ((base, self.run["parent"]), (work, self.run["target"])):
+                prior = self.db.manifest(vid)
+                if {n: digest(t) for n, t in snap.files.items() if n not in selected} != prior[
+                    "files"
+                ]:
+                    raise Problem("交接時的檔案已變動，請重新交接。")
+            parent = self.db.save(self.pid, base)
+            target = self.db.save(self.pid, work)
+            self.r["scope"] = fresh
+            self.r["policy"] = relevant_settings(self.opts)
+            self.persist(parent=parent, source=target, target=target)
+            self.run = self.db.run(self.id)
+        self.r["index_confirmed"] = True
+        self.persist()
+
     def endpoints(self):
         # Once captured, retries, adjudications and MCP jobs all reuse the same pair.
         scope = self.r.get("scope")
@@ -258,15 +372,23 @@ class Pipeline:
                         title = describe(root, oid)
                     except Problem:
                         title = "已保存的分支快照  ·  " + m["created"][:10]
-                    vid = item
+                    tracked = self.db.branch(self.pid, self.p["ref"])
+                    if (
+                        tracked
+                        and item in (tracked["anchor"], tracked["tip"])
+                        and m["files"].keys() <= index_paths(self.p)
+                    ):
+                        details.append((oid, title))
+                        ids.append(item)
+                        continue
                 else:
                     oid = resolve_ref(root, item)
                     title = describe(root, oid)
-                    vid = self.db.save(
-                        self.pid, capture(root, oid, self.p["patterns"], self.control.check)
-                    )
+                snap = capture(
+                    root, oid, self.p["patterns"], self.control.check, allowed=index_paths(self.p)
+                )
                 details.append((oid, title))
-                ids.append(vid)
+                ids.append(self.db.save(self.pid, snap))
             (start, left), (end, right) = details
             self.r["scope"] = dict(
                 kind="range", branch=self.p["ref"], base=start, end=end, left=left, right=right
@@ -276,6 +398,10 @@ class Pipeline:
             status = sync(self.db, self.pid, check=self.control.check)
             self.p = self.db.project(self.pid)
             parent = self.p["current"]
+            if previous := self.r.get("prior_review"):
+                if previous["branch"] != self.p["ref"] or previous["base"] != status["oid"]:
+                    raise Problem("原比較基準已變更，請確認分支後另開審查。")
+                self.log(f"重新審查 #{previous['id']}，已沿用原需求與比較基準。")
             if self.mode == LEARN:
                 self.db.claim_memory(self.p)
                 if self.r.get("incremental") and self.run["parent"] != parent:
@@ -311,7 +437,11 @@ class Pipeline:
         self.r.pop("error", None)
         self.persist(state="執行中")
         self.step("讀取快照")
+        if self.r.get("pending", {}).get("action") == FIX:
+            return check_one(self)
+        self.confirm_files()
         vid, target = self.endpoints()
+        check_index(self.db, self.p, vid, target)
         old = self.db.snapshot(vid)
         scope = self.r["scope"]
         if self.mode == LEARN:
@@ -361,6 +491,17 @@ class Pipeline:
         ]
         if protected:
             raise Problem("規範檔在排除範圍內，無法完整檢查：" + "、".join(protected[:8]))
+        ignored = matching(self.db, self.p, scope, old, source)
+        self.r.pop("ignored_changes", None)
+        if ignored:
+            self.r["ignored_changes"] = sorted(ignored)
+            self.log("依記住的本機修改略過 AI 審查：" + "、".join(sorted(ignored)))
+            changed = [name for name in changed if name not in ignored]
+            if not changed and not self.r["missing_pins"]:
+                self.r["reason"] = "所有差異都符合略過條件，未執行 AI 審查或測試。"
+                return "已略過"
+        review_old = review_view(old, ignored)
+        review_source = review_view(source, ignored)
         handoff = self.r.get("handoff")
         if handoff and not self.r.get("imported"):
             if not self.opts["handoff"]:
@@ -375,7 +516,7 @@ class Pipeline:
             self.persist(request=self.request)
             self.emit("imported", (self.request, meta))
             self.log(f"已取用 {len(meta['ids'])} 則使用者訊息，未匯入 AI 回覆。")
-        cards = self.db.cards(vid)
+        cards = [c for c in self.db.cards(vid) if c["path"] in review_old.files]
         guide_files = {
             n
             for n in old.files.keys() | source.files.keys()
@@ -397,24 +538,34 @@ class Pipeline:
         self.r["rounds"] = [rd]
         self.r.pop("passed", None)
         self.persist()
-        chunks = list(diff_chunks(old, source))
-        if not chunks:
+        chunks = list(diff_chunks(review_old, review_source))
+        if not chunks and not self.r["missing_pins"]:
             return "無差異"
         if len(chunks) > self.opts["batch"]:
             raise Problem(
                 f"差異需要 {len(chunks)} 批，超過目前每階段 {self.opts['batch']} 批的限制。請縮小範圍或調高單階段上限。"
             )
         issues = []
-        past = recalled(rulings, source)
+        past = recalled(rulings, review_source)
         for role in ROLES:
             self.step(role)
             for i, (paths, diff) in enumerate(chunks, 1):
                 self.log(f"{label}  ·  {i} / {len(chunks)}  ·  {len(paths)} 個檔案")
                 guides = guidance(
-                    old, paths, requirements(self.opts), cards, self.request, decisions, source
+                    review_old,
+                    paths,
+                    requirements(self.opts),
+                    cards,
+                    self.request,
+                    decisions,
+                    review_source,
                 )
                 guides += self.scope_notes(scope, paths)
-                prompt = review_prompt(role, self.request, guides + past, diff, paths, old, source)
+                questions = previous_questions(self.r.get("prior_review"), role, paths)
+                guides += questions
+                prompt = review_prompt(
+                    role, self.request, guides + past, diff, paths, review_old, review_source
+                )
                 check = self.ask(prompt, REVIEW, f"{i}-{role}")
                 if not check["summary"].strip():
                     self.db.execute(
@@ -434,7 +585,10 @@ class Pipeline:
                     and check["verdict"] == "PASS"
                 ):
                     check["verdict"] = "BLOCK"
-                rd["checks"].append(check | dict(role=role, origin=label, part=i))
+                entry = check | dict(role=role, origin=label, part=i, paths=paths)
+                if questions:
+                    entry["revisited"] = True
+                rd["checks"].append(entry)
                 if check["verdict"] != "PASS":
                     issues.append(check)
                 self.log(
@@ -527,6 +681,11 @@ class Pipeline:
         self.step(RESOLVE, pending["action"])
         if not pending.get("recorded"):
             record(self, old, proposal, pending)
+        if any(
+            rule["action"] == FIX and rule["outcome"] in FIX_CLOSED
+            for rule in self.r.get("rulings", [])
+        ):
+            return finish_single(self, rd)
         if any(
             c["verdict"] != "PASS" and not c.get("cleared") for c in rd["checks"]
         ) or pin_violations(self.opts, proposal):

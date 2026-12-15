@@ -8,7 +8,9 @@ import re
 from collections import Counter
 from pathlib import PurePosixPath
 
+from .display_order import path_key
 from .files import Problem, digest
+from .method_context import definitions
 
 STR = {"type": "string"}
 INT = {"type": "integer"}
@@ -131,13 +133,19 @@ def index_details(path, source):
     return "\n".join(info)
 
 
-def overview(snap):
-    exts = Counter(PurePosixPath(n).suffix or "無副檔名" for n in snap.files)
-    folders = Counter(n.split("/")[0] if "/" in n else "根目錄" for n in snap.files)
-    guides = [n for n in snap.files if PurePosixPath(n).name.casefold() in GUIDES]
+def overview(snap, *, display=False):
+    return scope_overview(snap.files, len(snap.skipped), display=display)
+
+
+def scope_overview(files, skipped_count, *, display=False):
+    exts = Counter(PurePosixPath(n).suffix or "無副檔名" for n in files)
+    folders = Counter(n.split("/")[0] if "/" in n else "根目錄" for n in files)
+    guides = [n for n in files if PurePosixPath(n).name.casefold() in GUIDES]
+    if display:
+        guides.sort(key=path_key)
     return "\n".join(
         [
-            f"納入 {len(snap.files):,} 個文字檔，排除 {len(snap.skipped):,} 個項目。",
+            f"納入 {len(files):,} 個文字檔，排除 {skipped_count:,} 個項目。",
             "類型  " + "  ·  ".join(f"{ext} {count}" for ext, count in exts.most_common(12)),
             "範圍  " + "  ·  ".join(f"{ext} {count}" for ext, count in folders.most_common(15)),
             "規範與設定  " + ("、".join(guides[:30]) or "尚未辨識到"),
@@ -472,6 +480,26 @@ clarification 只在需求特別提出疑慮且本批有充分依據時，用一
 """
 
 
+def java_call_context(old, target, paths, diff, budget):
+    """Show actual implementations referenced in the diff, including unchanged helpers."""
+    files = [p for p in paths if p.endswith(".java") and p in target.files]
+    if not files:
+        return ""
+    names = set(re.findall(r"\b([a-zA-Z_$][a-zA-Z0-9_$]{3,})\s*\(", diff))
+    found = []
+    for path in files:
+        for name, blocks in definitions(target.files[path], names).items():
+            for block in blocks:
+                status = "與比較基準逐字相同" if block in old.files.get(path, "") else "待審查版本"
+                found.append((-len(name), f"\n--- {path} · {name}（{status}）---\n{block}\n"))
+    pieces = []
+    for _, piece in sorted(found, key=lambda row: row[0]):
+        if len(piece) <= budget:
+            pieces.append(piece)
+            budget -= len(piece)
+    return "".join(pieces)
+
+
 def review_prompt(role, request, guides, diff, paths, old, target):
     focus = (
         "只審查業務邏輯。逐一對照允許變更與原有條件、邊界、錯誤路徑、狀態、呼叫端與測試。指出可重現的行為差異。不要評論風格。"
@@ -487,6 +515,8 @@ def review_prompt(role, request, guides, diff, paths, old, target):
     room = 110000 - len(guides) - len(diff) - len(request)
     if room < 1200:
         raise Problem("本批差異和規範超出上下文限制。請分開修改或縮小範圍。")
+    methods = java_call_context(old, target, paths, diff, min(25000, room // 3))
+    room -= len(methods)
     extra = context(old, related(old, paths, query), min(21000, room // 2), query=query)
     # Include the current helpers and tests, including unchanged files referenced
     # by the patch. A diff alone is a poor witness for path/escape semantics.
@@ -502,7 +532,7 @@ def review_prompt(role, request, guides, diff, paths, old, target):
         )
     ]
     ordered = list(dict.fromkeys([*direct[:8], *refs]))
-    current = context(target, ordered, min(25000, room // 2), False, query)
+    current = methods + context(target, ordered, min(25000, room // 2), False, query)
     return (
         HEADER
         + focus

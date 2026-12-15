@@ -88,7 +88,7 @@ def safe_name(name: str) -> bool:
     )
 
 
-def reason(name: str, patterns: str = "") -> str:
+def reason(name: str, patterns: str = "", *, directory=False) -> str:
     if not safe_name(name):
         return "不支援的路徑"
     path = name.casefold()
@@ -103,18 +103,45 @@ def reason(name: str, patterns: str = "") -> str:
         or any(x in parts for x in ("secrets", ".secrets"))
     ):
         return "敏感檔名"
-    for glob in patterns.splitlines():
-        pattern = glob.strip().casefold().replace("\\", "/").rstrip("/")
-        if pattern and (
-            path == pattern
-            or path.startswith(pattern + "/")
-            or fnmatch.fnmatchcase(path, pattern)
-            or ("/" not in pattern and any(fnmatch.fnmatchcase(x, pattern) for x in parts))
-        ):
-            return "自訂排除"
     if base.rsplit(".", 1)[-1] in NON_TEXT or base.endswith((".min.js", ".min.css")):
         return "二進位或產物"
-    return ""
+    excluded = False
+    for glob in reversed(patterns.splitlines()):
+        pattern = glob.strip().replace("\\", "/")
+        # Rooted entries are literal file paths. They override general rules,
+        # never the built-in exclusions above or a whole directory.
+        if pattern.startswith(("/", "!/")):
+            if not directory and pattern.removeprefix("!") == "/" + name:
+                return "" if pattern.startswith("!") else "自訂排除"
+            continue
+        pattern = pattern.casefold().rstrip("/")
+        if (
+            pattern
+            and not excluded
+            and (
+                path == pattern
+                or path.startswith(pattern + "/")
+                or fnmatch.fnmatchcase(path, pattern)
+                or ("/" not in pattern and any(fnmatch.fnmatchcase(x, pattern) for x in parts))
+            )
+        ):
+            excluded = True
+    return "自訂排除" if excluded else ""
+
+
+def toggle_exclusion(patterns: str, name: str, exclude: bool) -> str:
+    """Edit only this file's literal rule and preserve any broader user patterns."""
+    if reason(name) or name.splitlines() != [name]:
+        raise Problem("此項目由內建規則排除，無法單獨變更。")
+    literal = "/" + name
+    lines = [
+        line
+        for line in patterns.splitlines()
+        if line.strip().replace("\\", "/") not in (literal, "!" + literal)
+    ]
+    if bool(reason(name, "\n".join(lines))) != exclude:
+        lines.append(literal if exclude else "!" + literal)
+    return "\n".join(lines)
 
 
 def is_link(p: Path) -> bool:
@@ -281,11 +308,25 @@ class Snapshot:
 
 
 def capture(
-    root: Path, ref: str = "", patterns: str = "", check: Callable = lambda: None
+    root: Path,
+    ref: str = "",
+    patterns: str = "",
+    check: Callable = lambda: None,
+    *,
+    allowed: set[str] | None = None,
+    pending: set[str] | None = None,
 ) -> Snapshot:
+    """Only initial registration is unrestricted. Check eligibility before opening any file."""
     root = root_of(root)
     snap = Snapshot()
     seen = set()
+
+    def outside_index(name):
+        if allowed is None or name in allowed:
+            return False
+        if pending is not None:
+            pending.add(name)
+        return True
 
     def skip(name, length=0):
         check()
@@ -314,7 +355,7 @@ def capture(
             if mode not in (b"100644", b"100755") or kind != b"blob":
                 snap.skipped[name] = "連結或子模組"
                 continue
-            if skip(name, int(length)):
+            if skip(name, int(length)) or outside_index(name):
                 continue
             total += int(length)
             if total > MAX_TOTAL or len(queue) >= MAX_FILES:
@@ -360,7 +401,11 @@ def capture(
                 for sub in list(dirs):
                     folder = Path(parent) / sub
                     rel = folder.relative_to(root).as_posix()
-                    if reason(rel, patterns) or is_link(folder) or (folder / ".git").exists():
+                    if (
+                        reason(rel, patterns, directory=True)
+                        or is_link(folder)
+                        or (folder / ".git").exists()
+                    ):
                         dirs.remove(sub)
                         snap.skipped[rel + "/"] = "略過目錄"
                 paths.extend((Path(parent) / n).relative_to(root).as_posix() for n in files)
@@ -379,6 +424,8 @@ def capture(
                 continue
             if p.stat().st_size > MAX_FILE:
                 snap.skipped[name] = "大於 2 MiB"
+                continue
+            if outside_index(name):
                 continue
             with p.open("rb") as f:
                 data = f.read(MAX_FILE + 1)

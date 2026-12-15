@@ -19,13 +19,15 @@ from PySide6.QtWidgets import (
 )
 
 from . import VERSION
-from .baseline import FIXED, branches, default_branch
+from .baseline import FIXED, branch_ref, branch_sort_key, branches, default_branch
 from .bridge import Codex, cli_version
 from .changes import parse_tests
+from .display_order import path_key
 from .engine import check_request
 from .files import Problem, capture, git_root, refs, root_of
 from .handoff import install
-from .knowledge import batches, overview
+from .knowledge import batches
+from .scope_dialog import ScopeDialog
 from .threads import LINK, compose, message_label, thread_id
 from .ui_kit import (
     Choice,
@@ -43,6 +45,7 @@ from .ui_kit import (
     row,
     view,
 )
+from .waivers import forget_rules, remembered
 
 
 class ProjectDialog(QDialog):
@@ -91,7 +94,11 @@ class ProjectDialog(QDialog):
         put(
             box,
             label("加入工作區", "headline"),
-            label("基準跟隨所選的本機分支。切換比較對象不會切換工作區的分支。", "muted", True),
+            label(
+                "可選本機或遠端追蹤分支。遠端使用已下載的版本，請先用 Git fetch 更新。切換基準不會切換工作分支。",
+                "muted",
+                True,
+            ),
             self.options,
             self.learn,
             label(
@@ -160,12 +167,12 @@ class ProjectDialog(QDialog):
 
         def ready(result):
             names, preferred = result
-            for ref in names:
+            for ref in sorted(names, key=branch_sort_key):
                 self.ref.addItem(ref, ref)
             if names:
                 self.ref.setCurrentText(preferred)
             else:
-                self.ref.addItem("初始快照（此資料夾尚無本機分支）", "")
+                self.ref.addItem("初始快照（此資料夾尚無可選分支）", "")
             self.busy(False)
             self.reset()
             if not git_root(root):
@@ -211,37 +218,29 @@ class ProjectDialog(QDialog):
             return
         self.ref_name = ref or FIXED
         if ref:
-            ref = "refs/heads/" + ref
+            ref = branch_ref(ref)
         self.busy(True)
         self.hint.setText("正在掃描專案，尚未傳送內容…")
 
-        def done(s):
-            if not s.files:
-                self.fail("沒有可分析的文字檔，請調整範圍。")
-                return
-            self.snap = s
-            self.busy(False)
-            self.hint.setText(
-                f"納入 {len(s.files):,} 個文字檔  ·  {s.size / 1048576:.2f} MiB  ·  排除 {len(s.skipped):,} 個項目\n基準  {self.ref_name}  ·  AI 分析共 {sum(1 for _ in batches(s))} 批"
-            )
-            self.cont.setText("加入專案")
+        Job(self, lambda _: capture(self.root, ref, patterns), self.scanned, self.fail)
 
-        Job(self, lambda _: capture(self.root, ref, patterns), done, self.fail)
+    def scanned(self, s):
+        if not s.files:
+            self.fail("沒有可分析的文字檔，請調整範圍。")
+            return
+        self.snap = s
+        self.busy(False)
+        self.hint.setText(
+            f"納入 {len(s.files):,} 個文字檔  ·  {s.size / 1048576:.2f} MiB  ·  排除 {len(s.skipped):,} 個項目\n基準  {self.ref_name}  ·  AI 分析共 {sum(1 for _ in batches(s))} 批"
+        )
+        self.cont.setText("加入專案")
 
     def filelist(self):
-        d = QDialog(self)
-        d.setWindowTitle("本次掃描範圍")
-        d.resize(620, 520)
-        tabs = QTabWidget()
-        tabs.addTab(
-            view(overview(self.snap) + "\n\n" + "\n".join(sorted(self.snap.files)), True), "納入"
-        )
-        tabs.addTab(
-            view("\n".join(f"{v}   {k}" for k, v in self.snap.skipped.items()) or "無", True),
-            "排除",
-        )
-        put(col(d, 10, 16), tabs, put(row(), None, btn("關閉", d.accept)))
-        d.exec()
+        d = ScopeDialog(self, self.root, self.snap, self.patterns.toPlainText())
+        if d.exec():
+            self.patterns.setPlainText(d.patterns)
+            self.scanned(d.snap)
+        d.deleteLater()
 
 
 def spin(value, low, high):
@@ -299,6 +298,7 @@ class Settings(QDialog):
         self.mcp_status = label("連接後，在 Codex 新對話中說「交給循跡檢查」即可。", "muted", True)
         self.connecting = False
         self.checked_mcp = False
+        self.saving = False
         model = QWidget()
         form = QFormLayout()
         form.setSpacing(11)
@@ -387,6 +387,41 @@ class Settings(QDialog):
             ),
             None,
         )
+        exclusions = QWidget()
+        self.patterns = QPlainTextEdit()
+        self.patterns.setAccessibleName("專案永久排除")
+        self.patterns.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.patterns.setPlainText(self.p["patterns"])
+        self.patterns.setPlaceholderText(
+            "每行一個相對路徑、資料夾或萬用字元，例如 docs/private 或 *.csv"
+        )
+        self.waivers = QListWidget()
+        self.waivers.setAccessibleName("記住並略過的變更")
+        for rule in sorted(remembered(db, pid), key=lambda r: (r["branch"], path_key(r["path"]))):
+            item = QListWidgetItem(f"{rule['path']}  ·  {rule['branch']}  ·  #{rule['run']}")
+            item.setToolTip(item.text())
+            item.setData(Qt.ItemDataRole.UserRole, rule)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.waivers.addItem(item)
+        put(
+            col(exclusions, 8, (2, 10, 2, 0)),
+            label("專案永久排除", "section"),
+            label(
+                "每行一條規則，適用於所有分支。/路徑 只排除該檔案，!/路徑 則單獨納入。儲存後會重算基準，請重新審查；歷史快照仍保留。",
+                "muted",
+                True,
+            ),
+            (self.patterns, 1),
+            label("記住並略過的變更", "section"),
+            label(
+                "勾選要解除的項目，再按「儲存設定」。"
+                if self.waivers.count()
+                else "目前沒有記住的變更。",
+                "muted",
+                True,
+            ),
+            (self.waivers, 1),
+        )
         storage = QWidget()
         self.delete_btn = btn("移除此專案紀錄", lambda: self.finish("forget"), "danger")
         put(
@@ -417,6 +452,7 @@ class Settings(QDialog):
             (tests, "測試與同步"),
             (mcp, "MCP 交接"),
             (storage, "資料管理"),
+            (exclusions, "排除管理"),
         ]:
             self.tabs.addTab(w, title)
         put(
@@ -542,7 +578,7 @@ class Settings(QDialog):
         Job(self, lambda _: install(on), ready, finish)
 
     def reject(self):
-        if not self.connecting:
+        if not self.connecting and not self.saving:
             super().reject()
 
     def finish(self, action):
@@ -552,7 +588,7 @@ class Settings(QDialog):
         self.accept()
 
     def save(self):
-        if self.connecting:
+        if self.connecting or self.saving:
             return
         rules = self.rules.toPlainText().strip()
         cmd = self.cmd.text().strip()
@@ -574,21 +610,51 @@ class Settings(QDialog):
                     "允許測試",
                 ):
                     return
-            self.db.configure(
-                self.pid,
-                dict(
-                    model=self.model.currentData(),
-                    effort=self.effort.currentText(),
-                    batch=self.batch.value(),
-                    timeout=self.timeout.value(),
-                    rules=rules,
-                    tests=cmd,
-                    auto_memory=self.auto_memory.isChecked(),
-                    remote=self.remote.isChecked(),
-                    handoff=self.handoff.isChecked(),
-                    handoff_tests=self.handoff_tests.isChecked(),
-                ),
+            opts = dict(
+                model=self.model.currentData(),
+                effort=self.effort.currentText(),
+                batch=self.batch.value(),
+                timeout=self.timeout.value(),
+                rules=rules,
+                tests=cmd,
+                auto_memory=self.auto_memory.isChecked(),
+                remote=self.remote.isChecked(),
+                handoff=self.handoff.isChecked(),
+                handoff_tests=self.handoff_tests.isChecked(),
             )
+            patterns = self.patterns.toPlainText().strip()
+            remove = [
+                item.data(Qt.ItemDataRole.UserRole)
+                for i in range(self.waivers.count())
+                if (item := self.waivers.item(i)).checkState() == Qt.CheckState.Checked
+            ]
+            if patterns != self.p["patterns"]:
+                check_request(patterns)
+                self.saving = True
+                self.setEnabled(False)
+                self.setWindowTitle("正在更新排除範圍…")
+
+                def done(_):
+                    self.saving = False
+                    self.setEnabled(True)
+                    self.finish("save")
+
+                def failed(message):
+                    self.saving = False
+                    self.setEnabled(True)
+                    self.setWindowTitle("專案設定  ·  循跡")
+                    info(self, message)
+
+                def apply_changes(_):
+                    self.db.configure(self.pid, opts, patterns=patterns)
+                    if remove:
+                        forget_rules(self.db, self.pid, remove)
+
+                Job(self, apply_changes, done, failed)
+                return
+            self.db.configure(self.pid, opts)
+            if remove:
+                forget_rules(self.db, self.pid, remove)
         except Exception as exc:
             info(self, exc)
             return

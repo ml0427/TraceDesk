@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import VERSION
-from .baseline import freeze_workspace
+from .baseline import candidates, freeze_workspace
 from .bridge import clean_env, find_codex
 from .engine import relevant_settings
 from .files import HIDDEN, Problem, digest
@@ -217,6 +217,9 @@ def enqueue(db, params, wake=launch):
     if not p["settings"]["handoff"]:
         raise Problem("此專案已關閉 MCP 交接。")
     base, work, scope = freeze_workspace(db, p)
+    pending = candidates(db, p) - set(p["settings"].get("index_dismissed", []))
+    if pending:
+        scope["pending_files"] = sorted(pending)
     policy = relevant_settings(p["settings"])
     handoff = dict(thread=tid, cutoff=cutoff, stamp=now())
     token = digest(dump([p["id"], tid, scope, base.signature(), work.signature(), policy]))
@@ -228,8 +231,14 @@ def enqueue(db, params, wake=launch):
     except (OSError, Problem) as exc:
         raise Problem(f"已收件 #{rid}，無法喚起視窗。請自行開啟循跡，無須再次交接。") from exc
     return (
-        "已交接" if created else "已收件，沿用相同任務"
-    ) + f" #{rid}。循跡會獨立處理，無須等候或再操作。"
+        ("已交接" if created else "已收件，沿用相同任務")
+        + f" #{rid}。"
+        + (
+            f"有 {len(pending)} 個新增檔案，請在循跡確認是否納入。"
+            if pending
+            else "循跡會獨立處理，無須等候或再操作。"
+        )
+    )
 
 
 def reply(request, factory=Store, wake=launch):
