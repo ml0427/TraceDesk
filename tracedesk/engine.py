@@ -99,18 +99,41 @@ def verify_scope(store, run, p, check=lambda: None):
     scope = r.get("scope")
     if run["mode"] not in REVIEW_MODES or not scope:
         raise Problem("舊版任務僅保留紀錄，請重新審查目前工作區。")
-    if r.get("policy") != relevant_settings(p["settings"]):
-        raise StaleReview("索引、規範、鎖定內容或測試指令已變更，請重新審查。")
+    settings = p["settings"]
+    legacy = r.get("policy") != relevant_settings(settings)
+    if legacy:
+        # Only a completed pre-index review can use the old settings fingerprint.
+        # Require the exact original scope, then run all normal acceptance checks.
+        prior = {k: settings[k] for k in ("rules", "tests", "pins", "handoff_tests")}
+        if (
+            run["state"] != "待結案"
+            or settings.get("exclusion_revision")
+            or scope.get("kind") not in ("workspace", "range")
+            or r.get("policy") != digest(dump(prior))
+            or index_paths(p)
+            != (
+                store.manifest(run["parent"])["files"].keys()
+                | store.manifest(run["target"])["files"].keys()
+            )
+        ):
+            raise StaleReview("索引、規範、鎖定內容或測試指令已變更，請重新審查。")
     check_index(store, p, run["parent"], run["target"])
     if scope["kind"] != "range":
         if p["current"] != run["parent"] or p["ref"] != scope["branch"]:
             raise Problem("基準分支已變更，請重新審查。")
         verify_branch(p, scope)
         frozen = store.snapshot(run["target"])
-        verify(
-            frozen,
-            capture(project_root(p), patterns=p["patterns"], check=check, allowed=index_paths(p)),
+        pending = set() if legacy else None
+        current = capture(
+            project_root(p),
+            patterns=p["patterns"],
+            check=check,
+            allowed=index_paths(p),
+            pending=pending,
         )
+        if pending:
+            raise StaleReview("舊版審查後出現未納入索引的檔案，請確認範圍後重新審查。")
+        verify(frozen, current)
         if r.get("ignored_changes"):
             active = matching(store, p, scope, store.snapshot(run["parent"]), frozen)
             if not set(r["ignored_changes"]).issubset(active):
@@ -287,6 +310,17 @@ class Pipeline:
         self.r["card_count"] = len(cards)
         return len(cards)
 
+    def handoff_changed(self):
+        pending = set(self.r["scope"].get("pending_files", []))
+        if pending.intersection(index_paths(self.p)):
+            message = "等待審查時，部分新增檔案已由其他操作納入索引。"
+        else:
+            message = "交接後，審查範圍、規範、鎖定原文或測試設定已有變動。"
+        self.r["handoff_problem"] = (
+            message + "為保留交接當時的版本，這筆任務已停止。請回原對話重新交接。"
+        )
+        raise Problem(self.r["handoff_problem"])
+
     def confirm_files(self):
         """Only an interactive choice may extend a project index."""
         if self.choose is None:
@@ -298,7 +332,7 @@ class Pipeline:
             if not paths or self.r.get("index_confirmed"):
                 return
             if self.r["policy"] != relevant_settings(self.opts):
-                raise Problem("交接後專案設定已變更，請重新交接。")
+                self.handoff_changed()
         elif self.run["target"] or self.r.get("incremental"):
             return
         else:
@@ -435,6 +469,7 @@ class Pipeline:
         check_request(self.request)
         check_request(self.opts["rules"])
         self.r.pop("error", None)
+        self.r.pop("handoff_problem", None)
         self.persist(state="執行中")
         self.step("讀取快照")
         if self.r.get("pending", {}).get("action") == FIX:
@@ -457,6 +492,8 @@ class Pipeline:
             verify_scope(self.db, self.run, self.p, self.control.check)
             return self.resolve(old, source)
         if self.r.get("policy") != relevant_settings(self.opts):
+            if self.r.get("handoff"):
+                self.handoff_changed()
             raise Problem("規範或測試設定已變更，請重新審查。")
         changed = old.delta(source)
         label = scope["left"] + " → " + scope["right"]
@@ -472,6 +509,9 @@ class Pipeline:
         self.r["missing_pins"] = pin_violations(self.opts, source)
         if self.r["missing_pins"]:
             self.log(f"待審查版本缺少 {len(self.r['missing_pins'])} 段鎖定的原文。")
+        if not changed and self.r["missing_pins"]:
+            self.r["reason"] = "兩版文字相同，但缺少鎖定原文，請核對檔案與排除規則。"
+            return "需處理"
         if self.mode == LOCAL:
             self.step("比對版本", "僅本機盤點，未使用訂閱")
             return "完成" if changed else "無差異"

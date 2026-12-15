@@ -97,8 +97,10 @@ class UpdateController(QObject):
     def manual(self):
         self.reminding = False
         self.delay.stop()
-        if not self.checking and not self.downloading and not self.available:
-            self.check()
+        self.check()
+        self.show_dialog()
+
+    def show_dialog(self):
         self.dialog.render()
         self.dialog.show()
         self.dialog.raise_()
@@ -106,6 +108,7 @@ class UpdateController(QObject):
     def check(self):
         if self.checking or self.downloading:
             return
+        self.available = None
         self.checking = True
         self.status = "正在向 GitHub 檢查更新…"
         self.dialog.render()
@@ -142,8 +145,8 @@ class UpdateController(QObject):
         ):
             self.delay.start(3000)
             return
-        self.manual()
         self.reminding = True
+        self.show_dialog()
 
     def yield_to_handoff(self):
         if (

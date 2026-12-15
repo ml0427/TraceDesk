@@ -66,3 +66,14 @@ def test_new_pin_invalidates_pending_approval(ctx):
     ctx.db.configure(ctx.pid, {"pins": [ctx.pin, dict(path="app.py", quote="other")]})
     with pytest.raises(Problem, match="規範"):
         accept(ctx.db, rid)
+
+
+@pytest.mark.parametrize("mode", [LOCAL, REVIEW_ONLY])
+def test_no_delta_still_reports_a_missing_pin(ctx, mode):
+    ctx.db.configure(ctx.pid, {"pins": [dict(path="app.py", quote="missing")]})
+    rid = ctx.db.new_run(ctx.pid, mode, "")
+    assert Pipeline(ctx.db, rid).execute() == "需處理"
+    result = ctx.db.run(rid)["result"]
+    assert result["missing_pins"] and result["calls"] == 0
+    with pytest.raises(Problem):
+        accept(ctx.db, rid)

@@ -747,3 +747,46 @@ def test_previous_imported_requests_never_leak_into_later_reviews(ctx):
     client = Fake(review(), review())
     assert task(ctx, REVIEW_ONLY, client)["state"] == "待結案"
     assert all("earlier imported input" not in p for p, _ in client.calls)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["none", "content", "new_file", "index", "rules", "pin", "tests", "handoff_tests", "exclusion"],
+)
+def test_preindex_pending_acceptance(ctx, change):
+    from tracedesk.files import digest
+    from tracedesk.store import dump
+
+    ctx.file.write_text("return price - 2")
+    db = ctx.db
+    run = task(ctx, REVIEW_ONLY, Fake(review(), review()))
+    assert run["state"] == "待結案"
+    # Re-create the persisted v2.3.0 settings and fingerprint, then open with the new Store.
+    opts = db.project(ctx.pid)["settings"]
+    opts.pop("file_index")
+    db.execute("UPDATE projects SET settings=? WHERE id=?", dump(opts), ctx.pid)
+    result = run["result"]
+    result["policy"] = digest(
+        dump({k: opts[k] for k in ("rules", "tests", "pins", "handoff_tests")})
+    )
+    db.update(run["id"], result=result)
+    db = Store(db.folder)
+    if change == "none":
+        accept(db, run["id"])
+        assert db.run(run["id"])["state"] == "已結案"
+        return
+    if change == "content":
+        ctx.file.write_text("return price - 3")
+    elif change == "new_file":
+        (ctx.root / "extra.py").write_text("a=1")
+    elif change == "index":
+        db.decide_index(db.project(ctx.pid), {"extra.py"}, set())
+    elif change == "pin":
+        db.configure(ctx.pid, {"pins": [dict(path="main.py", quote="return")]})
+    elif change == "exclusion":
+        db.configure(ctx.pid, {}, patterns="*.csv")
+    else:
+        db.configure(ctx.pid, {change: True if change == "handoff_tests" else "changed"})
+    with pytest.raises(Problem):
+        accept(db, run["id"])
+    assert db.run(run["id"])["state"] == "待結案"

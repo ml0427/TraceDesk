@@ -101,6 +101,16 @@ def inherited(db, vid, target):
     return cards, done
 
 
+def excluded_parent(path, patterns):
+    """Match folder capture, which prunes a directory before visiting its children."""
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        name = "/".join(parts[:i])
+        if reason(name, patterns, directory=True) == "自訂排除":
+            return name + "/"
+    return ""
+
+
 def scoped_snapshot(db, p, vid, patterns, allowed):
     """Apply new exclusions to the same immutable version, never to today's worktree."""
     snap = db.snapshot(vid)
@@ -124,14 +134,7 @@ def scoped_snapshot(db, p, vid, patterns, allowed):
             continue
         # Folder capture prunes matching directories before inspecting children.
         # A glob such as src/*/generated need not match the child path directly.
-        parent = ""
-        if not snap.rev:
-            parts = path.split("/")
-            for i in range(1, len(parts)):
-                name = "/".join(parts[:i])
-                if reason(name, patterns, directory=True) == "自訂排除":
-                    parent = name + "/"
-                    break
+        parent = excluded_parent(path, patterns) if not snap.rev else ""
         if parent:
             skipped[parent] = "略過目錄"
         elif reason(path, patterns) == "自訂排除":

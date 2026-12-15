@@ -122,3 +122,20 @@ def test_existing_project_exclusions_settings(qtbot, folder, monkeypatch):
     qtbot.waitUntil(lambda: dlg.action == "save", timeout=10000)
     assert db.project(pid)["patterns"] == "local.yml"
     assert not db.all("SELECT * FROM waivers")
+
+
+def test_folder_glob_cannot_hide_pins_or_project_guides(folder):
+    db, root = folder
+    d = root / "src/one/internal"
+    d.mkdir(parents=True)
+    for name in ("keep.py", "AGENTS.md", "AGENTS.override.md"):
+        (d / name).write_text("protected")
+    pid = db.add(root, "project", "初始快照", "", capture(root))
+    db.configure(pid, {"pins": [{"path": "src/one/internal/keep.py", "quote": "protected"}]})
+    before = db.project(pid)
+    with pytest.raises(Problem) as error:
+        db.configure(pid, {"rules": "not saved"}, patterns="src/*/internal")
+    for name in ("keep.py", "AGENTS.md", "AGENTS.override.md"):
+        assert "src/one/internal/" + name in str(error.value)
+    assert db.project(pid) == before
+    assert freeze_workspace(db, before)[0].files["src/one/internal/keep.py"] == "protected"

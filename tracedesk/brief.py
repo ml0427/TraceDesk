@@ -117,6 +117,8 @@ def verification(rd):
 
 def headline(run, rd):
     state, mode, r = run["state"], run["mode"], run["result"]
+    if state == "失敗" and r.get("handoff_problem"):
+        return r["handoff_problem"]
     if state == "已略過":
         return "所有變更都符合已記住的略過條件，本次未進行 AI 審查。"
     if state == "無差異":

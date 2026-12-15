@@ -250,7 +250,7 @@ class Store:
         return row
 
     def _change_patterns(self, db, p, after, patterns):
-        from .baseline import inherited, scoped_snapshot
+        from .baseline import excluded_parent, inherited, scoped_snapshot
         from .files import reason
 
         pid = p["id"]
@@ -258,8 +258,18 @@ class Store:
             "SELECT 1 FROM runs WHERE project=? AND state IN ('排隊中','執行中') LIMIT 1", (pid,)
         ).fetchone():
             raise Problem("請先等待執行中或排隊中的任務結束，再調整排除規則。")
-        if any(reason(pin["path"], patterns) for pin in after["pins"]):
-            raise Problem("排除規則包含已鎖定原文，請先解除該檔案的鎖定。")
+        fixed = not self.manifest(p["base"])["rev"]
+        protected = {pin["path"]: "鎖定原文" for pin in after["pins"]}
+        for name in after["file_index"]:
+            if name.rsplit("/", 1)[-1].casefold() in ("agents.md", "agents.override.md"):
+                protected[name] = "專案規範"
+        blocked = [
+            f"{name}（{kind}）"
+            for name, kind in sorted(protected.items())
+            if reason(name, patterns) or (fixed and excluded_parent(name, patterns))
+        ]
+        if blocked:
+            raise Problem("排除規則包含受保護檔案，請調整範圍。\n" + "\n".join(blocked))
         # Only an individual unexclude is consent for a previously unseen file.
         # Removing a directory/glob must leave new descendants pending.
         old_rules = set(p["patterns"].splitlines())
@@ -292,7 +302,6 @@ class Store:
 
         base = project_version(p["base"])
         after["scoped_base"] = base
-        fixed = not self.manifest(p["base"])["rev"]
         if fixed:
             after["folder_version"] = base
         current = (

@@ -386,3 +386,34 @@ def test_reading_old_report_keeps_audit_trail_without_sending(project):
     accept(db, rid)
     assert "未能確認送達" in report(db, rid)
     assert not client.sent
+
+
+def test_queued_handoff_explains_index_change_without_replacing_snapshot(project):
+    from tracedesk.brief import headline
+
+    root, db, _ = project
+    (root / "new.py").write_text("first")
+    for num in ("1", "2"):
+        request = params(root)
+        request["_meta"]["threadId"] = THREAD[:-1] + num
+        enqueue(db, request, wake=lambda _: None)
+    first = db.next_handoff()["id"]
+    assert (
+        Pipeline(db, first, client=Client(), choose=lambda paths: (set(paths), set())).execute()
+        == "待結案"
+    )
+    second = db.next_handoff()["id"]
+    target = db.run(second)["target"]
+    (root / "new.py").write_text("second")
+    client = Client()
+    assert (
+        Pipeline(
+            db, second, client=client, choose=lambda _: pytest.fail("already approved")
+        ).execute()
+        == "失敗"
+    )
+    failed = db.run(second)
+    assert failed["target"] == target and "new.py" not in db.snapshot(target).files
+    assert "納入索引" in headline(failed, {}) and "重新交接" in headline(failed, {})
+    assert not client.imports and not client.calls
+    assert db.next_handoff() is None

@@ -954,7 +954,16 @@ def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
     c.dialog.later.click()
     c.checked(r)
     assert not c.dialog.isVisible()
+    calls = []
+
+    def fresh():
+        calls.append(1)
+        return updates.Release("3.5.0", "更新的版本", 5, "f" * 64)
+
+    monkeypatch.setattr(updates, "latest", fresh)
     c.manual()
+    qtbot.waitUntil(lambda: not c.checking)
+    assert calls == [1] and c.dialog.notes.toPlainText() == "更新的版本"
     assert c.dialog.isVisible()
     c.dialog.auto.setChecked(False)
     c.dialog.reject()
@@ -964,17 +973,20 @@ def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
     assert window.db.pref("update_skipped") == "3.4.5"
 
 
-def test_pending_handoff_defers_automatic_reminder(window, monkeypatch):
+def test_pending_handoff_defers_automatic_reminder(window, monkeypatch, qtbot):
     from tracedesk import updates
 
     c = window.updates
-    c.checked(updates.Release("98.0.0", "新版", 3, "f" * 64))
+    release = updates.Release("98.0.0", "新版", 3, "f" * 64)
+    monkeypatch.setattr(updates, "latest", lambda: release)
+    c.checked(release)
     assert c.dialog.isVisible()
     monkeypatch.setattr(window.db, "next_handoff", lambda: {"id": 1})
     c.yield_to_handoff()
     assert not c.dialog.isVisible() and c.delay.isActive()
     assert not window.db.pref("update_skipped")
     c.manual()
+    qtbot.waitUntil(lambda: not c.checking)
     c.yield_to_handoff()
     assert c.dialog.isVisible()
     c.dialog.reject()
@@ -1330,3 +1342,31 @@ def test_skip_report_shows_files_without_passing(qtbot, window):
     assert "未進行 AI 審查" in dialog.summary and "通過" not in dialog.summary
     assert "src/application-dev.yml" in dialog.summary
     assert "src/application-dev.yml" in dialog.technical.toPlainText()
+
+
+def test_auto_reminder_reuses_result_and_manual_retry_clears_stale_release(
+    window, qtbot, monkeypatch
+):
+    from tracedesk import updates
+
+    controller = window.updates
+    calls = []
+
+    def latest():
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("離線")
+        return updates.Release("98.0.0", "新版", 3, "f" * 64)
+
+    monkeypatch.setattr(updates, "latest", latest)
+    controller.automatic()
+    qtbot.waitUntil(lambda: not controller.checking)
+    assert controller.dialog.isVisible() and len(calls) == 1
+    controller.dialog.later.click()
+    controller.automatic()
+    assert not controller.checking and len(calls) == 1
+    controller.manual()
+    qtbot.waitUntil(lambda: not controller.checking)
+    assert len(calls) == 2 and controller.available is None
+    assert controller.dialog.action.text() == "重新檢查" and controller.status == "離線"
+    controller.dialog.reject()
