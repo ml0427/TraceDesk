@@ -209,7 +209,7 @@ HINTS = {
 ACTIONS = {REVIEW_ONLY: "開始審查", RANGE: "選擇提交", LOCAL: "盤點差異"}
 NOTES = {
     REVIEW_ONLY: "唯讀比對工作區  ·  使用訂閱",
-    RANGE: "比較兩個提交",
+    RANGE: "選擇起點與終點後才會審查  ·  不含未提交修改",
     LOCAL: "只在本機執行  ·  不使用訂閱",
 }
 
@@ -220,7 +220,7 @@ class Dashboard(QWidget):
         self.owner = owner
         box = col(self, 12)
         composer = frame()
-        self.mode = combo([REVIEW_ONLY, LOCAL, RANGE])
+        self.mode = combo([REVIEW_ONLY, RANGE, LOCAL])
         self.mode.setFixedWidth(130)
         self.mode.currentTextChanged.connect(self.mode_changed)
         self.note = label("", "muted")
@@ -766,11 +766,7 @@ class Main(QMainWindow):
         p = self.db.project(self.pid)
         opts = p["settings"]
         cards = self.db.cards(p["current"])
-        text = (
-            f"{len(cards)} 筆 AI 記憶   /   "
-            + ("已設定測試" if opts["tests"] else "未設定測試")
-            + ("   /   記憶自動同步" if opts["auto_memory"] else "")
-        )
+        text = f"{len(cards)} 筆 AI 記憶" + ("   /   記憶自動同步" if opts["auto_memory"] else "")
         self.dash.footer.setText(text)
         self.dash.footer.setToolTip(text)
         covered = bool(self.db.done(p["current"]))
@@ -951,7 +947,7 @@ class Main(QMainWindow):
 
     def pending_review(self):
         if self.baseline and self.baseline.get("pending"):
-            self.choose_interval(self.baseline["pending"])
+            self.choose_interval(self.baseline["pending"] | {"branch": self.baseline["ref"]})
 
     def choose_interval(self, pending=None):
         if self.busy or not self.pid:
@@ -1289,6 +1285,9 @@ class Main(QMainWindow):
                     new=run["target"],
                     left=data["left"],
                     right=data["right"],
+                    start=data["base"],
+                    end=data["end"],
+                    branch=data["branch"],
                     custom=True,
                 )
             )
@@ -1460,6 +1459,7 @@ class Main(QMainWindow):
         p = self.db.project(self.pid)
         if (
             p["settings"]["auto_memory"]
+            and self.dash.mode.currentText() != RANGE
             and self.pages.currentIndex() == 0
             and not self.dash.prompt.toPlainText().strip()
             and (record := self.db.branch(self.pid, p["ref"]))

@@ -236,7 +236,8 @@ def resolve_ref(root: Path, ref: str) -> str:
     return oid
 
 
-def refs(root: Path) -> list[tuple[str, str]]:
+def refs(root: Path, *, frozen=False) -> list[tuple[str, str]]:
+    """When frozen, return the commit displayed beside each selectable reference."""
     if not git_root(root):
         return []
     rows = []
@@ -245,26 +246,40 @@ def refs(root: Path) -> list[tuple[str, str]]:
     except Problem:
         git(root, "rev-parse", "--git-dir")
         return []
-    rows.append(("目前提交  ·  HEAD", "HEAD"))
+    branch = "分離 HEAD"
     names = git(
         root,
         "for-each-ref",
         "--sort=-creatordate",
-        "--format=%(refname)",
+        "--format=%(refname)%00%(symref)%00%(HEAD)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)",
         "refs/tags",
         "refs/heads",
         "refs/remotes",
     )
-    for ref in names.decode("utf8", "replace").splitlines():
-        kind = "標籤" if ref.startswith("refs/tags/") else "分支"
-        rows.append((kind + "  ·  " + ref.split("/", 2)[-1], ref))
+    kinds = {"heads": "本機", "remotes": "遠端", "tags": "標籤"}
+    for row in names.decode("utf8", "replace").split("\n"):
+        if not row:
+            continue
+        ref, symbolic, current, oid, kind, peeled, target = row.split("\0")
+        if symbolic:
+            continue
+        _, group, name = ref.split("/", 2)
+        if current == "*" and oid == head:
+            branch = name
+        if kind == "tag":
+            oid, kind = peeled, target
+        if kind != "commit":
+            continue
+        title = f"{kinds[group]}  ·  {name}  ·  {oid[:10]}"
+        rows.append((title, oid if frozen else ref))
+    rows.insert(0, (f"HEAD  ·  {branch}  ·  {head[:10]}", head if frozen else "HEAD"))
     for line in (
         git(root, "log", "-80", "--format=%H %cs  ·  %s", head)
         .decode("utf8", "replace")
         .splitlines()
     ):
         sha, _, title = line.partition(" ")
-        rows.append((f"提交  ·  {title[:72]}", sha))
+        rows.append((f"提交  ·  {sha[:10]}  ·  {title[:72]}", sha))
     return rows
 
 

@@ -3,12 +3,9 @@ import os
 
 import pytest
 
-from tracedesk.bridge import Control
-from tracedesk.changes import test_snapshot as run_tests
 from tracedesk.files import (
     MAX_FILE,
     Problem,
-    Snapshot,
     capture,
     git,
     inside,
@@ -124,8 +121,6 @@ def test_move_tag_does_not_mutate_saved_snapshot(repo, tmp_path):
 )
 def test_excluded_names(unsafe):
     assert reason(unsafe)
-    with pytest.raises(Problem):
-        run_tests(Snapshot({unsafe: "x"}), "python -V", Control(), 10, lambda s: None)
 
 
 def test_secret_and_binary_filter(tmp_path):
@@ -193,14 +188,5 @@ def test_removed_apply_code_is_not_available():
 
     assert not hasattr(changes, "apply_checked")
     assert not hasattr(changes, "edit")
-
-
-def test_tests_run_on_copy(tmp_path):
-    file = put(
-        tmp_path,
-        "check.py",
-        "from pathlib import Path\nPath('check.py').write_text('changed')\nprint('成功')\n",
-    )
-    result = run_tests(capture(tmp_path), "python check.py", Control(), 15, lambda s: None)
-    assert result["code"] == 0 and "成功" in result["output"]
-    assert "changed" in file.read_text(encoding="utf8")
+    assert not hasattr(changes, "test_snapshot")
+    assert not hasattr(changes, "parse_tests")

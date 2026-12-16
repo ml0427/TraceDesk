@@ -14,7 +14,7 @@ from .baseline import (
     verify_branch,
 )
 from .bridge import Codex, Control, validate
-from .changes import StaleReview, project_root, test_snapshot, verify
+from .changes import StaleReview, project_root, verify
 from .disputes import (
     DISMISS,
     FIX,
@@ -26,6 +26,7 @@ from .disputes import (
     SKIP,
     recalled,
     record,
+    review_complete,
     unresolved,
 )
 from .files import SECRET, Problem, Stopped, capture, digest, resolve_ref
@@ -59,12 +60,12 @@ def stages(mode):
     if mode == FIX:
         return ["讀取快照", FIX, "整理結果"]
     if mode == RESOLVE:
-        return ["讀取快照", RESOLVE, "執行測試", "整理結果"]
+        return ["讀取快照", RESOLVE, "整理結果"]
     if mode == LEARN:
         return ["讀取快照", "提取記憶", "核對來源"]
     if mode == LOCAL:
         return ["讀取快照", "比對版本"]
-    return ["讀取快照", *ROLES, "執行測試", "整理結果"]
+    return ["讀取快照", *ROLES, "整理結果"]
 
 
 def check_request(request):
@@ -74,13 +75,28 @@ def check_request(request):
         raise Problem("輸入含疑似密鑰，請移除後再試。")
 
 
-def relevant_settings(settings):
-    policy = {k: settings[k] for k in ("rules", "tests", "pins", "handoff_tests")}
+def legacy_policy(settings):
+    # Reconstruct old hashes solely to validate existing reviews and handoffs.
+    return dict(
+        rules=settings["rules"],
+        pins=settings["pins"],
+        tests=settings.get("tests", ""),
+        handoff_tests=settings.get("handoff_tests", False),
+    )
+
+
+def relevant_settings(settings, *, legacy=False):
+    policy = legacy_policy(settings) if legacy else {k: settings[k] for k in ("rules", "pins")}
     if "file_index" in settings:
         policy["file_index"] = settings["file_index"]
     if settings.get("exclusion_revision"):
         policy["exclusion_revision"] = settings["exclusion_revision"]
     return digest(dump(policy))
+
+
+def policy_matches(result, settings):
+    saved = result.get("policy")
+    return saved == relevant_settings(settings) or saved == relevant_settings(settings, legacy=True)
 
 
 def pin_violations(settings, snapshot):
@@ -100,11 +116,11 @@ def verify_scope(store, run, p, check=lambda: None):
     if run["mode"] not in REVIEW_MODES or not scope:
         raise Problem("舊版任務僅保留紀錄，請重新審查目前工作區。")
     settings = p["settings"]
-    legacy = r.get("policy") != relevant_settings(settings)
+    legacy = not policy_matches(r, settings)
     if legacy:
         # Only a completed pre-index review can use the old settings fingerprint.
         # Require the exact original scope, then run all normal acceptance checks.
-        prior = {k: settings[k] for k in ("rules", "tests", "pins", "handoff_tests")}
+        prior = legacy_policy(settings)
         if (
             run["state"] != "待結案"
             or settings.get("exclusion_revision")
@@ -116,7 +132,7 @@ def verify_scope(store, run, p, check=lambda: None):
                 | store.manifest(run["target"])["files"].keys()
             )
         ):
-            raise StaleReview("索引、規範、鎖定內容或測試指令已變更，請重新審查。")
+            raise StaleReview("索引、規範或鎖定內容已變更，請重新審查。")
     check_index(store, p, run["parent"], run["target"])
     if scope["kind"] != "range":
         if p["current"] != run["parent"] or p["ref"] != scope["branch"]:
@@ -159,7 +175,7 @@ def submit_dispute(store, rid, key, action, note):
         raise Problem("此任務目前無法處理爭議。")
     rd = r["rounds"][-1]
     if (
-        "test" not in rd
+        not review_complete(rd)
         or rd.get("target") != run["target"]
         or key not in unresolved(rd)
         or not set(ROLES).issubset(c["role"] for c in rd["checks"])
@@ -174,9 +190,12 @@ def submit_dispute(store, rid, key, action, note):
     if not r.get("scope") and run["mode"] == REVIEW_ONLY and run["source"] == run["target"]:
         # v1.1 review-only reports stored the same two endpoints, but no scope.
         check_index(store, p, run["parent"], run["target"])
-        previous_policy = digest(dump({k: p["settings"][k] for k in ("rules", "tests", "pins")}))
+        cfg = p["settings"]
+        previous_policy = digest(
+            dump(dict(rules=cfg["rules"], tests=cfg.get("tests", ""), pins=cfg["pins"]))
+        )
         if r.get("policy") != previous_policy:
-            raise Problem("舊任務的規範或測試設定不符，請重新審查。")
+            raise Problem("舊任務的審查設定不符，請重新審查。")
         base, workspace, scope = freeze_workspace(store, p)
         if p["current"] != run["parent"] or store.manifest(run["parent"])["rev"] != base.rev:
             raise Problem("舊任務的基準與目前選取的分支不同，請重新審查。")
@@ -211,11 +230,11 @@ def accept(store, rid):
         target.signature() != r.get("passed")
         or not rd.get("ok")
         or rd.get("target") != run["target"]
-        or "test" not in rd
+        or not review_complete(rd)
         or not set(ROLES).issubset(c["role"] for c in rd.get("checks", []))
         or unresolved(rd)
         or r.get("pending")
-        or (rd["test"] and rd["test"]["code"])
+        or (rd.get("test") and rd["test"]["code"])
     ):
         raise Problem("審查結果與快照不符，未結案。")
     store.conclude(rid)
@@ -315,7 +334,7 @@ class Pipeline:
         if pending.intersection(index_paths(self.p)):
             message = "等待審查時，部分新增檔案已由其他操作納入索引。"
         else:
-            message = "交接後，審查範圍、規範、鎖定原文或測試設定已有變動。"
+            message = "交接後，審查範圍、規範或鎖定原文已有變動。"
         self.r["handoff_problem"] = (
             message + "為保留交接當時的版本，這筆任務已停止。請回原對話重新交接。"
         )
@@ -331,7 +350,7 @@ class Pipeline:
             paths = set(scope.get("pending_files", []))
             if not paths or self.r.get("index_confirmed"):
                 return
-            if self.r["policy"] != relevant_settings(self.opts):
+            if not policy_matches(self.r, self.opts):
                 self.handoff_changed()
         elif self.run["target"] or self.r.get("incremental"):
             return
@@ -491,10 +510,10 @@ class Pipeline:
         if self.r.get("pending"):
             verify_scope(self.db, self.run, self.p, self.control.check)
             return self.resolve(old, source)
-        if self.r.get("policy") != relevant_settings(self.opts):
+        if not policy_matches(self.r, self.opts):
             if self.r.get("handoff"):
                 self.handoff_changed()
-            raise Problem("規範或測試設定已變更，請重新審查。")
+            raise Problem("審查設定已變更，請重新審查。")
         changed = old.delta(source)
         label = scope["left"] + " → " + scope["right"]
         self.log(f"{label}  ·  {len(changed)} 個變更  /  {len(source.skipped)} 個排除項目")
@@ -538,7 +557,7 @@ class Pipeline:
             self.log("依記住的本機修改略過 AI 審查：" + "、".join(sorted(ignored)))
             changed = [name for name in changed if name not in ignored]
             if not changed and not self.r["missing_pins"]:
-                self.r["reason"] = "所有差異都符合略過條件，未執行 AI 審查或測試。"
+                self.r["reason"] = "所有差異都符合略過條件，未執行 AI 審查。"
                 return "已略過"
         review_old = review_view(old, ignored)
         review_source = review_view(source, ignored)
@@ -663,13 +682,12 @@ class Pipeline:
             self.log("需修正  ·  " + gate["summary"])
         elif self.opts["pins"]:
             self.log(f"通過  ·  已逐字核對 {len(self.opts['pins'])} 段鎖定原文。")
-        self.emit("checks", dict(rd))
-        self.run_tests(rd, source, issues)
+        rd["review_complete"] = True
         rd["ok"] = not issues
         self.emit("checks", dict(rd))
         self.persist()
         if issues:
-            self.r["reason"] = "有審查意見或測試需要處理。"
+            self.r["reason"] = "有審查意見需要處理。"
             return "需處理"
         return self.finish_review(source)
 
@@ -691,30 +709,12 @@ class Pipeline:
             text += "兩邊都改過下列檔案，請留意分歧，勿將整份差異歸因給工作區。" + dump(both) + "\n"
         return text
 
-    def run_tests(self, rd, proposal, issues):
-        self.step("執行測試")
-        if self.r.get("handoff") and not self.opts["handoff_tests"] and self.opts["tests"]:
-            rd["test"] = None
-            rd["test_skipped"] = "未允許交接時執行測試，僅完成靜態審查。"
-            self.log(rd["test_skipped"])
-        elif self.opts["tests"]:
-            test = test_snapshot(
-                proposal, self.opts["tests"], self.control, self.opts["timeout"], self.log
-            )
-            rd["test"] = test
-            self.log("測試結束  ·  代碼 " + str(test["code"]))
-            if test["code"] != 0:
-                issues.append({"test": test})
-        else:
-            rd["test"] = None
-            self.log("未設定測試指令，僅完成靜態審查。")
-
     def resolve(self, old, source):
-        if self.r.get("policy") != relevant_settings(self.opts):
-            raise Problem("規範或測試設定已變更，請重新審查。")
+        if not policy_matches(self.r, self.opts):
+            raise Problem("審查設定已變更，請重新審查。")
         rd = self.r["rounds"][-1]
         target = self.run["target"]
-        if target != rd.get("target") or not self.run["source"] or "test" not in rd:
+        if target != rd.get("target") or not self.run["source"] or not review_complete(rd):
             raise Problem("審查快照不符，請重新審查。")
         proposal = self.db.snapshot(target)
         pending = self.r["pending"]
@@ -732,16 +732,12 @@ class Pipeline:
             self.r["reason"] = "仍有未處理的審查意見或缺少鎖定原文。"
             self.r.pop("pending")
             return "需處理"
-        issues = []
-        if rd["test"] is not None and "initial_test" not in rd:
-            rd["initial_test"] = rd["test"]
-        self.run_tests(rd, proposal, issues)
-        self.emit("checks", dict(rd))
-        if issues:
+        if rd.get("test") and rd["test"]["code"]:
             self.r.pop("pending")
-            self.r["reason"] = "指定測試尚未通過，不能結案。"
+            self.r["reason"] = "舊任務留有未通過的測試紀錄，請重新審查。"
             return "需處理"
         rd["ok"] = True
+        self.emit("checks", dict(rd))
         self.r.pop("reason", None)
         state = self.finish_review(source)
         self.r.pop("pending")

@@ -67,11 +67,24 @@ def test_latest_item_outcome_and_remaining_count():
     text = brief.text()
     assert "剩餘 1 項意見待處理" in text
     assert "舊複核理由" not in text and "折扣只扣一次" in text and "證據不足" in text
-    assert "原始測試輸出" not in text and "單項複核未重跑測試" in text
+    assert "原始測試輸出" not in text and "原審查的驗證狀況" in text
+    assert "舊版測試紀錄" in text and "指定的測試通過" in text
     assert "折扣重複" not in str(dict(brief.sections)["需要處理的問題"])
     details = report(store, 1)
+    assert "原始測試輸出" in details
     assert "整份審查使用快照 #10" in details and "舊複核理由" in details
     assert all(details.count(f"工作區快照 #{vid}") == 1 for vid in (11, 12, 13))
+
+
+def test_new_item_review_only_reports_review_status():
+    store = store_for_review(False)
+    rd = store.run(1)["result"]["rounds"][0]
+    rd.pop("test")
+    rd["review_complete"] = True
+    text = business_report(store, 1).text()
+    details = report(store, 1)
+    assert "測試" not in text + details
+    assert "原審查的驗證狀況" in text and "整份審查使用快照 #10" in details
 
 
 def test_item_completion_does_not_imply_full_approval():

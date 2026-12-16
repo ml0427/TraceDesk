@@ -28,6 +28,11 @@ CLOSED = ("確認誤判", *FIX_CLOSED, DISMISS, RISK, SKIP, REMEMBER)
 VERDICT = obj(outcome=enum("確認誤判", "原判成立", "證據不足"), reason=STR, path=STR, quote=STR)
 
 
+def review_complete(rd):
+    # Older rounds wrote "test" (even when None) only after all review checks.
+    return rd.get("review_complete", "test" in rd)
+
+
 def items(rd):
     """Use positional keys only within the final, frozen round. Include summary-only blocks."""
     for i, c in enumerate(rd.get("checks", [])):
@@ -76,7 +81,6 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
     guides = guidance(old, paths, pipe.opts["rules"], [], pipe.request, [], candidate)
     rd = pipe.r["rounds"][-1]
     test = rd.get("test")
-    result = "未設定測試" if not test else f"結束碼 {test['code']}\n" + test["output"][-3500:]
     parts = [
         HEADER,
         """你是全新的第三方複核者。只裁決下列一項爭議，不改程式，不延續前一輪結論。
@@ -96,8 +100,7 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
         note,
         "複核時的 Git 狀態（僅代表當下，未暫存不保證未來不會交付）",
         facts,
-        "原任務的測試紀錄",
-        result,
+        *([f"原任務的測試紀錄\n結束碼 {test['code']}\n" + test["output"][-3500:]] if test else []),
         finding_diff(old, candidate, finding),
         "待審查快照的索引搜尋\n" + search if search else "",
         "比較基準原文",

@@ -293,23 +293,17 @@ def test_unavailable_source_never_makes_up_requirements(project):
 
 
 @pytest.mark.parametrize("allowed", [False, True])
-def test_automatic_test_requires_separate_permission(project, allowed, monkeypatch):
+def test_handoff_ignores_legacy_test_permission(project, allowed):
     root, db, pid = project
-    db.configure(pid, {"tests": "python -V", "handoff_tests": allowed})
-    ran = []
-
-    def run(*args):
-        ran.append(True)
-        return dict(code=0, output="ok")
-
-    monkeypatch.setattr("tracedesk.engine.test_snapshot", run)
+    db.configure(pid, {"tests": "nonexistent-command", "handoff_tests": allowed})
     enqueue(db, params(root), lambda _: None)
     rid = db.next_handoff()["id"]
     client = Client()
     assert Pipeline(db, rid, client=client).execute() == "待結案"
     assert not client.sent
-    assert bool(ran) == allowed
-    assert ("未允許交接" in report(db, rid)) != allowed
+    rd = db.run(rid)["result"]["rounds"][-1]
+    assert rd["review_complete"] and "test" not in rd and "test_skipped" not in rd
+    assert "未允許交接" not in report(db, rid)
 
 
 def test_real_stdio_process_is_side_effect_free_on_discovery(tmp_path):

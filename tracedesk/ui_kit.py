@@ -428,16 +428,6 @@ class Timeline(QWidget):
                 self.marks[role] = "未通過"
             else:
                 self.marks.setdefault(role, "通過")
-        if "test" in rd:
-            self.marks["執行測試"] = (
-                "略過"
-                if rd.get("test_skipped")
-                else "未設定"
-                if rd["test"] is None
-                else "未通過"
-                if rd["test"]["code"]
-                else "通過"
-            )
         self.update()
 
     def paintEvent(self, event):
@@ -468,11 +458,7 @@ class Timeline(QWidget):
             if mark:
                 active = False
                 passed = mark == "通過"
-                color = MINT if passed else RED if mark == "未通過" else DIM
-                if mark == "未設定":
-                    title = "測試未設定"
-                if mark == "略過":
-                    title = "未授權自動測試"
+                color = MINT if passed else RED
             if i < len(self.items) - 1:
                 p.setPen(QPen(QColor("#386659" if passed else BORDER), 1.4))
                 p.drawLine(QPointF(11, y + 9), QPointF(11, y + step - 9))
@@ -482,8 +468,6 @@ class Timeline(QWidget):
             if passed:
                 p.setPen(QPen(QColor("#122721"), 1.8))
                 p.drawPolyline([QPointF(7, y), QPointF(10, y + 3), QPointF(15, y - 3)])
-            elif mark in ("未設定", "略過"):
-                p.drawLine(QPointF(8, y), QPointF(14, y))
             elif mark == "未通過":
                 p.drawLine(QPointF(8, y - 3), QPointF(14, y + 3))
                 p.drawLine(QPointF(8, y + 3), QPointF(14, y - 3))

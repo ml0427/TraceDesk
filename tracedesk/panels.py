@@ -26,7 +26,18 @@ from PySide6.QtWidgets import (
 from .baseline import candidates
 from .brief import business_report, summarize_legacy
 from .display_order import excluded_text, path_key
-from .disputes import DISMISS, FIX, RECHECK, REMEMBER, RISK, SKIP, describe, matches, unresolved
+from .disputes import (
+    DISMISS,
+    FIX,
+    RECHECK,
+    REMEMBER,
+    RISK,
+    SKIP,
+    describe,
+    matches,
+    review_complete,
+    unresolved,
+)
 from .engine import LEARN, LOCAL, MODES, REVIEW_ONLY, check_request
 from .files import Problem, reason, toggle_exclusion
 from .index_dialog import IndexDialog
@@ -177,7 +188,7 @@ class DisputePanel(QWidget):
             label(
                 "修正後可按「只複核這一項」檢查最新工作區，反證可留空。略過不會送交 AI 複核。"
                 if self.workspace
-                else "略過可不填理由，不會送交 AI 複核。解除所有阻擋後仍會檢查指定測試。",
+                else "略過可不填理由，不會送交 AI 複核。",
                 "muted",
                 True,
             ),
@@ -323,7 +334,7 @@ class ResultDialog(QDialog):
             not busy
             and (r.get("scope") or (mode == REVIEW_ONLY and r.get("policy")))
             and (state == "需處理" or retry_dispute)
-            and "test" in rd
+            and review_complete(rd)
             and unresolved(rd)
         ):
             self.disputes = DisputePanel(self, rd, r)

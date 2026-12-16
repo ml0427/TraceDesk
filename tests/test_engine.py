@@ -12,10 +12,14 @@ from tracedesk.disputes import DISMISS, RECHECK, RISK, VERDICT, recalled, unreso
 from tracedesk.engine import (
     LEARN,
     LOCAL,
+    RANGE,
+    RESOLVE,
     REVIEW_ONLY,
     Pipeline,
     Problem,
     accept,
+    relevant_settings,
+    stages,
     submit_dispute,
 )
 from tracedesk.files import Stopped, capture
@@ -154,12 +158,19 @@ def test_contradictory_findings_cannot_pass(ctx, review_data):
     assert run["state"] == "需處理"
 
 
-def test_failed_test_does_not_advance(ctx):
-    ctx.db.configure(ctx.pid, {"tests": 'python -c "raise SystemExit(2)"', "autoaccept": True})
+def test_reviews_ignore_saved_commands(ctx):
+    cfg = ctx.db.project(ctx.pid)["settings"]
+    assert "tests" not in cfg and "handoff_tests" not in cfg
+    for mode in (REVIEW_ONLY, RANGE, RESOLVE):
+        assert "執行測試" not in stages(mode)
+    ctx.db.configure(ctx.pid, {"tests": "nonexistent-command", "handoff_tests": True})
+    assert relevant_settings(cfg) == relevant_settings(ctx.db.project(ctx.pid)["settings"])
     ctx.file.write_text("new")
     run = task(ctx, REVIEW_ONLY, Fake(review(), review()))
-    assert run["state"] == "需處理"
-    assert run["result"]["rounds"][0]["test"]["code"] == 2
+    assert run["state"] == "待結案"
+    rd = run["result"]["rounds"][0]
+    assert rd["review_complete"] and "test" not in rd
+    assert "執行測試" not in report(ctx.db, run["id"])
     assert ctx.db.project(ctx.pid)["current"] == ctx.base
 
 
@@ -425,7 +436,6 @@ def test_single_review_preserves_twelve_other_findings(ctx, monkeypatch):
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", monitor)
-    monkeypatch.setattr(Pipeline, "run_tests", lambda *a: pytest.fail("unexpected full tests"))
 
     def fail_review(*args, **kwargs):
         pytest.fail("unexpected full review")
@@ -458,7 +468,7 @@ def test_single_review_preserves_twelve_other_findings(ctx, monkeypatch):
     assert "單項複核" in report(ctx.db, rid)
 
 
-def test_single_review_checks_evidence_and_never_grants_full_pass(ctx, monkeypatch):
+def test_single_review_checks_evidence_and_never_grants_full_pass(ctx):
     from tracedesk.disputes import FIX
 
     rid = rejected(ctx, finding())
@@ -466,7 +476,6 @@ def test_single_review_checks_evidence_and_never_grants_full_pass(ctx, monkeypat
     answer = dict(outcome="已修正", reason="有修正", path="main.py", quote="no such text")
     assert respond(ctx, rid, FIX, Fake(answer), "") == "需處理"
     assert ctx.db.run(rid)["result"]["rulings"][-1]["outcome"] == "證據不足"
-    monkeypatch.setattr(Pipeline, "run_tests", lambda *a: pytest.fail("unexpected full tests"))
     assert (
         respond(ctx, rid, FIX, Fake(answer | {"quote": "return price - 3"}), "") == "單項複核完成"
     )
@@ -674,19 +683,25 @@ def test_recheck_cannot_waive_pins(ctx):
         accept(ctx.db, rid)
 
 
-@pytest.mark.parametrize("code", [0, 1])
-def test_summary_only_and_retest(ctx, monkeypatch, code):
-    ctx.db.configure(ctx.pid, dict(tests="demo", autoaccept=True))
-    ran = []
+@pytest.mark.parametrize("code", [None, 0, 1])
+def test_dispute_preserves_legacy_results_without_rerunning(ctx, code):
+    from tracedesk.files import digest
+    from tracedesk.store import dump
 
-    def test_once(*args):
-        ran.append(1)
-        return {"code": code, "output": "tested"}
-
-    monkeypatch.setattr("tracedesk.engine.test_snapshot", test_once)
+    ctx.db.configure(ctx.pid, dict(tests="nonexistent-command", handoff_tests=True))
     rid = rejected(ctx)
-    assert respond(ctx, rid, DISMISS, Fake({"cards": []})) == ("需處理" if code else "待結案")
-    assert len(ran) == 2
+    result = ctx.db.run(rid)["result"]
+    cfg = ctx.db.project(ctx.pid)["settings"]
+    keys = ("rules", "tests", "pins", "handoff_tests", "file_index")
+    result["policy"] = digest(dump({k: cfg[k] for k in keys}))
+    rd = result["rounds"][-1]
+    rd.pop("review_complete")
+    rd["test"] = None if code is None else dict(code=code, output="old result")
+    ctx.db.update(rid, result=result)
+    assert respond(ctx, rid, DISMISS, Fake()) == ("需處理" if code else "待結案")
+    assert ctx.db.run(rid)["result"]["rounds"][-1]["test"] == rd["test"]
+    if not code:
+        accept(ctx.db, rid)
     assert ctx.db.project(ctx.pid)["current"] == ctx.base
 
 
@@ -709,7 +724,7 @@ def test_legacy_review_can_be_disputed_only_if_still_exact(ctx):
     rid = rejected(ctx, finding())
     r = ctx.db.run(rid)["result"]
     r.pop("scope")
-    cfg = ctx.db.project(ctx.pid)["settings"]
+    cfg = ctx.db.project(ctx.pid)["settings"] | {"tests": ""}
     r["policy"] = digest(dump({k: cfg[k] for k in ("rules", "tests", "pins")}))
     ctx.db.update(rid, result=r)
     ctx.db.configure(ctx.pid, {"rules": "new"})
@@ -764,6 +779,7 @@ def test_preindex_pending_acceptance(ctx, change):
     # Re-create the persisted v2.3.0 settings and fingerprint, then open with the new Store.
     opts = db.project(ctx.pid)["settings"]
     opts.pop("file_index")
+    opts.update(tests="", handoff_tests=False)
     db.execute("UPDATE projects SET settings=? WHERE id=?", dump(opts), ctx.pid)
     result = run["result"]
     result["policy"] = digest(

@@ -18,10 +18,8 @@ DEFAULTS = dict(
     auto_memory=True,
     remote=True,
     handoff=True,
-    handoff_tests=False,
     batch=6,
     timeout=600,
-    tests="",
     rules="",
     pins=[],
 )

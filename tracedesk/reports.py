@@ -71,8 +71,8 @@ def report(store, rid):
         manifest = store.manifest(run["target"])
         if any(rule.get("action") == FIX for rule in r.get("rulings", [])):
             out += [
-                f"整份審查使用快照 #{run['target']}。下方測試紀錄屬於原審查。",
-                "單項複核只核對選取的問題，未重跑整份審查或測試。各次快照見爭議處理紀錄。",
+                f"整份審查使用快照 #{run['target']}。",
+                "單項複核只核對選取的問題，未重新審查整份工作區。各次快照見爭議處理紀錄。",
                 "",
             ]
         out += [
@@ -129,15 +129,10 @@ def report(store, rid):
                     "建議：" + f["fix"],
                     "",
                 ]
-        if "initial_test" in rd:
-            initial = rd["initial_test"]
+        if initial := rd.get("initial_test"):
             out += [f"### 裁決前測試    結束碼 {initial['code']}", initial["output"], ""]
-        if "test" in rd:
-            test = rd["test"]
-            if test is None:
-                out += [rd.get("test_skipped", "測試未設定，只完成靜態審查。"), ""]
-            else:
-                out += [f"### 指定測試    結束碼 {test['code']}", test["output"], ""]
+        if test := rd.get("test"):
+            out += [f"### 原審查指定測試    結束碼 {test['code']}", test["output"], ""]
     if r.get("rulings"):
         out.append("## 爭議處理紀錄（保留上方原判）")
         for rule in r["rulings"]:

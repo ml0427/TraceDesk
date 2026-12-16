@@ -65,11 +65,11 @@ Remove-Item Env:TRACEDESK_HOME
 - tracedesk/bridge.py 處理 Codex CLI 登入、模型清單、app-server、獨立審查和中止。threads.py 只讀取使用者文字與來源。
 - tracedesk/knowledge.py 處理規範、資料擷取、差異分批、引文驗證與審查格式。
 - tracedesk/engine.py 管理階段、快取、重試、鎖定原文與結案。disputes.py 處理單項反證、裁決及相關檔案指紋。
-- tracedesk/brief.py 產生白話報告，結論、測試與爭議處理依任務紀錄判定。reports.py 保留技術詳情。舊報告可依需求及審查內容的指紋在 cache 儲存白話說明，不修改原始紀錄。
-- tracedesk/changes.py 核對快照與執行使用者允許的測試。測試使用暫存文字副本。
+- tracedesk/brief.py 產生白話報告，結論與爭議處理依任務紀錄判定。reports.py 保留技術詳情。舊報告可依需求及審查內容的指紋在 cache 儲存白話說明，不修改原始紀錄。
+- tracedesk/changes.py 核對專案路徑與快照。審查流程不執行專案測試。
 - tracedesk/window.py、dialogs.py、panels.py、ui_kit.py 與 reports.py 管理桌面視窗、進度、對話與報告。sample.py 只供測試使用。
 
 ## 隨附元件
 
-Python 3.11 的授權見 LICENSES/Python.txt。安裝的 PySide6 Essentials、Shiboken6 及 Qt 動態函式庫來自 Qt Project 與 Qt Company 的原始套件，版本列在 requirements.txt。LGPL v3 及其參照的 GPL v3 條文見 LICENSES。可從 https://download.qt.io/official_releases/qt/ 與 https://download.qt.io/official_releases/QtForPython/ 查閱對應原始碼。可自行替換相容動態函式庫，使用本資料夾完整原始碼重新建置。PyInstaller 授權與引導程式例外見 LICENSES/PyInstaller.txt。Git、Codex CLI 及自訂測試環境均由本機提供，沒有打包入程式。
+Python 3.11 的授權見 LICENSES/Python.txt。安裝的 PySide6 Essentials、Shiboken6 及 Qt 動態函式庫來自 Qt Project 與 Qt Company 的原始套件，版本列在 requirements.txt。LGPL v3 及其參照的 GPL v3 條文見 LICENSES。可從 https://download.qt.io/official_releases/qt/ 與 https://download.qt.io/official_releases/QtForPython/ 查閱對應原始碼。可自行替換相容動態函式庫，使用本資料夾完整原始碼重新建置。PyInstaller 授權與引導程式例外見 LICENSES/PyInstaller.txt。Git 及 Codex CLI均由本機提供，沒有打包入程式。
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from .bridge import Codex, Control, validate
 from .display_order import path_key
-from .disputes import DISMISS, FIX, REMEMBER, RISK, ROLES, SKIP, unresolved
+from .disputes import DISMISS, FIX, REMEMBER, RISK, ROLES, SKIP, review_complete, unresolved
 from .files import SECRET, Problem, digest
 from .knowledge import HEADER, READER, READER_GUIDE
 from .store import dump
@@ -97,21 +97,14 @@ def verification(rd):
             )
         elif any(c.get("cleared") for c in checks):
             result = "原有疑慮已處理"
-        elif "test" not in rd:
+        elif not review_complete(rd):
             result = "尚未完成全部檢查"
         else:
             result = "通過"
         rows.append((name, result))
-    test = rd.get("test")
-    if rd.get("test_skipped"):
-        result = "這次交接未允許執行測試"
-    elif "test" not in rd:
-        result = "尚無測試結果"
-    elif test is None:
-        result = "未設定，本次沒有執行測試"
-    else:
+    if test := rd.get("test"):
         result = "指定的測試通過" if test["code"] == 0 else "測試未通過"
-    rows.append(("自動化測試", result))
+        rows.append(("舊版測試紀錄", result))
     return rows
 
 
@@ -153,8 +146,6 @@ def headline(run, rd):
         return "已審查其餘變更，下列略過的檔案未經 AI 審查。"
     if r.get("rulings"):
         return "先前的疑慮已處理，目前沒有待修正的問題。"
-    if rd.get("test") is None:
-        return "審查通過，未發現需要修正的問題。本次未執行自動化測試。"
     return "審查通過，未發現需要修正的問題。"
 
 
@@ -222,9 +213,7 @@ def business_report(store, rid):
         action = plain(f.get("action", "")) or "請查看技術詳情。"
         issues.append(issue + " " + action)
     if rd.get("test") and rd["test"]["code"] != 0:
-        issues.append(
-            ("原審查" if latest else "") + "指定的測試沒有通過，請先確認失敗原因，再重新檢查。"
-        )
+        issues.append("原審查指定的測試沒有通過，請查看技術詳情中的失敗紀錄。")
     for c in checks:
         for f in c["findings"]:
             if f["level"] == "建議":
@@ -262,5 +251,5 @@ def business_report(store, rid):
         for t in goals + [b["change"] for b in readers] + [run["request"]]
     ):
         rows.append(("效能改善幅度", "本次審查未另行量測"))
-    brief.add("原審查的驗證狀況（單項複核未重跑測試）" if latest else "驗證狀況", rows)
+    brief.add("原審查的驗證狀況" if latest else "驗證狀況", rows)
     return brief

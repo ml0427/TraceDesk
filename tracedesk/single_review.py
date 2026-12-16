@@ -74,10 +74,13 @@ def finish(pipe, rd):
     if remaining:
         pipe.r["reason"] = f"還有 {remaining} 項待處理，其他項目的進度已保留。"
         return "需處理"
-    if (rd.get("test") and rd["test"]["code"]) or pipe.r.get("missing_pins"):
-        pipe.r["reason"] = "審查意見已處理，原報告仍有測試失敗或鎖定原文問題。"
+    if rd.get("test") and rd["test"]["code"]:
+        pipe.r["reason"] = "舊任務留有未通過的測試紀錄，請重新審查。"
         return "需處理"
-    pipe.r["reason"] = "所有列出的問題都已處理。未重跑整份審查或測試。"
+    if pipe.r.get("missing_pins"):
+        pipe.r["reason"] = "審查意見已處理，原報告仍有鎖定原文問題。"
+        return "需處理"
+    pipe.r["reason"] = "所有列出的問題都已處理。未重跑整份審查。"
     return "單項複核完成"
 
 

@@ -38,7 +38,7 @@ def test_dispute_in_large_index_includes_original_change_and_test_caller():
     assert "-" + old_ctor in prompt and "+" + new_ctor in prompt
     assert old.files[main] in prompt and new.files[main] in prompt
     assert "其中測試 1 個" in prompt and "含呼叫形式 1 個檔案" in prompt
-    assert caller in prompt and "未設定測試" in prompt
+    assert caller in prompt and "未設定測試" not in prompt and "原任務的測試紀錄" not in prompt
     assert len(prompt) <= 115000
 
 

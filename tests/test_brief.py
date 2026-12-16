@@ -52,7 +52,7 @@ def saved(tmp_path):
         handoff=dict(stamp="now"),
         usage=dict(input_tokens=20123),
         calls=2,
-        rounds=[dict(number=1, ok=True, checks=checks, test=None)],
+        rounds=[dict(number=1, ok=True, checks=checks, review_complete=True)],
     )
     rid = db.new_run(pid, REVIEW_ONLY, "原始聊天內容 tracedesk_handoff", r)
     db.update(rid, state="已結案")
@@ -65,10 +65,11 @@ def test_business_and_technical_views_have_different_audiences(saved):
     db.update(rid, result=r)
     text = business_report(db, rid).text()
     assert "審查通過" in text and "v1.2.3" in text
-    assert "沒有執行測試" in text and "未另行量測" in text
+    assert "功能邏輯　通過" in text and "未另行量測" in text
     assert text.count("會員優惠") == 1 and text.count("優惠券") == 1
     assert "需要處理的問題" not in text
     details = report(db, rid)
+    assert "測試" not in text + details
     for item in (
         "起點提交",
         "a" * 40,
@@ -88,14 +89,17 @@ def test_business_and_technical_views_have_different_audiences(saved):
 )
 def test_unfinished_reports_do_not_claim_approval(saved, state, expected):
     db, rid, r = saved
-    db.update(rid, state=state)
+    r["rounds"][0].pop("review_complete")
+    db.update(rid, state=state, result=r)
     brief = business_report(db, rid)
     assert expected in brief.conclusion and "審查通過" not in brief.text()
+    assert "尚未完成全部檢查" in brief.text() and "測試" not in brief.text()
 
 
 def test_resolved_risk_is_not_reported_as_a_clean_pass(saved):
     db, rid, r = saved
     rd = r["rounds"][0]
+    rd.pop("review_complete")
     c = rd["checks"][0]
     f = dict(
         level="阻擋",
@@ -114,19 +118,33 @@ def test_resolved_risk_is_not_reported_as_a_clean_pass(saved):
     assert text.index("需要處理的問題") < text.index("功能影響")
     assert "測試未通過" in text and "raw traceback" not in text
     c.update(cleared=True, resolved=["1.0.0"])
-    r["rulings"] = [dict(outcome=RISK, issue=f["issue"])]
-    rd.update(ok=True, test=dict(code=0, output="ok"))
+    r["rulings"] = [
+        dict(
+            outcome=RISK,
+            action=RISK,
+            issue=f["issue"],
+            file=f["path"],
+            line=f["line"],
+            role=c["role"],
+            reason="接受此風險",
+        )
+    ]
+    rd.update(ok=True, initial_test=rd["test"], test=dict(code=0, output="ok"))
     db.update(rid, result=r, state="待結案")
     text = business_report(db, rid).text()
     assert "已接受風險" in text and "需要處理的問題" not in text
     assert "指定的測試通過" in text and "審查通過" not in text
+    details = report(db, rid)
+    assert "裁決前測試    結束碼 1\nraw traceback" in details
+    assert "原審查指定測試    結束碼 0\nok" in details
 
 
 def test_legacy_summary_is_optional_cached_and_read_only(saved):
     db, rid, r = saved
     for check in r["rounds"][0]["checks"]:
         check.pop("reader")
-    r["rounds"][0]["test_skipped"] = "未允許交接時執行測試"
+    r["rounds"][0].pop("review_complete")
+    r["rounds"][0].update(test=None, test_skipped="未允許交接時執行測試")
     db.update(rid, result=r)
     old = db.run(rid)
     assert business_report(db, rid).can_summarize
@@ -142,7 +160,8 @@ def test_legacy_summary_is_optional_cached_and_read_only(saved):
     summarize_legacy(db, rid, Writer())
     summarize_legacy(db, rid, Writer())
     result = business_report(db, rid)
-    assert "會員優惠" in result.text() and "未允許執行測試" in result.text()
+    assert "會員優惠" in result.text() and "功能邏輯　通過" in result.text()
+    assert "測試" not in result.text() + report(db, rid)
     assert not result.can_summarize and calls == [1] and db.run(rid) == old
 
 

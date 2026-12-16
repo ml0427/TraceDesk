@@ -354,13 +354,31 @@ def test_branch_follows_commit_while_dirty(qtbot, tmp_path, window, monkeypatch)
     assert path.read_bytes() == b"x=3\n"
     assert [w.dash.mode.itemText(i) for i in range(w.dash.mode.count())] == [
         REVIEW_ONLY,
-        LOCAL,
         RANGE,
+        LOCAL,
     ]
     w.dash.mode.setCurrentText(LOCAL)
     w.run_new()
     qtbot.waitUntil(lambda: not w.watching and not w.busy, timeout=15000)
     assert w.db.run(w.rid)["result"]["changes"] == ["a.py"]
+
+
+def test_selecting_a_range_does_not_start_memory_or_review(window, qtbot, monkeypatch):
+    w = window
+    pid = create_demo(w.db)
+    w.refresh(pid)
+    qtbot.waitUntil(lambda: not w.watching)
+    w.queue_timer.stop()
+    w.watch_timer.stop()
+    w.db.configure(pid, {"auto_memory": True})
+    w.baseline = {"oid": "a" * 40}
+    monkeypatch.setattr(w.db, "branch", lambda *a: {"learn": True})
+    monkeypatch.setattr(w.db, "claim_memory", lambda *a: pytest.fail("unexpected auto-memory"))
+    monkeypatch.setattr(w, "begin", lambda *a, **kw: pytest.fail("unexpected review"))
+    w.dash.mode.setCurrentText(RANGE)
+    w.receive()
+    assert w.dash.go.text() == "選擇提交"
+    assert "測試" not in w.dash.footer.text()
 
 
 def test_select_exact_source_and_unlock(qtbot, window, monkeypatch):
@@ -932,8 +950,9 @@ def test_mcp_settings_reports_real_state_and_changes_only_on_click(qtbot, window
     qtbot.waitUntil(lambda: not dlg.connecting)
     assert calls == [None, False, True] and not dlg.connect_btn.isEnabled()
     assert not hasattr(dlg, "silent_report")
+    assert dlg.tabs.tabText(2) == "同步設定"
+    assert not hasattr(dlg, "cmd") and not hasattr(dlg, "handoff_tests")
     dlg.handoff.setChecked(False)
-    assert not dlg.handoff_tests.isEnabled()
     dlg.save()
     assert not window.db.project(pid)["settings"]["handoff"]
 
