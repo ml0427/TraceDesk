@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="748" viewBox="0 0 1080 748" role="img" aria-labelledby="title description" font-family="Microsoft JhengHei UI, Microsoft JhengHei, PingFang TC, Noto Sans CJK TC, sans-serif">
+<title id="title">循跡執行紀錄設計示意 · 需處理</title><desc id="description">顯示結束狀態，按查證目標分組列出需修正、待確認與已排除項目。</desc>
+<rect x="0" y="0" width="1080" height="748" rx="15" fill="#101316" stroke="none"/>
+<rect x="1" y="1" width="1078" height="746" rx="15" fill="none" stroke="#303b41"/>
+<text x="30" y="42" text-anchor="start" font-size="24" fill="#e4ebe9" font-weight="700">#17　審查提交</text>
+<text x="230" y="41" text-anchor="start" font-size="19" fill="#a9b8c0">custom-tag-preview</text>
+<text x="470" y="41" text-anchor="start" font-size="17" fill="#91c6fa" font-family="Consolas, monospace">main</text>
+<rect x="947" y="18" width="101" height="32" rx="7" fill="#402823" stroke="none"/>
+<text x="997.5" y="40" text-anchor="middle" font-size="16" fill="#ff9588" font-weight="700">需處理</text>
+<text x="32" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">報告</text>
+<text x="115" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">技術詳情</text>
+<text x="228" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">處理爭議 (3)</text>
+<text x="380" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">檔案差異</text>
+<text x="500" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">比對範圍</text>
+<text x="620" y="92" text-anchor="start" font-size="18" fill="#64e3ba" font-weight="700">執行紀錄</text>
+<path d="M27 110 L1053 110" stroke="#303b41" stroke-width="1" stroke-linecap="round"/>
+<path d="M608 110 L704 110" stroke="#64e3ba" stroke-width="3" stroke-linecap="round"/>
+<text x="32" y="146" text-anchor="start" font-size="17" fill="#e4ebe9" font-weight="700">v0.150.0  →  v0.150.1</text>
+<text x="252" y="146" text-anchor="start" font-size="16" fill="#a9b8c0">19 個檔案變更</text>
+<text x="402" y="146" text-anchor="start" font-size="16" fill="#a9b8c0">兩版各 187 個索引檔案</text>
+<text x="1048" y="146" text-anchor="end" font-size="16" fill="#91c6fa">查看比對範圍</text>
+<rect x="28" y="168" width="1024" height="82" rx="10" fill="#181d21" stroke="#303b41"/>
+<text x="51" y="201" text-anchor="start" font-size="22" fill="#e4ebe9" font-weight="700">審查已結束，3 則意見需要處理</text>
+<text x="51" y="230" text-anchor="start" font-size="16" fill="#a9b8c0">1 則需修正，2 則待確認。下方依查證目標整理，相關意見保留各自的紀錄。</text>
+<rect x="883" y="190" width="145" height="38" rx="7" fill="#64e3ba" stroke="none"/>
+<text x="956" y="216" text-anchor="middle" font-size="17" fill="#101316" font-weight="700">前往處理爭議</text>
+<text x="32" y="292" text-anchor="start" font-size="20" fill="#e4ebe9" font-weight="700">查證目標與結果</text>
+<text x="1048" y="292" text-anchor="end" font-size="16" fill="#91c6fa">只顯示需處理項目</text>
+<rect x="28" y="310" width="1024" height="112" rx="10" fill="#181d21" stroke="#303b41"/>
+<rect x="46" y="325" width="84" height="32" rx="7" fill="#422a27" stroke="none"/>
+<text x="88" y="347" text-anchor="middle" font-size="16" fill="#ff9588" font-weight="700">需修正</text>
+<text x="151" y="346" text-anchor="start" font-size="19" fill="#e4ebe9" font-weight="700">取消標籤篩選後，原目錄的檔案會重新出現嗎？</text>
+<text x="151" y="377" text-anchor="start" font-size="16" fill="#c7d1d6">審查指出，同一目錄取消篩選時沒有重新載入清單，畫面可能保持空白。</text>
+<text x="151" y="405" text-anchor="start" font-size="15" fill="#91c6fa">useGalleryData.ts  ·  第 54 行</text>
+<text x="1017" y="405" text-anchor="end" font-size="15" fill="#a9b8c0">寫法審查  ·  1 則意見</text>
+<path d="M1018 334 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="28" y="432" width="1024" height="112" rx="10" fill="#181d21" stroke="#303b41"/>
+<rect x="46" y="447" width="84" height="32" rx="7" fill="#3b3221" stroke="none"/>
+<text x="88" y="469" text-anchor="middle" font-size="16" fill="#f2c579" font-weight="700">待確認</text>
+<text x="151" y="468" text-anchor="start" font-size="19" fill="#e4ebe9" font-weight="700">資料夾樹還能顯示已追蹤的標示嗎？</text>
+<text x="151" y="499" text-anchor="start" font-size="16" fill="#c7d1d6">兩次補查都無法核對引文，尚不能判定標示是否消失。請核對原本的顯示條件。</text>
+<text x="151" y="527" text-anchor="start" font-size="15" fill="#91c6fa">SourcePanel.vue  ·  第 301、306 行</text>
+<text x="1017" y="527" text-anchor="end" font-size="15" fill="#a9b8c0">邏輯與寫法審查  ·  2 則意見</text>
+<path d="M1018 456 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="28" y="554" width="1024" height="112" rx="10" fill="#181d21" stroke="#303b41"/>
+<rect x="46" y="569" width="84" height="32" rx="7" fill="#193b32" stroke="none"/>
+<text x="88" y="591" text-anchor="middle" font-size="16" fill="#64e3ba" font-weight="700">已排除</text>
+<text x="151" y="590" text-anchor="start" font-size="19" fill="#e4ebe9" font-weight="700">資料夾超過 1,000 筆時，圖庫和健檢會讀完所有頁面嗎？</text>
+<text x="151" y="621" text-anchor="start" font-size="16" fill="#c7d1d6">兩者都會逐頁讀取直到沒有下一頁，圖庫讀完後才比對外部變更。</text>
+<text x="151" y="649" text-anchor="start" font-size="15" fill="#91c6fa">useExternalChanges.ts  ·  finishDirectoryItems()</text>
+<text x="1017" y="649" text-anchor="end" font-size="15" fill="#a9b8c0">邏輯審查  ·  已核對實作</text>
+<path d="M1018 578 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M28 686 L1052 686" stroke="#303b41" stroke-width="1" stroke-linecap="round"/>
+<path d="M41 711 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="63" y="723" text-anchor="start" font-size="16" fill="#91c6fa" font-weight="700">展開技術紀錄</text>
+<text x="237" y="723" text-anchor="start" font-size="15" fill="#a9b8c0">提交編號、對話 ID、各步驟時間與詳細訊息</text>
+<text x="1048" y="723" text-anchor="end" font-size="15" fill="#a9b8c0">設計示意   /   結果節錄</text>
+</svg>

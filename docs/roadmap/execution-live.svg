@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="748" viewBox="0 0 1080 748" role="img" aria-labelledby="title description" font-family="Microsoft JhengHei UI, Microsoft JhengHei, PingFang TC, Noto Sans CJK TC, sans-serif">
+<title id="title">循跡執行紀錄設計示意 · 執行中</title><desc id="description">顯示目前補查目標、原因、檔案和已完成步驟。</desc>
+<rect x="0" y="0" width="1080" height="748" rx="15" fill="#101316" stroke="none"/>
+<rect x="1" y="1" width="1078" height="746" rx="15" fill="none" stroke="#303b41"/>
+<text x="30" y="42" text-anchor="start" font-size="24" fill="#e4ebe9" font-weight="700">#17　審查提交</text>
+<text x="230" y="41" text-anchor="start" font-size="19" fill="#a9b8c0">custom-tag-preview</text>
+<text x="470" y="41" text-anchor="start" font-size="17" fill="#91c6fa" font-family="Consolas, monospace">main</text>
+<rect x="947" y="18" width="101" height="32" rx="7" fill="#16372f" stroke="none"/>
+<text x="997.5" y="40" text-anchor="middle" font-size="16" fill="#64e3ba" font-weight="700">執行中</text>
+<text x="32" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">報告</text>
+<text x="115" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">技術詳情</text>
+<text x="228" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">處理爭議</text>
+<text x="380" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">檔案差異</text>
+<text x="500" y="92" text-anchor="start" font-size="18" fill="#a9b8c0">比對範圍</text>
+<text x="620" y="92" text-anchor="start" font-size="18" fill="#64e3ba" font-weight="700">執行紀錄</text>
+<path d="M27 110 L1053 110" stroke="#303b41" stroke-width="1" stroke-linecap="round"/>
+<path d="M608 110 L704 110" stroke="#64e3ba" stroke-width="3" stroke-linecap="round"/>
+<text x="32" y="146" text-anchor="start" font-size="17" fill="#e4ebe9" font-weight="700">v0.150.0  →  v0.150.1</text>
+<text x="252" y="146" text-anchor="start" font-size="16" fill="#a9b8c0">19 個檔案變更</text>
+<text x="402" y="146" text-anchor="start" font-size="16" fill="#a9b8c0">兩版各 187 個索引檔案</text>
+<text x="1048" y="146" text-anchor="end" font-size="16" fill="#91c6fa">查看比對範圍</text>
+<rect x="28" y="168" width="1024" height="255" rx="12" fill="#142422" stroke="#36675b"/>
+<circle cx="57" cy="200" r="10" fill="#245346"/>
+<circle cx="57" cy="200" r="5" fill="#64e3ba"/>
+<text x="80" y="206" text-anchor="start" font-size="17" fill="#64e3ba" font-weight="700">目前目標</text>
+<text x="185" y="206" text-anchor="start" font-size="16" fill="#a9b8c0">邏輯審查  /  第 1 批，共 3 批  /  補查實作</text>
+<text x="1026" y="206" text-anchor="end" font-size="16" fill="#a9b8c0">23:52:55 開始</text>
+<text x="52" y="257" text-anchor="start" font-size="27" fill="#e4ebe9" font-weight="700">資料夾超過 1,000 筆時，圖庫和健檢會讀完所有頁面嗎？</text>
+<text x="53" y="297" text-anchor="start" font-size="18" fill="#c5d6d1">後端每頁最多回傳 1,000 筆。若只比對第一頁，可能把後面的檔案誤判為遺失。</text>
+<path d="M53 320 L1026 320" stroke="#304943" stroke-width="1" stroke-linecap="round"/>
+<text x="53" y="354" text-anchor="start" font-size="16" fill="#a9b8c0" font-weight="700">核對位置</text>
+<text x="155" y="354" text-anchor="start" font-size="17" fill="#91c6fa" font-family="Consolas, monospace">src/composables/useExternalChanges.ts</text>
+<text x="536" y="354" text-anchor="start" font-size="17" fill="#91c6fa" font-family="Consolas, monospace">finishDirectoryItems()</text>
+<text x="53" y="392" text-anchor="start" font-size="16" fill="#a9b8c0" font-weight="700">查證重點</text>
+<text x="155" y="392" text-anchor="start" font-size="17" fill="#e4ebe9">核對是否讀到最後一頁，並確認圖庫何時開始比對外部變更。</text>
+<text x="32" y="467" text-anchor="start" font-size="20" fill="#e4ebe9" font-weight="700">執行歷程</text>
+<text x="1048" y="467" text-anchor="end" font-size="15" fill="#a9b8c0">最新在前</text>
+<rect x="28" y="485" width="1024" height="166" rx="10" fill="#181d21" stroke="#303b41"/>
+<path d="M155 514 L155 623" stroke="#41545b" stroke-width="2" stroke-linecap="round"/>
+<text x="51" y="519" text-anchor="start" font-size="16" fill="#a9b8c0" font-family="Consolas, monospace">23:52:55</text>
+<circle cx="155" cy="513" r="10" fill="#245346"/>
+<circle cx="155" cy="513" r="5" fill="#64e3ba"/>
+<text x="182" y="519" text-anchor="start" font-size="17" fill="#64e3ba" font-weight="700">開始查證</text>
+<text x="294" y="519" text-anchor="start" font-size="17" fill="#e4ebe9">確認大量檔案是否會漏讀後續頁面</text>
+<path d="M1018 507 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="51" y="573" text-anchor="start" font-size="16" fill="#a9b8c0" font-family="Consolas, monospace">23:52:16</text>
+<circle cx="155" cy="567" r="9" fill="#64e3ba"/>
+<path d="M151 567 l3 3 5 -6" fill="none" stroke="#101316" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="573" text-anchor="start" font-size="17" fill="#a9b8c0" font-weight="700">開始審查</text>
+<text x="294" y="573" text-anchor="start" font-size="17" fill="#e4ebe9">檢查第 1 批的 14 個檔案，確認變更對原有行為的影響</text>
+<path d="M1018 561 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="51" y="627" text-anchor="start" font-size="16" fill="#a9b8c0" font-family="Consolas, monospace">23:52:11</text>
+<circle cx="155" cy="621" r="9" fill="#64e3ba"/>
+<path d="M151 621 l3 3 5 -6" fill="none" stroke="#101316" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="182" y="627" text-anchor="start" font-size="17" fill="#a9b8c0" font-weight="700">讀取快照</text>
+<text x="294" y="627" text-anchor="start" font-size="17" fill="#e4ebe9">讀取兩版快照，核對本次審查適用的專案規範</text>
+<path d="M1018 615 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M28 686 L1052 686" stroke="#303b41" stroke-width="1" stroke-linecap="round"/>
+<path d="M41 711 l5 5 -5 5" fill="none" stroke="#a9b8c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="63" y="723" text-anchor="start" font-size="16" fill="#91c6fa" font-weight="700">展開技術紀錄</text>
+<text x="237" y="723" text-anchor="start" font-size="15" fill="#a9b8c0">提交編號、對話 ID、各步驟時間與詳細訊息</text>
+<text x="1048" y="723" text-anchor="end" font-size="15" fill="#a9b8c0">設計示意   /   執行中</text>
+</svg>
