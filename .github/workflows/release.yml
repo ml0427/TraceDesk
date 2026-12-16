@@ -1,0 +1,90 @@
+name: TraceDesk Windows release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  QT_QPA_PLATFORM: offscreen
+  QT_SCALE_FACTOR: '1'
+
+jobs:
+  check:
+    name: Windows / ${{ matrix.task }}
+    runs-on: windows-2022
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [branches, review, ui, other, package]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - run: python -m pip install --only-binary=:all: -r requirements-dev.txt
+      - if: matrix.task != 'package'
+        run: python release_ci.py test ${{ matrix.task }}
+      - if: matrix.task == 'package'
+        run: python -m ruff check .
+      - if: matrix.task == 'package'
+        run: python -m ruff format --check .
+      - if: matrix.task == 'package'
+        run: python build.py --release
+      - if: matrix.task == 'package'
+        run: python release_ci.py smoke
+      - if: matrix.task == 'package' && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release
+          path: |
+            dist/TraceDesk.exe
+            dist/TraceDesk.build.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    name: Sign and publish
+    if: github.repository == 'ml0427/TraceDesk' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: check
+    runs-on: windows-2022
+    timeout-minutes: 20
+    concurrency: tracedesk-publish
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - run: python -m pip install --only-binary=:all: -r requirements-dev.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-release
+          path: dist
+      - name: Check tag, main, release notes and binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python release_ci.py preflight
+      - name: Sign the verified build
+        env:
+          TRACEDESK_SIGNING_KEY_B64: ${{ secrets.TRACEDESK_SIGNING_KEY_B64 }}
+        run: python release.py --github-actions --notes RELEASE.md
+      - name: Verify draft assets, publish, then check public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python release_ci.py publish

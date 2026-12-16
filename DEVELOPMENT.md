@@ -35,7 +35,30 @@ Get-Content "$env:TRACEDESK_HOME\self-test*.txt" -Encoding UTF8
 Remove-Item Env:TRACEDESK_HOME
 ```
 
-## 正式版與更新
+## GitHub Actions 發布
+
+兩台開發電腦都能從同一個 GitHub 儲存庫發版。日常推送 main 不會發布。[TraceDesk Windows release](https://github.com/ml0427/TraceDesk/actions/workflows/release.yml) 的「Run workflow」只在 Windows 執行格式檢查、分組測試、正式模式打包、成品驗證與 MCP 啟動檢查，不會上傳安裝檔、讀取發行私鑰或建立 Release。
+
+### 首次設定既有金鑰
+
+使用原本成功簽署更新的 Windows 帳號和電腦。確認已安裝開發依賴、登入 gh，且 GitHub 的 release 環境只允許標籤 v*.*.*。在已核對的 main 執行一次下列指令。
+
+```powershell
+git pull --ff-only origin main
+.\.venv\Scripts\python.exe release.py --configure-github
+gh secret list --repo ml0427/TraceDesk --env release
+```
+
+工具會從目前使用者的 DPAPI 檔案解密，核對與既有公鑰相符後，透過標準輸入交給 gh，寫入 ml0427/TraceDesk 的 release 環境機密 TRACEDESK_SIGNING_KEY_B64。不要把金鑰貼到聊天、命令列或檔案。該指令只供已有私鑰的電腦執行，找不到金鑰就停止。請勿重新初始化既有管道。
+
+### 發布新版本
+
+1. 修改 tracedesk/__init__.py 的 VERSION 及 RELEASE.md。首行須為「### 循跡 vX.Y.Z」，版本須高於已發布版本。核對變更並推送到 main。
+2. 核對目前提交是遠端 main 的最新提交。取得本次發版授權後，建立對應的 vX.Y.Z 標籤並推送該標籤。只有這一步會觸發正式發布。僅讓可信任的維護者推送版本標籤與修改發行流程。
+3. Actions 先測試、建置並核對執行檔。發版工作在新的 Windows 執行環境中重新核對來源、成品與版本，僅簽署步驟會收到金鑰。發布前會重新下載草稿中的 TraceDesk.exe 及 latest.json 核對簽章及雜湊。發布後再以匿名下載確認自動更新。
+4. 在寫入草稿前失敗可重跑相同標籤的工作流程。若已有同版草稿或正式版，流程會停止，請先檢查 GitHub 上的資產及失敗步驟，避免覆寫既有版本。公開下載驗證失敗時先核對已發布的資產，不要重新建立版本。
+
+## 本機正式版與更新
 
 建置環境需有 64 位元 Windows、.NET Framework 4.x 的 csc.exe、Python 3.11 和 requirements-dev.txt。build.py 將 native/ 的兩個小程式編譯並嵌入單一 TraceDesk.exe。從原始碼啟動時不自動檢查更新。打包後的本機開發版與正式版都能檢查公開的 GitHub Releases，無須 GitHub 登入。遇到版本號更高的正式版時，本機開發版會先說明覆蓋風險，使用者確認切換後才下載。這不影響原始碼或專案資料。
 
