@@ -606,6 +606,9 @@ def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
             findings.append(
                 dict(
                     level="阻擋",
+                    before="",
+                    after="",
+                    question="",
                     path="cart.py",
                     line=2,
                     issue="舊問題",
@@ -646,7 +649,7 @@ def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
             buttons[action].click()
             if action == "提出反證":
                 dlg.disputes.note.setPlainText("修正後的反證")
-                buttons["送出反證並獨立複核"].click()
+                buttons["獨立複核原版本"].click()
         finally:
             if dlg.isVisible():
                 dlg.reject()
@@ -705,6 +708,9 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
             ), {}
         f = dict(
             level="阻擋",
+            before="",
+            after="",
+            question="",
             path="cart.py",
             line=8,
             issue="需核對",
@@ -733,7 +739,7 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
             buttons["提出反證"].click()
             assert dlg.tabs.currentWidget() is dlg.disputes
             dlg.disputes.note.setPlainText("比對共用函式")
-            buttons["送出反證並獨立複核"].click()
+            buttons["獨立複核原版本"].click()
         finally:
             if dlg.isVisible():
                 dlg.reject()
@@ -749,55 +755,126 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
     assert "比對共用函式" in w.memory.right.toPlainText()
 
 
-def test_pasted_link_is_previewed_and_editable_before_review(qtbot, window, monkeypatch):
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication
-
-    from tracedesk.dialogs import ImportDialog
+@pytest.fixture
+def pasted_link(qtbot, window, monkeypatch):
+    from PySide6.QtWidgets import QDialog
 
     tid = "12345678-1234-4567-8042-123456789abc"
-    w = window
-    w.refresh(create_demo(w.db))
-    qtbot.waitUntil(lambda: not w.watching)
-    w.dash.prompt.setPlainText("codex://threads/" + tid)
-    assert w.dash.go.text() == "讀取對話"
-    data = dict(
-        thread=tid,
-        omitted=0,
-        more=False,
-        messages=[
-            dict(id="2", turn="turn2", text="新需求", stamp=1722000030),
-            dict(id="1", turn="turn1", text="舊需求", stamp=1722000000),
-        ],
-    )
-    monkeypatch.setattr("tracedesk.dialogs.Codex", lambda: Codex("fake"))
-    monkeypatch.setattr(Codex, "messages", lambda self, thread: data)
+    messages = [
+        dict(id=str(i), turn=f"t{i}", text=f"原始討論第{i}則", stamp=1722000000 + i)
+        for i in range(24, 0, -1)
+    ]
+    messages[0].update(text="移除這兩項額外檢查", context="額外檢查為格式及長度。")
+    reads = []
+    calls = []
 
-    def choose():
-        dialog = QApplication.activeModalWidget()
-        assert isinstance(dialog, ImportDialog)
-        if not dialog.data:
-            QTimer.singleShot(20, choose)
-            return
-        try:
-            assert not hasattr(dialog, "notify")
-            dialog.list.item(1).setCheckState(Qt.CheckState.Unchecked)
-            dialog.ok.click()
-        finally:
-            if dialog.isVisible():
-                dialog.reject()
+    def conversation(self, thread, *, control):
+        reads.append(thread)
+        return dict(thread=thread, omitted=0, more=False, messages=messages)
 
-    QTimer.singleShot(20, choose)
-    w.run_new()
-    assert w.dash.go.text() == "開始審查" and not w.busy
-    assert "新需求" in w.dash.prompt.toPlainText() and "舊需求" not in w.dash.prompt.toPlainText()
-    assert not w.db.runs(w.pid)
-    w.dash.prompt.appendPlainText("補充")
-    assert "已編輯" in w.dash.note.text()
-    assert w.dash.imported["ids"] == ["2"]
-    assert "notify" not in w.dash.imported
-    w.dash.prompt.clear()
-    assert not w.dash.imported
+    def ask(self, prompt, *args):
+        calls.append(prompt)
+        item = dict(section="最終方案", text="移除格式及長度檢查", quote=messages[0]["text"])
+        return dict(items=[item]), {}
+
+    monkeypatch.setattr("tracedesk.bridge.find_codex", lambda: "fake")
+    monkeypatch.setattr(Codex, "conversation", conversation)
+    monkeypatch.setattr(Codex, "ask", ask)
+    window.refresh(create_demo(window.db))
+    qtbot.waitUntil(lambda: not window.watching, timeout=15000)
+    monkeypatch.setattr(QDialog, "exec", lambda self: pytest.fail("unexpected dialog"))
+    return "codex://threads/" + tid, reads, calls
+
+
+def test_pasted_link_fills_editable_summary_without_starting_review(qtbot, window, pasted_link):
+    from PySide6.QtWidgets import QApplication
+
+    link, reads, calls = pasted_link
+    d = window.dash
+    QApplication.clipboard().setText(link)
+    d.prompt.paste()
+    qtbot.waitUntil(lambda: bool(calls) and not window.busy, timeout=10000)
+    assert reads == [link.removeprefix("codex://threads/")]
+    [prompt] = calls
+    assert "原始討論第1則" in prompt and "移除這兩項額外檢查" in prompt
+    assert "額外檢查為格式及長度。" in prompt
+    request = d.prompt.toPlainText()
+    assert "移除格式及長度檢查" in request and link not in request
+    assert "原始討論" not in request and "移除這兩項額外檢查" not in request
+    assert "額外檢查為格式及長度。" not in request + str(d.imported)
+    assert d.imported["manual_summary"] and d.imported["thread"] == reads[0]
+    assert d.imported["ids"] == [str(i) for i in range(1, 25)]
+    assert "notify" not in d.imported
+    assert d.expand.isChecked() and d.prompt.isEnabled() and not d.prompt.isReadOnly()
+    assert d.go.text() == "開始審查" and d.go.isEnabled()
+    assert not QApplication.activeModalWidget() and not window.db.runs(window.pid)
+    d.prompt.appendPlainText("補充需求")
+    assert "已編輯" in d.note.text() and d.imported["manual_summary"]
+    assert len(calls) == 1 and not window.busy
+    d.prompt.clear()
+    assert not d.imported
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["failure", "late-result-after-stop"])
+def test_pasted_link_can_retry_without_starting_review(
+    qtbot, window, pasted_link, monkeypatch, stop
+):
+    from threading import Event
+
+    from PySide6.QtWidgets import QApplication
+
+    from tracedesk.files import Problem
+
+    link, reads, calls = pasted_link
+    d = window.dash
+    started, release = Event(), Event()
+    ask = Codex.ask
+
+    def interrupted(self, prompt, *args):
+        started.set()
+        if not stop:
+            raise Problem("無法整理這份對話")
+        assert release.wait(10)
+        return ask(self, prompt, *args)
+
+    monkeypatch.setattr(Codex, "ask", interrupted)
+    QApplication.clipboard().setText(link)
+    d.prompt.paste()
+    try:
+        qtbot.waitUntil(started.is_set, timeout=5000)
+        if stop:
+            assert window.busy and window.control
+            window.stop()
+            assert window.control.stop.is_set()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not window.busy, timeout=10000)
+    assert d.prompt.toPlainText() == link and not d.imported
+    assert d.go.isEnabled() and not window.db.runs(window.pid)
+    assert len(calls) == int(stop)
+    monkeypatch.setattr(Codex, "ask", ask)
+    window.run_new()
+    qtbot.waitUntil(lambda: len(reads) == 2 and not window.busy, timeout=10000)
+    assert reads[0] == reads[1] and "移除格式及長度檢查" in d.prompt.toPlainText()
+    assert d.imported["manual_summary"] and d.go.text() == "開始審查"
+    assert not window.db.runs(window.pid)
+
+
+def test_pasted_link_never_sends_restored_drafts_or_mixed_text(qtbot, window, pasted_link):
+    from PySide6.QtWidgets import QApplication
+
+    link, reads, calls = pasted_link
+    d = window.dash
+    d.prompt.setPlainText(link)
+    qtbot.wait(50)
+    assert d.prompt.toPlainText() == link and not window.busy and not reads
+    for text in (link + "\n保留這段文字", "參考 " + link):
+        d.prompt.clear()
+        QApplication.clipboard().setText(text)
+        d.prompt.paste()
+        qtbot.wait(50)
+        assert d.prompt.toPlainText() == text and not window.busy and not reads
+    assert not d.imported and not calls and not window.db.runs(window.pid)
 
 
 def test_receipt_queue_preserves_manual_draft_and_accepts_multiple_projects(
@@ -1389,3 +1466,96 @@ def test_auto_reminder_reuses_result_and_manual_retry_clears_stale_release(
     assert len(calls) == 2 and controller.available is None
     assert controller.dialog.action.text() == "重新檢查" and controller.status == "離線"
     controller.dialog.reject()
+
+
+def test_review_from_modal_checks_only_selected_items(qtbot, window, monkeypatch):
+    """Go through the dashboard, the two real dialogs and the background worker."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    from tracedesk.disputes import unresolved
+    from tracedesk.knowledge import REVIEW
+    from tracedesk.single_review import FIX_RESULT
+
+    w = window
+    pid = create_demo(w.db)
+    w.refresh(pid)
+    qtbot.waitUntil(lambda: not w.watching, timeout=15000)
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: Codex("fake"))
+    calls = []
+
+    def answer(self, prompt, schema, *args):
+        calls.append(schema)
+        if schema == FIX_RESULT:
+            assert "修正完成" in prompt and "運費疑問2" not in prompt
+            return dict(
+                outcome="已修正", reason="已核對新金額", path="cart.py", quote="confirmed = True"
+            ), {}
+        assert schema == REVIEW
+        questions = (
+            [
+                dict(
+                    level="待確認",
+                    before="原本有收費。",
+                    after="符合條件可免運。",
+                    question="免運規則是否符合預期？",
+                    path="cart.py",
+                    line=2,
+                    issue=f"運費疑問{i}",
+                    action="請核對運費規則。",
+                    evidence="免運條件有改動",
+                    fix="核對規格",
+                )
+                for i in (1, 2, 3)
+            ]
+            if len(calls) == 1
+            else []
+        )
+        return dict(
+            verdict="PASS",
+            summary="請核對變更",
+            findings=questions,
+            reader=dict(goal="", change="", effects=[], clarification="", concern=""),
+        ), {}
+
+    monkeypatch.setattr(Codex, "ask", answer)
+    w.dash.prompt.setPlainText("確認免運條件")
+    w.run_new()
+    qtbot.waitUntil(lambda: not w.busy and not w.watching, timeout=20000)
+    rid = w.rid
+    assert w.db.run(rid)["state"] == "待確認"
+    source = Path(w.db.project(pid)["root"]) / "cart.py"
+    source.write_bytes(source.read_bytes() + b"\nconfirmed = True\n")
+
+    def select():
+        batch = QApplication.activeModalWidget()
+        try:
+            for pos in (0, 2):
+                batch.items.setCurrentRow(pos)
+                batch.items.item(pos).setCheckState(Qt.CheckState.Checked)
+                batch.note.setPlainText(f"修正完成{pos}")
+            batch.start.click()
+        finally:
+            if batch.isVisible():
+                batch.reject()
+
+    def open_dialog():
+        dlg = QApplication.activeModalWidget()
+        try:
+            buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+            buttons["查看待確認事項"].click()
+            assert dlg.tabs.currentWidget() is dlg.disputes
+            QTimer.singleShot(25, select)
+            buttons["勾選多項複核"].click()
+        finally:
+            if dlg.isVisible():
+                dlg.reject()
+
+    QTimer.singleShot(25, open_dialog)
+    w.result(rid)
+    qtbot.waitUntil(lambda: not w.busy and not w.watching, timeout=20000)
+    run = w.db.run(rid)
+    assert calls == [REVIEW, REVIEW, FIX_RESULT, FIX_RESULT]
+    assert run["state"] == "待確認" and w.rid == rid
+    assert [r["note"] for r in run["result"]["rulings"]] == ["修正完成0", "修正完成2"]
+    assert list(unresolved(run["result"]["rounds"][0])) == ["1.0.1"]

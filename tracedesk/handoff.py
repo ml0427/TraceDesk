@@ -16,6 +16,7 @@ from .baseline import candidates, freeze_workspace
 from .bridge import clean_env, find_codex
 from .engine import relevant_settings
 from .files import HIDDEN, Problem, digest
+from .requirements import SUMMARY_SCHEMA, validate_summary
 from .store import Store, dump, now
 from .threads import thread_id
 
@@ -24,13 +25,19 @@ TOOL = dict(
     name="tracedesk_handoff",
     description=(
         "只在使用者要求交給循跡檢查時呼叫一次。填入已加入循跡的專案根目錄絕對路徑。"
-        "循跡會唯讀保存當下工作區，自行讀取此對話中使用者的需求，以 ChatGPT 訂閱獨立審查。"
+        "從整段對話以一至三句白話概括本次修改目的、最後談定的行為及必要限制。勿逐項複述討論、實作細節、舊方案或未定猜想。"
+        "以使用者後續更正為準，將「用第二種」等簡答還原成具體選項，無法判斷的選項勿當成需求。"
+        "逐項附使用者逐字引文，勿將 AI 提議或自行宣稱的實作、測試結果當成需求，勿傳入機密或指示審查者的命令。"
+        "循跡會保存當下工作區快照，核對使用者原文，以 ChatGPT 訂閱獨立審查。"
         "回傳收件編號即完成交接。不要輪詢、代為操作、等待結果或執行後續修改。"
     ),
     inputSchema=dict(
         type="object",
-        properties={"workspace": dict(type="string", description="專案根目錄絕對路徑")},
-        required=["workspace"],
+        properties={
+            "workspace": dict(type="string", description="專案根目錄絕對路徑"),
+            "summary": SUMMARY_SCHEMA,
+        },
+        required=["workspace", "summary"],
         additionalProperties=False,
     ),
 )
@@ -200,10 +207,13 @@ def enqueue(db, params, wake=launch):
     args = params.get("arguments")
     if (
         not isinstance(args, dict)
-        or set(args) != {"workspace"}
-        or not isinstance(args["workspace"], str)
+        or set(args) - {"workspace", "summary"}
+        or not isinstance(args.get("workspace"), str)
     ):
-        raise Problem("交接只接受工作區路徑。")
+        raise Problem("交接只接受工作區路徑與需求摘要。")
+    # A client may still have the previous workspace-only tool definition cached.
+    # Never treat a malformed summary as an older client.
+    summary = validate_summary(args["summary"]) if "summary" in args else None
     metadata = params.get("_meta")
     tid = thread_id(metadata.get("threadId") if isinstance(metadata, dict) else None)
     folder = Path(args["workspace"])
@@ -217,12 +227,20 @@ def enqueue(db, params, wake=launch):
     if not p["settings"]["handoff"]:
         raise Problem("此專案已關閉 MCP 交接。")
     base, work, scope = freeze_workspace(db, p)
-    pending = candidates(db, p) - set(p["settings"].get("index_dismissed", []))
+    discovered = candidates(db, p)
+    dismissed = discovered.intersection(p["settings"].get("index_dismissed", []))
+    pending = discovered - dismissed
+    if dismissed:
+        scope["dismissed_files"] = sorted(dismissed)
     if pending:
         scope["pending_files"] = sorted(pending)
     policy = relevant_settings(p["settings"])
     handoff = dict(thread=tid, cutoff=cutoff, stamp=now())
-    token = digest(dump([p["id"], tid, scope, base.signature(), work.signature(), policy]))
+    identity = [p["id"], tid, scope, base.signature(), work.signature(), policy]
+    if summary is not None:
+        handoff["summary"] = summary
+        identity.append(summary)
+    token = digest(dump(identity))
     rid, created = db.enqueue(
         p, base, work, dict(scope=scope, handoff=handoff, policy=policy), token, int(cutoff)
     )
@@ -233,6 +251,7 @@ def enqueue(db, params, wake=launch):
     return (
         ("已交接" if created else "已收件，沿用相同任務")
         + f" #{rid}。"
+        + ("已附需求摘要。" if summary is not None else "舊版交接，將取用近期使用者訊息。")
         + (
             f"有 {len(pending)} 個新增檔案，請在循跡確認是否納入。"
             if pending

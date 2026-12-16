@@ -1,8 +1,9 @@
 """Human-readable reports are generated from stored facts, never model HTML."""
 
 from .display_order import path_key
-from .disputes import FIX, describe
+from .disputes import ACTION_STATES, FIX, describe, latest_rulings
 from .knowledge import delta_text
+from .scope_report import counts_text, recorded_scope
 
 
 def usage_text(result):
@@ -36,6 +37,8 @@ def report(store, rid):
             out.extend("反證  " + note for note in q["notes"])
     if scope.get("head"):
         out += ["工作分支  " + scope["head"]]
+    if scope.get("kind") == "range" and r.get("interval_branch"):
+        out += ["比較分支  " + r["interval_branch"]]
     if scope.get("base"):
         out += ["起點提交  " + scope["base"]]
     if scope.get("end"):
@@ -61,8 +64,20 @@ def report(store, rid):
             + ("，已手動編輯" if meta.get("edited") else ""),
             "",
         ]
+        if summary := meta.get("summary"):
+            origin = "匯入對話摘要共" if meta.get("manual_summary") else "開發 AI 整理"
+            out += [
+                f"{origin} {summary['total']} 項需求，{len(summary['missing'])} 項缺少引文，{len(summary['short'])} 項僅有短答。"
+            ]
+            if meta.get("manual_summary") and meta.get("quotes"):
+                out += ["使用者原文節錄（依編輯前的摘要順序）", *meta["quotes"], ""]
+    elif r.get("handoff", {}).get("summary"):
+        out += ["已收到開發 AI 的需求摘要，尚未核對使用者原文。"]
     if run["request"]:
         out += ["## 本次需求", run["request"], ""]
+    rules = r.get("shared_rules", [])
+    if rules:
+        out += [f"本次帶入 {len(rules)} 條共用規範，版本與內容列於文末。", ""]
     if r.get("error"):
         out += ["## 工作中止", r["error"], ""]
     if r.get("reason"):
@@ -79,7 +94,9 @@ def report(store, rid):
             "## 範圍",
             f"快照 {manifest['sig'][:12]}   ·   {len(manifest['files']):,} 個文字檔，排除 {len(manifest['skipped']):,} 個項目。",
         ]
-        if "changes" in r:
+        if coverage := recorded_scope(store, run):
+            out += [counts_text(coverage)]
+        elif "changes" in r:
             out += ["兩端淨差異  " + str(len(r["changes"])) + " 個檔案。"]
         if r.get("proposed"):
             out += ["候選修改：" + "、".join(sorted(r["proposed"], key=path_key))]
@@ -108,9 +125,16 @@ def report(store, rid):
         out += ["## 待審查版本缺失的鎖定原文"]
         for pin in sorted(r["missing_pins"], key=lambda item: path_key(item["path"])):
             out += [pin["path"], pin["quote"], ""]
+    latest = latest_rulings(r.get("rulings", []))
+    if latest:
+        out.append("## 每項意見目前的處理結果")
+        for rule in latest.values():
+            place = f"{rule['file']}:{rule['line']}" if rule.get("file") else "批次摘要"
+            out.append(f"【{rule['outcome']}】 {place}　{rule['issue']}")
+        out.append("")
     labels = {"PASS": "通過", "BLOCK": "需修正", "UNCERTAIN": "待確認"}
     for rd in r.get("rounds", []):
-        out += [f"## 第 {rd['number']} 輪"]
+        out += [f"## 第 {rd['number']} 輪" + ("（原審查）" if latest else "")]
         if rd.get("summary"):
             out += ["實作摘要", rd["summary"], ""]
         for c in rd["checks"]:
@@ -119,12 +143,24 @@ def report(store, rid):
                 c["summary"],
                 "",
             ]
+            for limitation in c.get("limitations", []):
+                out += ["查證範圍　" + limitation, ""]
             if c.get("resolved"):
-                out.append("裁決後已解除此批阻擋。" if c.get("cleared") else "此批仍有未解決項目。")
+                out.append("本批原有意見已處理。" if c.get("cleared") else "此批仍有未解決項目。")
             for f in c["findings"]:
                 out += [
                     f"【{f['level']}】 {f['path']}:{f['line']}",
                     f["issue"],
+                    *(
+                        title + "　" + f[key]
+                        for title, key in (
+                            ("原本", "before"),
+                            ("現在", "after"),
+                            ("需要確認", "question"),
+                            ("處理方式", "action"),
+                        )
+                        if f.get(key)
+                    ),
                     "依據：" + f["evidence"],
                     "建議：" + f["fix"],
                     "",
@@ -135,8 +171,8 @@ def report(store, rid):
             out += [f"### 原審查指定測試    結束碼 {test['code']}", test["output"], ""]
     if r.get("rulings"):
         out.append("## 爭議處理紀錄（保留上方原判）")
-        for rule in r["rulings"]:
-            out.extend([describe(rule), ""])
+        for i, rule in enumerate(r["rulings"], 1):
+            out.extend([f"第 {i} 筆紀錄", describe(rule), ""])
     if "card_count" in r:
         out += [f"已儲存 {r['card_count']} 筆附引文的記憶。"]
     if r.get("remaining"):
@@ -146,12 +182,23 @@ def report(store, rid):
         for c in r["new_cards"]:
             out += [f"- {c['title']}  ·  {c['path']}:{c['line']}", c["detail"], c["quote"], ""]
     if run["state"] in ("待套用", "待驗收") or (not scope and r.get("rounds")):
-        if run["mode"] == "審查變更" and run["state"] == "需處理" and r.get("policy"):
+        if run["mode"] == "審查變更" and run["state"] in ACTION_STATES and r.get("policy"):
             out += ["舊版唯讀審查。基準、檔案與規範相符時可繼續複核。"]
         else:
             out += ["舊版審查紀錄僅供查閱。可用目前工作區重新審查。"]
     if run["state"] == "待結案":
         out += ["結案只會記錄審查結果，不會移動基準或寫入專案。"]
+    if rules:
+        out += ["", "## 共用規範（建立任務時的版本）", ""]
+        for rule in rules:
+            out += [
+                f"#{rule['id']} v{rule['version']}　{rule['category']}  ·  {rule['title']}　【{rule['severity']}】",
+                "適用條件  " + rule["condition"],
+                "規範內容  " + rule["rule"],
+                "建議寫法  " + rule["suggestion"],
+                "來源依據  " + rule["source"],
+                "",
+            ]
     return "\n".join(out).strip()
 
 

@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .files import Problem, Snapshot, digest
+from .rule_store import RULE_SCHEMA, active_rules_in
 
 DEFAULTS = dict(
     model="",
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS waivers(
  after_hash TEXT NOT NULL, run INTEGER NOT NULL, PRIMARY KEY(project,branch,path));
 PRAGMA user_version=2;
 """
+SCHEMA += RULE_SCHEMA
 
 
 class Store:
@@ -418,19 +420,26 @@ class Store:
                 "DELETE FROM blobs WHERE hash NOT IN (SELECT j.value FROM versions v,json_each(v.files) j)"
             )
 
+    @staticmethod
+    def _run_input(db, pid, mode, initial):
+        # Freeze approved rules together with the task. Neither a later library edit
+        # nor an imported request may replace them during retry or adjudication.
+        data = dict(initial or {})
+        data.pop("shared_rules", None)
+        if mode in ("審查變更", "審查提交") and (rules := active_rules_in(db, pid)):
+            data["shared_rules"] = rules
+        return data
+
     def new_run(self, pid, mode, request, initial=None):
-        p = self.project(pid)
-        return self.execute(
-            "INSERT INTO runs(project,mode,request,state,parent,result,created,updated) VALUES(?,?,?,?,?,?,?,?)",
-            pid,
-            mode,
-            request,
-            "執行中",
-            p["current"],
-            dump(initial or {}),
-            now(),
-            now(),
-        )
+        with self.connection(True) as db:
+            p = db.execute("SELECT current FROM projects WHERE id=?", (pid,)).fetchone()
+            if not p:
+                raise Problem("找不到專案，請重新整理。")
+            result = dump(self._run_input(db, pid, mode, initial))
+            return db.execute(
+                "INSERT INTO runs(project,mode,request,state,parent,result,created,updated) VALUES(?,?,?,?,?,?,?,?)",
+                (pid, mode, request, "執行中", p["current"], result, now(), now()),
+            ).lastrowid
 
     def run(self, rid):
         r = self.one("SELECT * FROM runs WHERE id=?", rid)
@@ -654,6 +663,9 @@ class Store:
         """Persist both endpoints and the receipt atomically before returning to the caller."""
         pid = project["id"]
         with self.connection(True) as db:
+            frozen = self._run_input(db, pid, "審查變更", result)
+            if "shared_rules" in frozen:
+                token = digest(dump([token, frozen["shared_rules"]]))
             previous = db.execute(
                 """SELECT h.run FROM handoffs h JOIN runs r ON r.id=h.run
                    WHERE h.token=? AND (h.received>=? OR r.state IN ('排隊中','執行中'))
@@ -679,7 +691,7 @@ class Store:
             rid = db.execute(
                 """INSERT INTO runs(project,mode,request,state,parent,source,target,result,created,updated)
                    VALUES(?, '審查變更', '', '排隊中', ?, ?, ?, ?, ?, ?)""",
-                (pid, parent, target, target, dump(result), now(), now()),
+                (pid, parent, target, target, dump(frozen), now(), now()),
             ).lastrowid
             db.execute("INSERT INTO handoffs VALUES(?,?,?)", (token, rid, timestamp))
         return rid, True

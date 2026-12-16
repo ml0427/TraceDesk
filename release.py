@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import hashlib
 import json
 import os
 import subprocess
@@ -46,6 +45,18 @@ def main():
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--notes", type=Path)
     args = parser.parse_args()
+    if not args.init_key:
+        from build_info import verified_release
+
+        if not args.notes:
+            parser.error("請指定 --notes 更新說明。")
+        try:
+            build = verified_release(args.dist)
+            notes = args.notes.read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+        if not notes or len(notes) > 8000:
+            sys.exit("請提供 1 至 8,000 字的更新說明。")
     path = Path(os.environ["LOCALAPPDATA"]) / "TraceDesk-Signing/ed25519.dpapi"
     if args.init_key:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,22 +71,21 @@ def main():
         return
     from tracedesk.updates import PUBLIC_KEY, parse_manifest
 
-    if public != PUBLIC_KEY or not args.notes:
-        sys.exit("請核對簽章公鑰與 --notes 更新說明。")
-    exe = args.dist / "TraceDesk.exe"
-    data = exe.read_bytes()
+    if public != PUBLIC_KEY:
+        sys.exit("請核對簽章公鑰。")
     doc = dict(
         version=VERSION,
-        notes=args.notes.read_text(encoding="utf-8-sig").strip(),
-        size=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
+        notes=notes,
+        size=build["size"],
+        sha256=build["sha256"],
     )
     payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
     manifest = json.dumps(
         dict(payload=base64.b64encode(payload).decode(), signature=key.sign(payload).hex()),
         indent=2,
     ).encode()
-    assert parse_manifest(manifest).version == VERSION
+    if parse_manifest(manifest).version != VERSION:
+        sys.exit("更新說明版本驗證失敗。")
     (args.dist / "latest.json").write_bytes(manifest)
     print(VERSION, doc["sha256"])
 

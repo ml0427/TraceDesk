@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import VERSION
+from .disputes import open_levels
 
 BG = "#101316"
 SURFACE = "#181d21"
@@ -420,12 +421,16 @@ class Timeline(QWidget):
             self.marks = {}
         self.update()
 
-    def mark_round(self, rd):
+    def mark_round(self, rd, rules=()):
         self.marks = {}
+        levels = open_levels(rd, rules)
         for check in rd.get("checks", []):
             role = "寫法審查" if check["role"] == "鎖定原文" else check["role"]
             if check["verdict"] != "PASS" and not check.get("cleared"):
-                self.marks[role] = "未通過"
+                if "阻擋" in levels.get(role, ()) or check["role"] == "鎖定原文":
+                    self.marks[role] = "未通過"
+                elif self.marks.get(role) != "未通過":
+                    self.marks[role] = "待確認"
             else:
                 self.marks.setdefault(role, "通過")
         self.update()
@@ -452,13 +457,13 @@ class Timeline(QWidget):
             color = MINT if passed or active else FAINT
             if active and self.state in ("需處理", "失敗", "中斷", "已停止"):
                 color = RED
-            if active and self.state in ("待套用", "待驗收", "待結案", "已過期"):
+            if active and self.state in ("待確認", "待套用", "待驗收", "待結案", "已過期"):
                 color = GOLD
             mark = self.marks.get(title)
             if mark:
                 active = False
                 passed = mark == "通過"
-                color = MINT if passed else RED
+                color = MINT if passed else GOLD if mark == "待確認" else RED
             if i < len(self.items) - 1:
                 p.setPen(QPen(QColor("#386659" if passed else BORDER), 1.4))
                 p.drawLine(QPointF(11, y + 9), QPointF(11, y + step - 9))
@@ -471,10 +476,12 @@ class Timeline(QWidget):
             elif mark == "未通過":
                 p.drawLine(QPointF(8, y - 3), QPointF(14, y + 3))
                 p.drawLine(QPointF(8, y + 3), QPointF(14, y - 3))
+            elif mark == "待確認":
+                p.drawText(QRectF(4, y - 9, 14, 18), Qt.AlignmentFlag.AlignCenter, "?")
             elif active:
                 p.setBrush(QColor(color))
                 p.drawEllipse(QPointF(11, y), 2, 2)
-            p.setPen(QColor(color if active or mark == "未通過" else TEXT if passed else DIM))
+            p.setPen(QColor(color if active or (mark and not passed) else TEXT if passed else DIM))
             p.drawText(
                 QRectF(31, y - 12, self.width() - 31, 24), Qt.AlignmentFlag.AlignVCenter, title
             )

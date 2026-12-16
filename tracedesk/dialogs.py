@@ -19,15 +19,15 @@ from PySide6.QtWidgets import (
 )
 
 from . import VERSION
-from .baseline import FIXED, branch_ref, branch_sort_key, branches, default_branch
+from .baseline import FIXED, REMOTE, branch_ref, branch_sort_key, branches, default_branch, head
 from .bridge import Codex, cli_version
 from .display_order import path_key
 from .engine import check_request
-from .files import Problem, capture, git_root, refs, resolve_ref, root_of
+from .files import Problem, capture, commit_page, git_root, root_of
 from .handoff import install
 from .knowledge import batches
+from .rule_library import RuleLibrary
 from .scope_dialog import ScopeDialog
-from .threads import LINK, compose, message_label, thread_id
 from .ui_kit import (
     Choice,
     Job,
@@ -41,7 +41,6 @@ from .ui_kit import (
     line,
     put,
     row,
-    view,
 )
 from .waivers import forget_rules, remembered
 
@@ -318,11 +317,12 @@ class Settings(QDialog):
             None,
         )
         rules = QWidget()
+        self.shared = btn("共用規範庫", lambda: RuleLibrary(self, db, pid).exec(), "link")
         put(
             col(rules, 10, (2, 10, 2, 0)),
-            label("手動規範", "section"),
+            put(row(), label("手動規範", "section"), None, self.shared),
             label(
-                "只有你可以在這裡修改。每次審查都會帶入，並記下修訂歷史。最多 6,000 字，請勿放入金鑰。",
+                "下方規範只供此專案使用，最多 6,000 字，請勿放入金鑰。多個專案共用的規範請到規範庫另行確認與儲存。",
                 "muted",
                 True,
             ),
@@ -345,13 +345,13 @@ class Settings(QDialog):
             col(mcp, 12, (2, 10, 2, 0)),
             label("Codex 單向交接", "section"),
             label(
-                "Codex 只負責送出工作區路徑。循跡收到後會獨立開啟，使用 ChatGPT 訂閱檢查當下的快照。",
+                "Codex 送出工作區路徑和需求摘要。循跡收到後會獨立開啟，使用 ChatGPT 訂閱檢查當下的快照。",
                 "muted",
                 True,
             ),
             self.handoff,
             label(
-                "取用交接前最多 8 則使用者文字。原對話只會收到收件編號，審查與結案結果請在循跡查看。",
+                "循跡從本機對話核對使用者引文。舊版交接只取最近 8 則可用訊息。原對話只收到收件編號。",
                 "muted",
                 True,
             ),
@@ -621,250 +621,172 @@ class Settings(QDialog):
         self.finish("save")
 
 
-class ImportDialog(QDialog):
-    def __init__(self, parent, link=""):
-        super().__init__(parent)
-        self.setWindowTitle("從 Codex 讀取需求  ·  循跡")
-        self.resize(680, min(595, self.screen().availableGeometry().height() - 48))
-        self.working = False
-        self.data = None
-        self.link = QLineEdit(link)
-        self.link.setPlaceholderText(LINK + "…")
-        self.load_btn = btn("讀取對話", self.load)
-        self.ok = btn("帶入需求", self.save, "primary")
-        self.ok.setEnabled(False)
-        self.list = QListWidget()
-        self.list.setAccessibleName("使用者訊息")
-        self.detail = view()
-        self.detail.setMinimumHeight(90)
-        self.status = label("在 Codex 使用 Ctrl + Alt + L 複製對話連結。", "muted", True)
-        put(
-            col(self, 10, 18),
-            label("選擇要核對的需求", "section"),
-            label(
-                "讀取本機對話的使用者文字，最新訊息在上方。帶入後可編輯，開始審查才會送出。",
-                "muted",
-                True,
-            ),
-            put(row(), (self.link, 1), self.load_btn),
-            self.status,
-            (self.list, 3),
-            (self.detail, 2),
-            put(row(), None, btn("取消", self.reject, "plain"), self.ok),
-        )
-        self.link.textChanged.connect(self.clear)
-        self.link.returnPressed.connect(self.load)
-        self.list.currentRowChanged.connect(self.preview)
-        if link:
-            QTimer.singleShot(0, self.load)
-
-    def clear(self, *_):
-        self.data = None
-        self.list.clear()
-        self.detail.clear()
-        self.ok.setEnabled(False)
-
-    def preview(self, index):
-        if self.data and index >= 0:
-            self.detail.setPlainText(self.data["messages"][index]["text"])
-
-    def load(self):
-        if self.working:
-            return
-        self.clear()
-        try:
-            tid = thread_id(self.link.text())
-        except Problem as exc:
-            self.status.setText(str(exc))
-            return
-        self.working = True
-        self.link.setEnabled(False)
-        self.load_btn.setEnabled(False)
-        self.status.setText("正在讀取原始使用者訊息…")
-
-        def finish(message):
-            self.link.setEnabled(True)
-            self.load_btn.setEnabled(True)
-            self.working = False
-            self.status.setText(message)
-
-        def ready(data):
-            self.data = data
-            picked = set(compose(data)[1]["ids"])
-            for item in data["messages"]:
-                line = " ".join(item["text"].split())
-                row = QListWidgetItem(message_label(item) + "     " + line[:110])
-                row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                row.setCheckState(
-                    Qt.CheckState.Checked if item["id"] in picked else Qt.CheckState.Unchecked
-                )
-                self.list.addItem(row)
-            self.list.setCurrentRow(0)
-            self.ok.setEnabled(True)
-            finish(
-                f"讀取 {self.list.count()} 則，已預選最近 {len(picked)} 則。"
-                + ("部分訊息因長度、敏感內容或只有附件已略過。" if data["omitted"] else "")
-            )
-
-        Job(self, lambda _: Codex().messages(tid), ready, finish)
-
-    def save(self):
-        selected = {
-            m["id"]
-            for index, m in enumerate(self.data["messages"])
-            if self.list.item(index).checkState() == Qt.CheckState.Checked
-        }
-        try:
-            self.request, self.metadata = compose(self.data, selected)
-        except Problem as exc:
-            self.status.setText(str(exc))
-            return
-        self.accept()
-
-    def reject(self):
-        if not self.working:
-            super().reject()
-
-
 class IntervalDialog(QDialog):
     def __init__(self, parent, root, pending=None):
         super().__init__(parent)
         self.setWindowTitle("審查提交範圍  ·  循跡")
-        self.resize(700, 380)
+        self.resize(760, 408)
         self.root = root
-        self.working = True
+        self.working = False
         self.interval = []
-        self.resolved = []
-        self.saved = {}
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.resolve_typed)
-        self.head = label("讀取版本清單…", "muted", True)
-        self.first, self.last = Choice(), Choice()
-        for pick, title in [(self.first, "起點"), (self.last, "終點")]:
+        self.interval_branch = ""
+        self.next_oid = ""
+        self.saved = pending
+        self.branch, self.first, self.last = Choice(), Choice(), Choice()
+        self.picks = (self.first, self.last)
+        for pick, title in zip((self.branch, *self.picks), ("分支", "起點", "終點")):
             pick.setEnabled(False)
-            pick.setEditable(True)
-            pick.setCompleter(None)
-            pick.lineEdit().setPlaceholderText(f"選擇{title}或輸入分支、標籤、提交編號")
-            pick.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             pick.setAccessibleName(title)
+            pick.setPlaceholderText("請選擇" + title)
             pick.setSizeAdjustPolicy(
                 QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
             )
-        self.status = label("", "muted", True)
+        self.status = label("正在讀取分支…", "muted", True)
+        self.more = btn("載入更早的提交", self.load_page, "plain")
+        self.more.hide()
         self.start = btn("審查提交", self.submit, "primary")
         self.preview_btn = btn("本機盤點", lambda: self.submit(True))
         self.start.setEnabled(False)
         self.preview_btn.setEnabled(False)
         put(
             col(self, 10, 18),
-            label("比較兩個提交", "section"),
-            self.head,
+            label("比較同一分支的兩個提交" if not pending else "確認已記錄的提交範圍", "section"),
             label(
-                "只比較起點到終點的淨差異，不含未提交的修改。遠端分支使用本機已下載的版本。",
+                "只比較兩次提交之間的淨差異，不含未提交的修改。遠端分支使用本機已下載的紀錄。"
+                if not pending
+                else "沿用原來的起點和終點。要選擇其他範圍，請從「審查提交」重新開啟。",
                 "muted",
                 True,
             ),
-            label("起點", "muted"),
+            label("分支", "muted"),
+            self.branch,
+            label("起點（較舊）" if not pending else "起點", "muted"),
             self.first,
-            label("終點", "muted"),
+            label("終點（較新）" if not pending else "終點", "muted"),
             self.last,
-            self.status,
+            put(row(), (self.status, 1), self.more),
             None,
             put(row(), None, btn("取消", self.reject, "plain"), self.preview_btn, self.start),
         )
-
-        def ready(options):
-            self.working = False
-            self.head.setText("工作區  ·  " + options[0][0] if options else "工作區尚無提交")
-            saved = []
-            if pending:
-                origin = "歷史盤點" if pending.get("custom") else pending.get("branch", "待核對")
-                for pos, title, key in [("start", "left", "old"), ("end", "right", "new")]:
-                    oid = pending[pos]
-                    self.saved[pending[key]] = oid
-                    saved.append((f"{origin}  ·  {oid[:10]}  ·  {pending[title]}", pending[key]))
-            for pick in (self.first, self.last):
-                for title, value in saved + options:
-                    pick.addItem(title, value)
-                    pick.setItemData(
-                        pick.count() - 1, self.saved.get(value, value), Qt.ItemDataRole.ToolTipRole
-                    )
-                pick.setCurrentIndex((0 if pick is self.first else 1) if pending else -1)
-                pick.setEnabled(True)
-                pick.currentTextChanged.connect(self.changed)
+        if pending:
+            self.interval_branch = pending.get("branch", "")
+            origin = "歷史盤點" if pending.get("custom") else "待核對提交"
+            self.branch.addItem(origin + "  ·  " + self.interval_branch)
+            for pick, pos, title, key in [
+                (self.first, "start", "left", "old"),
+                (self.last, "end", "right", "new"),
+            ]:
+                pick.addItem(pending[pos][:10] + "  ·  " + pending[title], pending[key])
+                pick.setCurrentIndex(0)
+                pick.setToolTip(pending[pos])
+            self.branch.setCurrentIndex(0)
             self.changed()
-
-        def fail(msg):
-            self.working = False
-            self.head.setText(msg)
-
-        Job(self, lambda _: refs(root, frozen=True), ready, fail)
-
-    def selection(self):
-        result = []
-        for pick in (self.first, self.last):
-            text = pick.currentText().strip()
-            listed = pick.currentIndex() >= 0 and text == pick.itemText(pick.currentIndex())
-            result.append((pick.currentData() if listed else text, listed))
-        return result
-
-    def changed(self):
-        self.timer.stop()
-        self.resolved = []
-        self.start.setEnabled(False)
-        self.preview_btn.setEnabled(False)
-        pair = self.selection()
-        for pick, (_, listed) in zip((self.first, self.last), pair):
-            if listed:
-                pick.lineEdit().setCursorPosition(0)
-        if not all(value for value, _ in pair):
-            self.status.setText("請選擇起點和終點。選擇版本不會啟動審查。")
-        elif all(listed for _, listed in pair):
-            self.preview([value for value, _ in pair])
-        else:
-            self.status.setText("正在核對輸入的版本…")
-            if not self.working:
-                self.timer.start(300)
-
-    def resolve_typed(self):
-        pair = self.selection()
+            return
+        for pick in self.picks:
+            pick.currentIndexChanged.connect(self.changed)
         self.working = True
-
-        def finish(values=None, error=None):
-            self.working = False
-            if self.selection() != pair:
-                self.changed()
-            elif error:
-                self.status.setText(error)
-            else:
-                self.preview(values)
-
         Job(
             self,
-            lambda _: [v if listed else resolve_ref(self.root, v) for v, listed in pair],
-            finish,
-            lambda message: finish(error=message),
+            lambda _: (head(root), sorted(branches(root), key=branch_sort_key)),
+            self.ready,
+            self.fail,
         )
 
-    def preview(self, values):
-        first, last = (self.saved.get(v, v) for v in values)
-        if first == last:
+    def ready(self, result):
+        (current, oid), names = result
+        self.working = False
+        if current == "分離 HEAD":
+            self.branch.addItem(f"分離 HEAD  ·  {oid[:10]}", current)
+        for name in names:
+            self.branch.addItem(name if name.startswith(REMOTE) else "本機 · " + name, name)
+        if not self.branch.count():
+            self.status.setText("此專案尚無可比較的提交。")
+            return
+        self.branch.setCurrentIndex(max(0, self.branch.findData(current)))
+        self.branch.currentIndexChanged.connect(self.change_branch)
+        self.change_branch()
+
+    def change_branch(self):
+        self.interval_branch = self.branch.currentData()
+        self.next_oid = ""
+        for pick in self.picks:
+            pick.clear()
+        self.load_page()
+
+    def load_page(self):
+        rev = self.next_oid or (
+            "HEAD" if self.interval_branch == "分離 HEAD" else branch_ref(self.interval_branch)
+        )
+        self.working = True
+        self.branch.setEnabled(False)
+        self.more.setEnabled(False)
+        for pick in self.picks:
+            pick.setEnabled(False)
+        self.changed()
+        Job(self, lambda _: commit_page(self.root, rev), self.loaded, self.fail)
+
+    def loaded(self, page):
+        rows, self.next_oid = page
+        for pick in self.picks:
+            index = pick.currentIndex()
+            pick.blockSignals(True)
+            for title, oid in rows:
+                pick.addItem(title, oid)
+                pick.setItemData(pick.count() - 1, title + "\n" + oid, Qt.ItemDataRole.ToolTipRole)
+            pick.setCurrentIndex(index)
+            pick.blockSignals(False)
+        self.finish_loading()
+
+    def fail(self, message):
+        self.finish_loading()
+        self.status.setText(str(message))
+
+    def finish_loading(self):
+        self.working = False
+        self.branch.setEnabled(self.branch.count() > 0)
+        self.more.setVisible(bool(self.next_oid))
+        self.more.setEnabled(True)
+        for pick in self.picks:
+            pick.setEnabled(pick.count() > 1)
+        self.changed()
+
+    def changed(self):
+        self.start.setEnabled(False)
+        self.preview_btn.setEnabled(False)
+        if self.working:
+            self.status.setText("正在讀取提交紀錄…")
+            return
+        if self.saved:
+            start, end = self.saved["start"], self.saved["end"]
+        else:
+            start, end = (pick.currentData() for pick in self.picks)
+            for pick in self.picks:
+                pick.setToolTip(pick.currentData(Qt.ItemDataRole.ToolTipRole) or "")
+            if self.first.count() < 2:
+                self.status.setText("此分支的主線不足兩筆提交，請選擇其他分支。")
+                return
+            if not start or not end:
+                self.status.setText(
+                    f"已列出 {self.first.count()} 筆主線提交，最新在前。請選擇起點和終點。"
+                )
+                return
+            if self.first.currentIndex() < self.last.currentIndex():
+                self.status.setText("起點要比終點早，請交換兩筆提交。")
+                return
+        if start == end:
             self.status.setText("起點和終點指向同一個提交，請選擇不同版本。")
             return
-        self.resolved = values
-        self.status.setText(f"比較範圍  {first[:10]} → {last[:10]}    ·    審查提交會使用訂閱")
-        self.start.setEnabled(not self.working)
-        self.preview_btn.setEnabled(not self.working)
+        self.status.setText(f"比較範圍  {start[:10]} → {end[:10]}    ·    審查提交會使用訂閱")
+        self.start.setEnabled(True)
+        self.preview_btn.setEnabled(True)
 
     def submit(self, local=False):
-        if self.working or not self.resolved:
+        if self.working or not self.start.isEnabled():
             return
-        self.interval = self.resolved
+        self.interval = [pick.currentData() for pick in self.picks]
         self.local = local
         self.accept()
 
     def reject(self):
         if not self.working:
-            self.timer.stop()
             super().reject()

@@ -335,12 +335,29 @@ class Codex:
     def models(self):
         return self.server(catalog, "模型清單")
 
-    def messages(self, thread_id, cutoff=None):
+    def messages(self, thread_id, cutoff=None, *, quotes=None):
         from .threads import read_turns
 
-        return self.server(lambda rpc: read_turns(rpc, thread_id, cutoff), "對話需求")
+        return self.server(
+            lambda rpc: read_turns(rpc, thread_id, cutoff, quotes=quotes),
+            "對話需求",
+            timeout=45 if quotes else 15,
+        )
 
-    def server(self, operation, label):
+    def conversation(self, thread_id, *, control=None):
+        """Read local conversation records without resuming the thread."""
+        from .threads import read_conversation
+
+        control = control or Control()
+        control.check()
+        return self.server(
+            lambda rpc: read_conversation(rpc, thread_id, control=control),
+            "對話內容",
+            timeout=45,
+            control=control,
+        )
+
+    def server(self, operation, label, *, timeout=15, control=None):
         self.status()
         args = [
             self.exe,
@@ -367,18 +384,27 @@ class Codex:
                 stderr=subprocess.DEVNULL,
             )
             responses = queue.Queue()
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + timeout
             seq = 0
 
             def read():
+                # Full turns can contain large tool payloads and attachments.
+                # Bound each local RPC response before decoding any JSON.
+                limit = 32 * 1024 * 1024 if control else -1
                 try:
-                    for line in proc.stdout:
+                    while line := proc.stdout.readline(limit):
+                        if limit > 0 and len(line) >= limit:
+                            responses.put(
+                                Problem("單頁對話資料過大，請改用其他對話或手動填寫需求。")
+                            )
+                            return
                         try:
                             data = json.loads(line)
                         except ValueError:
                             continue
                         if isinstance(data, dict) and "id" in data and "method" not in data:
                             responses.put(data)
+                        del line, data
                 finally:
                     responses.put(None)
 
@@ -391,10 +417,19 @@ class Codex:
                 seq += 1
                 send(dict(method=method, params=params, id=seq))
                 while True:
+                    if control:
+                        control.check()
+                    remaining = max(0, deadline - time.monotonic())
                     try:
-                        result = responses.get(timeout=max(0, deadline - time.monotonic()))
+                        result = responses.get(
+                            timeout=min(remaining, 0.2) if control else remaining
+                        )
                     except queue.Empty:
+                        if control and time.monotonic() < deadline:
+                            continue
                         raise Problem("取得" + label + "逾時。") from None
+                    if isinstance(result, Problem):
+                        raise result
                     if result is None:
                         raise Problem(f"Codex 連線中斷（{method}）。")
                     if result["id"] == seq:

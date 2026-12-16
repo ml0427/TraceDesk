@@ -59,6 +59,9 @@ def review(verdict="PASS", findings=None):
 def finding():
     return dict(
         level="阻擋",
+        before="",
+        after="",
+        question="",
         path="main.py",
         line=2,
         issue="不符",
@@ -145,17 +148,19 @@ def test_reviewer_blocks_approval_even_if_other_passed(ctx):
 
 
 @pytest.mark.parametrize(
-    "review_data",
+    "review_data,state",
     [
-        review("PASS", [finding()]),
-        review("UNCERTAIN"),
-        review("PASS", [finding() | {"level": "建議", "path": "fake"}]),
+        (review("PASS", [finding()]), "需處理"),
+        (review("UNCERTAIN"), "待確認"),
+        (review("PASS", [finding() | {"level": "建議", "path": "fake"}]), "待確認"),
     ],
 )
-def test_contradictory_findings_cannot_pass(ctx, review_data):
+def test_contradictory_findings_cannot_pass(ctx, review_data, state):
     ctx.file.write_text("new")
     run = task(ctx, REVIEW_ONLY, Fake(review_data, review()))
-    assert run["state"] == "需處理"
+    assert run["state"] == state
+    with pytest.raises(Problem):
+        accept(ctx.db, run["id"])
 
 
 def test_reviews_ignore_saved_commands(ctx):
@@ -474,7 +479,7 @@ def test_single_review_checks_evidence_and_never_grants_full_pass(ctx):
     rid = rejected(ctx, finding())
     ctx.file.write_text("return price - 3")
     answer = dict(outcome="已修正", reason="有修正", path="main.py", quote="no such text")
-    assert respond(ctx, rid, FIX, Fake(answer), "") == "需處理"
+    assert respond(ctx, rid, FIX, Fake(answer), "") == "待確認"
     assert ctx.db.run(rid)["result"]["rulings"][-1]["outcome"] == "證據不足"
     assert (
         respond(ctx, rid, FIX, Fake(answer | {"quote": "return price - 3"}), "") == "單項複核完成"
@@ -537,7 +542,7 @@ def test_batch_review_uses_java_implementations_not_mime_type(ctx, legacy):
             del check["paths"]
         ctx.db.update(rid, result=r)
     bad = dict(outcome="證據不足", reason="舊裁決只看到 application.yml", path="", quote="")
-    assert respond(ctx, rid, FIX, Fake(bad), "編碼為 application/x-www-form-urlencoded") == "需處理"
+    assert respond(ctx, rid, FIX, Fake(bad), "編碼為 application/x-www-form-urlencoded") == "待確認"
     fake = Fake(dict(outcome="已釐清", reason="已沿用", path="Utils.java", quote=helper))
     assert respond(ctx, rid, FIX, fake, "") == "單項複核完成"
     assert len(fake.calls) == 1 and fake.calls[0][1] == FIX_RESULT
@@ -655,7 +660,8 @@ def test_manual_override_one_issue_only(ctx):
 )
 def test_recheck_keeps_unresolved(ctx, answer):
     rid = rejected(ctx, finding())
-    assert respond(ctx, rid, RECHECK, Fake(answer)) == "需處理"
+    expected = "需處理" if answer["outcome"] == "原判成立" else "待確認"
+    assert respond(ctx, rid, RECHECK, Fake(answer)) == expected
     assert len(unresolved(ctx.db.run(rid)["result"]["rounds"][-1])) == 1
     assert respond(ctx, rid, DISMISS, Fake({"cards": []})) == "待結案"
 

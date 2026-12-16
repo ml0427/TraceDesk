@@ -4,10 +4,13 @@ import io
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import build_info
+import tracedesk
 from tracedesk import handoff, updates
 from tracedesk.files import Problem
 
@@ -95,6 +98,130 @@ def test_no_downgrade(signed, monkeypatch, tmp_path):
     for version in ("2.3.0", "1.99.99"):
         with pytest.raises(Problem):
             updates.download(updates.parse_manifest(signed(version=version)), tmp_path, None)
+
+
+def test_only_explicit_packaged_release_has_release_identity(monkeypatch, tmp_path):
+    marker = tmp_path / tracedesk.BUNDLE_MARKER
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert not tracedesk.packaged_release()
+    for content in ("bad json", "null", '{"mode":"release","version":"0.0.0"}'):
+        marker.write_text(content)
+        assert not tracedesk.packaged_release()
+    for release in (False, True):
+        marker.write_text(json.dumps(build_info.build_marker(release)))
+        assert tracedesk.packaged_release() is release
+    monkeypatch.setattr(sys, "frozen", False)
+    assert not tracedesk.packaged_release()
+
+
+@pytest.fixture
+def artifact(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "app.py").write_text("a=1")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    exe = dist / "TraceDesk.exe"
+    exe.write_bytes(b"fixture")
+    monkeypatch.setattr(build_info, "HERE", root)
+    embedded = build_info.build_marker(True)
+
+    def archive(name):
+        assert Path(name) == exe
+
+        def extract(key):
+            assert key == tracedesk.BUNDLE_MARKER
+            return json.dumps(embedded).encode()
+
+        return SimpleNamespace(extract=extract)
+
+    monkeypatch.setattr(build_info, "CArchiveReader", archive)
+    return dist, embedded
+
+
+def test_release_requires_record_and_fresh_inputs(artifact):
+    dist, marker = artifact
+    with pytest.raises(ValueError, match="建置紀錄"):
+        build_info.verified_release(dist)
+    build_info.record_build(dist, marker)
+    info = build_info.verified_release(dist)
+    assert info["sha256"] == hashlib.sha256(b"fixture").hexdigest()
+    assert info["size"] == 7 and info["version"] == tracedesk.VERSION
+    (build_info.HERE / "app.py").write_text("a=2")
+    with pytest.raises(ValueError, match="來源不符"):
+        build_info.verified_release(dist)
+
+
+@pytest.mark.parametrize("change", ["binary", "version", "channel", "record"])
+def test_reject_mismatched_artifact(artifact, change):
+    dist, marker = artifact
+    build_info.record_build(dist, marker)
+    if change == "binary":
+        (dist / "TraceDesk.exe").write_bytes(b"changed")
+    elif change == "version":
+        marker["version"] = "0.0.1"
+    elif change == "channel":
+        marker["mode"] = "local"
+    else:
+        record = dist / build_info.BUILD_RECORD
+        record.write_text(json.dumps(json.loads(record.read_bytes()) | {"sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="不符"):
+        build_info.verified_release(dist)
+
+
+def test_local_build_rejected_before_signing(artifact, tmp_path, monkeypatch):
+    import release
+
+    dist, marker = artifact
+    marker["mode"] = "local"
+    build_info.record_build(dist, marker)
+    notes = tmp_path / "notes.md"
+    notes.write_text("notes")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty"))
+    monkeypatch.setattr(sys, "argv", ["release.py", "--dist", str(dist), "--notes", str(notes)])
+    monkeypatch.setattr(release, "dpapi", lambda *_: pytest.fail("unexpected key access"))
+    with pytest.raises(SystemExit, match="本機開發版不能簽署"):
+        release.main()
+    assert not (dist / "latest.json").exists()
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_switching_local_build_requires_explicit_consent(qtbot, monkeypatch, tmp_path, release):
+    from PySide6.QtWidgets import QWidget
+
+    from tracedesk import update_ui
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    owner.busy = owner.watching = owner.closing = False
+    owner.db = SimpleNamespace(pref=lambda *_: False, next_handoff=lambda: None)
+    owner.drafts = {}
+    owner.save_draft = lambda: None
+    monkeypatch.setattr(update_ui, "IS_RELEASE", release)
+    monkeypatch.setattr(
+        update_ui, "sys", SimpleNamespace(frozen=True, executable=str(tmp_path / "TraceDesk.exe"))
+    )
+    jobs, prompts = [], []
+    monkeypatch.setattr(update_ui, "Job", lambda *args: jobs.append(args))
+    monkeypatch.setattr(update_ui, "confirm", lambda *args: prompts.append(args) or False)
+    controller = update_ui.UpdateController(owner)
+    controller.checked(updates.Release("99.0.0", "notes", 4, "a" * 64))
+    dialog = controller.dialog
+    assert dialog.warning.isHidden() is release
+    dialog.action.click()
+    if release:
+        assert not prompts and len(jobs) == 1
+        assert dialog.action.text() == "更新並重新開啟"
+        return
+    assert not jobs and not controller.downloading
+    assert "切換到正式版" in dialog.action.text()
+    assert "取代" in prompts[0][2] and prompts[0][-1] == "保留開發版"
+    owner.drafts["demo"] = ("unsaved",)
+    monkeypatch.setattr(update_ui, "confirm", lambda *args: prompts.append(args) or True)
+    dialog.action.click()
+    assert len(prompts) == 2 and "草稿" in prompts[-1][2] and "取代" in prompts[-1][2]
+    assert controller.downloading and len(jobs) == 1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows packaged bridge")

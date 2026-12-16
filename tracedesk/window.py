@@ -7,7 +7,7 @@ import time
 from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -35,12 +35,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import VERSION
+from . import DISPLAY_VERSION
 from .baseline import FIXED, branch_sort_key, branches, remote_status, sync
 from .bridge import Codex, Control
 from .changes import StaleReview
-from .dialogs import ImportDialog, IntervalDialog, ProjectDialog, Settings
-from .disputes import FIX, RECHECK, unresolved
+from .conversation_summary import summarize
+from .dialogs import IntervalDialog, ProjectDialog, Settings
+from .disputes import ACTION_STATES, FIX, RECHECK, unresolved
 from .engine import (
     LEARN,
     LOCAL,
@@ -57,6 +58,7 @@ from .files import Problem, git_root
 from .index_dialog import IndexDialog
 from .panels import History, Memory, ResultDialog, color
 from .reports import usage_text
+from .requirements import compose_summary
 from .rereview import prepare as prepare_rereview
 from .store import Store
 from .threads import LINK, thread_id
@@ -195,15 +197,15 @@ class Welcome(QWidget):
                 row(),
                 label("記憶存於本機   /   AI 工作使用 ChatGPT 訂閱", "small"),
                 None,
-                btn("檢查更新  v" + VERSION, owner.updates.manual, "link"),
+                btn("檢查更新  " + DISPLAY_VERSION, owner.updates.manual, "link"),
                 btn("查看使用說明", owner.help, "link"),
             ),
         )
 
 
 HINTS = {
-    REVIEW_ONLY: "輸入本次需求，或貼上 Codex 對話連結（選填）",
-    RANGE: "說明這段提交預期改變的行為，或貼上 Codex 對話連結（選填）",
+    REVIEW_ONLY: "輸入本次需求，或貼上 Codex 對話連結，自動使用訂閱整理需求摘要",
+    RANGE: "輸入提交預期行為，或貼上 Codex 對話連結，自動使用訂閱整理需求摘要",
     LOCAL: "比對基準與工作區，含未忽略的新檔、已暫存及尚未暫存的內容。",
 }
 ACTIONS = {REVIEW_ONLY: "開始審查", RANGE: "選擇提交", LOCAL: "盤點差異"}
@@ -212,6 +214,24 @@ NOTES = {
     RANGE: "選擇起點與終點後才會審查  ·  不含未提交修改",
     LOCAL: "只在本機執行  ·  不使用訂閱",
 }
+
+
+class RequestEdit(QPlainTextEdit):
+    link_pasted = Signal()
+
+    def insertFromMimeData(self, source):
+        # Only an intentional paste into the editor may start a subscription
+        # request. Restoring drafts, opening history and undo never do so.
+        if self.isReadOnly():
+            return
+        super().insertFromMimeData(source)
+        text = self.toPlainText().strip()
+        if text.startswith(LINK) and text == source.text().strip():
+            try:
+                thread_id(text)
+            except Problem:
+                return
+            self.link_pasted.emit()
 
 
 class Dashboard(QWidget):
@@ -226,14 +246,18 @@ class Dashboard(QWidget):
         self.note = label("", "muted")
         self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.import_btn = btn(
-            "匯入對話", owner.import_link, "link", "讀取本機 Codex 對話的使用者文字"
+            "匯入對話",
+            owner.import_link,
+            "link",
+            "從剪貼簿取得 Codex 連結，使用訂閱自動整理需求摘要",
         )
         self.imported = None
         self.original = ""
 
         self.go = btn("開始審查", owner.run_new, "primary", "Ctrl + Enter")
         self.go.setMinimumWidth(108)
-        self.prompt = QPlainTextEdit()
+        self.prompt = RequestEdit()
+        self.prompt.link_pasted.connect(owner.import_link)
         self.prompt.setObjectName("flat")
         self.prompt.setTabChangesFocus(True)
         self.prompt.setMinimumHeight(32)
@@ -328,21 +352,37 @@ class Dashboard(QWidget):
         self.update_progress_layout()
 
     def update_source(self):
-        if not self.prompt.toPlainText().strip():
+        text = self.prompt.toPlainText().strip()
+        if not text or text.startswith(LINK):
             self.imported = None
             self.original = ""
         m = self.mode.currentText()
         self.note.setText(NOTES.get(m, ""))
         self.go.setText(
-            "讀取對話"
-            if m != LOCAL and self.prompt.toPlainText().strip().startswith(LINK)
-            else ACTIONS.get(m, "開始審查")
+            "整理摘要" if m != LOCAL and text.startswith(LINK) else ACTIONS.get(m, "開始審查")
         )
         self.note.setToolTip("")
         if self.imported and m != LOCAL:
+            summary = self.imported.get("summary")
+            label = (
+                "需求摘要"
+                if self.imported.get("manual_summary")
+                else f"摘要 {summary['total']} 項"
+                if summary
+                else f"{len(self.imported['ids'])} 則需求"
+            )
             self.note.setText(
-                f"Codex  ·  {len(self.imported['ids'])} 則需求"
-                + ("（已編輯）" if self.prompt.toPlainText() != self.original else "")
+                f"Codex  ·  {label}"
+                + (
+                    "（部分內容）"
+                    if self.imported.get("manual_summary") and self.imported.get("partial")
+                    else ""
+                )
+                + (
+                    "（已編輯）"
+                    if self.imported.get("edited") or self.prompt.toPlainText() != self.original
+                    else ""
+                )
             )
             self.note.setToolTip(LINK + self.imported["thread"])
 
@@ -432,7 +472,7 @@ class Monitor(QWidget):
         self.clock.setText(d.elapsed.text())
         self.usage.setText(d.usage.text())
         self.stop.setVisible(o.busy and o.control is not None)
-        self.pause.setVisible(o.busy and o.control is not None)
+        self.pause.setVisible(o.busy and o.control is not None and not d.pause.isHidden())
         self.pause.setText(d.pause.text())
         self.stop.setEnabled(d.halt.isEnabled())
         self.pause.setEnabled(d.pause.isEnabled())
@@ -875,6 +915,7 @@ class Main(QMainWindow):
             d.go,
             d.more,
             self.memory.rules,
+            self.memory.shared,
             self.memory.new_files,
             self.memory.pin,
             self.memory.sync,
@@ -923,26 +964,76 @@ class Main(QMainWindow):
         self.begin(mode, request)
 
     def import_link(self):
-        if self.busy or not self.pid:
-            return False
-        text = self.dash.prompt.toPlainText().strip()
-        link = text if text.startswith(LINK) else ""
-        if not link:
-            clipboard = QApplication.clipboard().text().strip()
-            if clipboard.startswith(LINK):
-                try:
-                    link = LINK + thread_id(clipboard)
-                except Problem:
-                    pass
-        dlg = ImportDialog(self, link)
-        if not dlg.exec():
-            return False
         d = self.dash
-        d.imported = dlg.metadata
-        d.original = dlg.request
-        d.prompt.setPlainText(dlg.request)
-        d.update_source()
-        d.prompt.setFocus()
+        if self.busy or not self.pid or d.mode.currentText() == LOCAL or self.closing:
+            return False
+        draft = d.prompt.toPlainText()
+        link = (
+            draft.strip()
+            if draft.strip().startswith(LINK)
+            else QApplication.clipboard().text().strip()
+        )
+        try:
+            if not link.startswith(LINK):
+                raise Problem("請在 Codex 按 Ctrl + Alt + L 複製對話連結，貼入需求欄即可自動整理。")
+            tid = thread_id(link)
+        except Problem as exc:
+            d.note.setText("請貼上 Codex 對話連結")
+            d.append(str(exc), ink=GOLD)
+            d.prompt.setFocus()
+            return False
+        if not draft.strip():
+            d.prompt.setPlainText(link)
+            draft = d.prompt.toPlainText()
+        pid = self.pid
+        settings = self.db.project(pid)["settings"]
+        options = {k: settings[k] for k in ("model", "effort", "timeout") if k in settings}
+        control = self.control = Control()
+        self.set_busy(True)
+        d.pause.hide()
+        d.usage.setText("Codex  ·  需求摘要")
+        d.elapsed.setText("00:00")
+        d.set_state("讀取對話")
+        d.note.setText("正在整理需求，尚未開始審查")
+        d.append("正在讀取本機 Codex 對話…", ink=MINT)
+
+        def execute(emit):
+            client = Codex()
+            source = client.conversation(tid, control=control)
+            control.check()
+            emit("summary", len(source["messages"]))
+            items = summarize(source, options, control, client=client)
+            control.check()
+            return compose_summary(source, items, manual=True)
+
+        def progress(_, count):
+            if not control.stop.is_set():
+                d.set_state("整理摘要")
+                d.append(f"讀取 {count} 則使用者訊息，正在使用 Codex 訂閱整理需求摘要。")
+
+        def finish(result=None, error=None):
+            self.set_busy(False)
+            d.update_source()
+            d.set_state("就緒")
+            if control.stop.is_set() or self.pid != pid or d.prompt.toPlainText() != draft:
+                d.append("已停止整理，保留需求欄內容。", ink=GOLD)
+            elif error is not None:
+                d.append(
+                    "整理摘要失敗　"
+                    + error[:420].replace("交接摘要", "需求摘要").replace("交接需求", "需求"),
+                    ink=RED,
+                )
+                d.set_state("整理失敗")
+            else:
+                d.original, d.imported = result
+                d.prompt.setPlainText(d.original)
+                d.expand.setChecked(True)
+                if d.imported["partial"]:
+                    d.append("部分對話過長、含敏感資料或無法讀取，摘要僅依可用內容整理。", ink=GOLD)
+                d.append("已填入需求摘要，可直接編輯。尚未開始審查。", ink=MINT)
+            d.prompt.setFocus()
+
+        Job(self, execute, finish, lambda e: finish(error=e), progress)
         return True
 
     def pending_review(self):
@@ -966,7 +1057,7 @@ class Main(QMainWindow):
             self.begin(
                 LOCAL if dlg.local else RANGE,
                 "" if dlg.local else text,
-                initial={"interval": dlg.interval},
+                initial={"interval": dlg.interval, "interval_branch": dlg.interval_branch},
             )
 
     def begin(self, mode, request, rid=None, initial=None):
@@ -991,7 +1082,9 @@ class Main(QMainWindow):
             and self.dash.imported
             and not params.get("prior_review")
         ):
-            params["imported"] = self.dash.imported | {"edited": request != self.dash.original}
+            params["imported"] = self.dash.imported | {
+                "edited": bool(self.dash.imported.get("edited")) or request != self.dash.original
+            }
         self.rid = rid or self.db.new_run(self.pid, mode, request, params)
         self.control = Control()
         self.navigate(0)
@@ -1086,12 +1179,12 @@ class Main(QMainWindow):
         d.flow.show_steps(stages(self.active_mode), self.stage, state)
         r = self.db.run(self.rid)["result"]
         if r.get("rounds"):
-            d.flow.mark_round(r["rounds"][-1])
+            d.flow.mark_round(r["rounds"][-1], r.get("rulings", []))
         d.usage.setText(usage_text(r) if self.active_mode != LOCAL else "本機盤點")
-        if state in ("需處理", "待結案", "已過期", "已略過", "單項複核完成"):
+        if state in (*ACTION_STATES, "待結案", "已過期", "已略過", "單項複核完成"):
             d.append("點「查看結果」檢視報告與差異。", ink=GOLD)
-            if state == "需處理" and r.get("rounds") and unresolved(r["rounds"][-1]):
-                d.append("有不同看法？在「查看結果 → 提出反證」選擇一項意見複核。", ink=BLUE)
+            if state in ACTION_STATES and r.get("rounds") and unresolved(r["rounds"][-1]):
+                d.append("在「查看結果 → 處理爭議」核對問題、補充說明或選擇複核。", ink=BLUE)
         if self.active_mode == LEARN and state == "已停止":
             d.append(f"已停止，可按「{d.more.text()}」處理未讀區段。", ink=GOLD)
         elif self.active_mode == LEARN and r.get("remaining"):
@@ -1135,7 +1228,7 @@ class Main(QMainWindow):
         self.dash.result.setEnabled(bool(self.rid))
 
     def pause(self):
-        if self.control is None:
+        if self.control is None or self.dash.pause.isHidden():
             return
         d = self.dash
         if self.control.pause.is_set():
@@ -1543,7 +1636,7 @@ class Main(QMainWindow):
             col(d, 10, 18),
             put(
                 row(),
-                label("循跡 TraceDesk  v" + VERSION, "section"),
+                label("循跡 TraceDesk  " + DISPLAY_VERSION, "section"),
                 None,
                 btn("檢查更新", lambda: (d.accept(), self.updates.manual()), "link"),
             ),

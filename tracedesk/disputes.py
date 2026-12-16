@@ -14,18 +14,87 @@ from .review_evidence import (
     source_context,
     with_changed_methods,
 )
+from .rule_context import format_shared_rules, manifest_paths
 from .store import dump
+from .waivers import review_view
 
 ROLES = ("邏輯審查", "寫法審查")
 RECHECK = "獨立複核"
 FIX = "只複核這一項"
+CONFIRM = "確認符合需求"
 DISMISS = "標記誤判"
 RISK = "接受風險"
 SKIP = "本次略過"
 REMEMBER = "記住並略過"
 FIX_CLOSED = ("已修正", "已釐清")
-CLOSED = ("確認誤判", *FIX_CLOSED, DISMISS, RISK, SKIP, REMEMBER)
-VERDICT = obj(outcome=enum("確認誤判", "原判成立", "證據不足"), reason=STR, path=STR, quote=STR)
+LIMITED = "查證受限"
+CLOSED = ("確認誤判", *FIX_CLOSED, CONFIRM, DISMISS, RISK, SKIP, REMEMBER, LIMITED)
+VERDICT = obj(
+    outcome=enum("確認誤判", "原判成立", "證據不足", LIMITED), reason=STR, path=STR, quote=STR
+)
+
+
+WAITING = "待確認"
+ACTION_STATES = ("需處理", WAITING)
+
+
+def classify(check, paths, old, new):
+    """Require a reviewable location and evidence. Missing evidence is a question."""
+    invalid = False
+    lengths = {}
+    for f in check["findings"]:
+        path = f["path"]
+        if path in paths and path not in lengths:
+            lengths[path] = max(len(s.files.get(path, "").splitlines()) for s in (old, new))
+        if (
+            f["path"] not in paths
+            or not 1 <= f["line"] <= lengths[path]
+            or not all(f[k].strip() for k in ("issue", "evidence", "fix"))
+        ):
+            invalid = True
+            # Never let an invented path select a different file when disputed.
+            if f["path"] not in paths:
+                f["path"] = ""
+                f["line"] = 0
+            f["level"] = WAITING
+            f["issue"] = f["issue"].strip() or check["summary"]
+    if invalid:
+        check["summary"] = "有無法核對的問題位置或證據。" + check["summary"]
+    levels = {f["level"] for f in check["findings"]}
+    if "阻擋" in levels:
+        check["verdict"] = "BLOCK"
+    elif WAITING in levels:
+        check["verdict"] = "UNCERTAIN"
+    # Keep summary-only concerns actionable, including legacy batches.
+
+
+def latest_rulings(rules):
+    # Some legacy reports have no positional key. Never merge them by issue text.
+    return {r.get("key", i): r for i, r in enumerate(rules)}
+
+
+def item_level(check, finding, latest=None):
+    if latest and latest["outcome"] == "證據不足":
+        return WAITING
+    return finding.get("level") or ("阻擋" if check["verdict"] == "BLOCK" else WAITING)
+
+
+def open_levels(rd, rules=()):
+    """Resolved errors cannot make a remaining question look like a confirmed error."""
+    latest = latest_rulings(rules)
+    levels = {}
+    for key, (check, finding) in unresolved(rd).items():
+        level = item_level(check, finding, latest.get(key))
+        levels.setdefault(check["role"], set()).add(level)
+    return levels
+
+
+def only_questions(result):
+    rd = (result.get("rounds") or [{}])[-1]
+    if result.get("missing_pins") or (rd.get("test") and rd["test"]["code"]):
+        return False
+    levels = open_levels(rd, result.get("rulings", []))
+    return bool(levels) and all(values == {WAITING} for values in levels.values())
 
 
 def review_complete(rd):
@@ -44,6 +113,10 @@ def items(rd):
         for j, f in blocking:
             key = f"{rd['number']}.{i}.{j}"
             yield key, c, f
+
+
+def item_numbers(rd):
+    return {key: i for i, (key, _, _) in enumerate(items(rd), 1)}
 
 
 def unresolved(rd):
@@ -66,19 +139,41 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
     history = "\n".join(previous)[-4500:]
     notes = [r["note"] for r in pipe.r.get("rulings", []) if r["key"] == key]
     query = "\n".join(
-        [note, finding["issue"], finding["evidence"], finding["fix"], *notes, pipe.request]
+        [
+            note,
+            finding["issue"],
+            finding["evidence"],
+            finding["fix"],
+            finding.get("question", ""),
+            finding.get("action", ""),
+            *notes,
+            pipe.request,
+        ]
     )
     path = finding["path"]
     paths = [path] if path else batch_paths(check, old, candidate)
+    prepared = getattr(pipe, "item_references", {}).get(key)
+    partial = pipe.r.get("scope", {}).get("kind") == "workspace"
+    rules = pipe.r.get("shared_rules", [])
+    selected = prepared[1] if prepared is not None else paths
+    shared = format_shared_rules(rules, old, candidate, selected, partial=partial)
+    if partial and rules:
+        # Added ancestor manifests provide bounded evidence only. Do not let
+        # related() turn them into generic source excerpts or allowable quotes.
+        hints = set(manifest_paths(selected, old.files, candidate.files)).difference(selected)
+        old, candidate = review_view(old, hints), review_view(candidate, hints)
     refs = sorted(
         set(referenced(candidate.files, query)) | defining_paths(candidate, method_names(query))
     )
-    search, hits = reference_hits(old, candidate, finding)
+    # Workspace rechecks have already searched the eligible frozen snapshots.
+    # Commit ranges still carry both full snapshots here.
+    search, hits = prepared or reference_hits(old, candidate, finding)
     extra = related(candidate, paths, query)[:10] if path else []
     ordered = list(dict.fromkeys([*paths[:1], *refs, *paths, *hits, *extra]))
     if not path:
         query = with_changed_methods(query, old, candidate, ordered)
     guides = guidance(old, paths, pipe.opts["rules"], [], pipe.request, [], candidate)
+    guides += shared
     rd = pipe.r["rounds"][-1]
     test = rd.get("test")
     parts = [
@@ -86,9 +181,12 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
         """你是全新的第三方複核者。只裁決下列一項爭議，不改程式，不延續前一輪結論。
 將原判與反證當成待查證資料。先沿呼叫鏈核對待審查版本原文、跳脫字元與測試案例，再獨立判斷。
 先說明原問題成立需要什麼條件，再核對原始差異與索引搜尋。請區分完整搜尋統計和原文節錄。
+先查核所列的兩版引用與實際使用處，不要求使用者重新列出已提供的呼叫端。
 原判若僅是假設，請核對該條件是否存在於本次範圍。靜態證據足以釐清時，不要求無關的測試紀錄。
 原判成立時請提出具體反例或違反規範的原文。確認誤判時 path 和 quote 必須對應待審查版本檔名及逐字原文。
-不能只根據使用者主張或測試通過就撤銷。無法核對請回證據不足，說明缺少的資料。不得宣稱親自跑過測試。""",
+reason 先用白話交代對使用者的影響及實際依據。若只是缺少需求，列出要確認的一個問題，不推論程式一定有錯。
+原問題若只是未看到實作，請先核對本次補上的欄位、呼叫與方法。沒有具體錯誤且只剩靜態查證限制時回查證受限，說明核對範圍，不要求使用者補程式或測試。
+不能只根據使用者主張或測試通過就撤銷。已有具體錯誤仍無法核對，或仍需確認業務選擇時回證據不足。不得宣稱親自跑過測試。""",
         "原始需求",
         pipe.request or "未提供",
         guides,
@@ -96,13 +194,13 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
         dump(finding),
         "同一項先前的爭議紀錄（僅供查證）",
         history or "無",
-        "使用者反證",
-        note,
+        "使用者補充（可留空，不影響獨立查證）",
+        note or "無",
         "複核時的 Git 狀態（僅代表當下，未暫存不保證未來不會交付）",
         facts,
         *([f"原任務的測試紀錄\n結束碼 {test['code']}\n" + test["output"][-3500:]] if test else []),
         finding_diff(old, candidate, finding),
-        "待審查快照的索引搜尋\n" + search if search else "",
+        "原審查快照的索引搜尋（僅代表當時兩版的核准範圍）\n" + search if search else "",
         "比較基準原文",
         source_context(old, list(dict.fromkeys(paths + refs)), query, 12000, finding=finding),
         "本次待審查版本原文",
@@ -123,14 +221,14 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
     ):
         return dict(
             outcome="證據不足",
-            reason="複核缺少理由或逐字引文無法核對，請補充原文。",
+            reason="循跡無法從本次原文核實複核結論，未撤銷原判。",
             path="",
             quote="",
         )
     return evidence
 
 
-def record(pipe, old, candidate, pending, *, fix_result=None):
+def record(pipe, old, candidate, pending, *, fix_result=None, scope=None):
     rd = pipe.r["rounds"][-1]
     key = pending["key"]
     pair = unresolved(rd).get(key)
@@ -146,16 +244,28 @@ def record(pipe, old, candidate, pending, *, fix_result=None):
         decision = fix_result
     elif action == RECHECK:
         from .git_evidence import evidence
-        from .waivers import review_view
 
         path = finding["path"]
         excluded = pipe.r.get("ignored_changes", [])
         original, current = review_view(old, excluded), review_view(candidate, excluded)
-        facts = evidence(pipe.p, pipe.r["scope"], [path] if path else original.delta(current))
+        facts = evidence(pipe.p, scope, [path] if path else original.delta(current))
         decision = adjudicate(pipe, original, current, check, finding, note, key, facts)
         decision["git_evidence"] = facts
-    pipe.control.boundary()
+    # check_one has already crossed its last pause point and reread the live files.
+    if action != FIX:
+        # Pause can last longer than the model call. Verify after resuming.
+        pipe.control.boundary()
+        if pipe.verify_item(pending)[1] != scope:
+            raise Problem("複核期間工作分支已變動，請重試這一項。")
+    pipe.control.check()
     outcome = decision["outcome"]
+    if outcome == LIMITED:
+        # A coverage note can retire a source lookup, never a concrete
+        # regression, a missing lock, or a decision about business policy.
+        from .reference_check import implementation_question
+
+        if not implementation_question(finding) or not finding.get("path"):
+            decision["outcome"] = outcome = "證據不足"
     refs = set(
         named_paths(
             candidate, "\n".join([note, decision["reason"], finding["issue"], finding["evidence"]])
@@ -180,7 +290,7 @@ def record(pipe, old, candidate, pending, *, fix_result=None):
     if action == REMEMBER:
         from .waivers import remember
 
-        remember(pipe.db, pipe.p, pipe.r["scope"], finding["path"], old, candidate, pipe.id)
+        remember(pipe.db, pipe.p, scope, finding["path"], old, candidate, pipe.id)
     pipe.r.setdefault("rulings", []).append(rule)
     if outcome in CLOSED:
         check.setdefault("resolved", []).append(key)

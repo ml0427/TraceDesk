@@ -12,10 +12,10 @@ import pytest
 
 from tracedesk import handoff
 from tracedesk.engine import Pipeline, accept
-from tracedesk.files import Problem, capture
+from tracedesk.files import Problem, capture, digest
 from tracedesk.handoff import enqueue, reply, serve
 from tracedesk.reports import report
-from tracedesk.store import Store
+from tracedesk.store import Store, dump
 from tracedesk.threads import compose, read_turns, thread_id
 
 THREAD = "12345678-1234-4567-8042-123456789abc"
@@ -132,6 +132,20 @@ def test_handoff_only_freezes_approved_paths_before_confirmation(project):
     accept(db, rid)
 
 
+def test_handoff_distinguishes_current_dismissals_from_pending_files(project):
+    root, db, pid = project
+    (root / "postman.json").write_text("not in index")
+    (root / "new.py").write_text("awaiting approval")
+    db.decide_index(db.project(pid), set(), {"postman.json", "no-longer-here.txt"})
+    receipt = enqueue(db, params(root), lambda _: None)
+    run = db.run(db.next_handoff()["id"])
+    scope = run["result"]["scope"]
+    assert scope["dismissed_files"] == ["postman.json"]
+    assert scope["pending_files"] == ["new.py"]
+    assert "1 個新增檔案" in receipt and "postman.json" not in receipt
+    assert set(db.manifest(run["target"])["files"]) == {"app.py"}
+
+
 def test_handoff_rejects_mixed_snapshots_after_confirmation(project):
     root, db, _ = project
     (root / "new.py").write_bytes(b"include_after_confirmation")
@@ -204,7 +218,21 @@ def test_protocol_offers_only_receipt():
     assert ask("ping")["result"] == {}
     tools = ask("tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == ["tracedesk_handoff"]
-    assert list(tools[0]["inputSchema"]["properties"]) == ["workspace"]
+    schema = tools[0]["inputSchema"]
+    assert set(schema["properties"]) == set(schema["required"]) == {"workspace", "summary"}
+    assert not schema["additionalProperties"]
+    summary = schema["properties"]["summary"]
+    assert summary["type"] == "array"
+    assert set(summary["items"]["required"]) == {"section", "text", "quote"}
+    assert not summary["items"]["additionalProperties"]
+    assert set(summary["items"]["properties"]["section"]["enum"]) == {
+        "原始需求",
+        "最終方案",
+        "限制",
+        "排除範圍",
+        "已取消",
+        "待確認",
+    }
     assert ask("results/read")["error"]["code"] == -32601
     assert reply({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     for bad in (None, [], "", {"method": "bad"}):
@@ -237,6 +265,55 @@ def test_only_registered_and_opted_in_workspaces(project):
     assert not db.runs(pid)
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        [],
+        "invalid",
+        {},
+        [{"section": "原始需求", "text": "不可回顯的文字"}],
+        [{"section": "原始需求", "text": "不可回顯的文字", "quote": "原文", "prompt": "fake"}],
+        [{"section": "原始需求", "text": "不可回顯的文字", "quote": "password=" + "x" * 24}],
+    ],
+)
+def test_malformed_summary_never_falls_back_to_legacy_or_freezes(project, bad, monkeypatch):
+    root, db, pid = project
+    monkeypatch.setattr(handoff, "freeze_workspace", lambda *_: pytest.fail("invalid receipt"))
+    p = params(root)
+    p["arguments"]["summary"] = bad
+    q = dict(method="tools/call", jsonrpc="2.0", id=1, params=p)
+    result = reply(q, lambda: db, lambda _: pytest.fail("woke up"))["result"]
+    assert result["isError"] and not db.runs(pid)
+    assert "不可回顯的文字" not in dump(result) and "password=" not in dump(result)
+
+
+def test_summary_captured_at_receipt_and_included_in_deduplication(project):
+    root, db, pid = project
+    p = params(root)
+    summary = [
+        dict(section="原始需求", text="匯出清單", quote="我要匯出清單"),
+        dict(section="最終方案", text="採用試算表", quote="用第二種"),
+    ]
+    p["arguments"]["summary"] = summary
+    q = dict(method="tools/call", jsonrpc="2.0", id=1, params=p)
+    result = reply(q, lambda: db, lambda _: None)["result"]
+    assert not result["isError"] and "已附需求摘要" in dump(result)
+    assert all(item[k] not in dump(result) for item in summary for k in ("text", "quote"))
+    rid = db.next_handoff()["id"]
+    assert Store(db.folder).run(rid)["result"]["handoff"]["summary"] == summary
+    summary[0]["text"] = "  匯出清單  "
+    assert "沿用" in enqueue(db, p, lambda _: None)
+    summary[1]["text"] = "改用純文字"
+    assert "已交接" in enqueue(db, p, lambda _: None)
+    assert db.run(rid)["result"]["handoff"]["summary"][1]["text"] == "採用試算表"
+    summary[1]["quote"] = "後來決定用純文字"
+    assert "已交接" in enqueue(db, p, lambda _: None)
+    assert "舊版交接" in enqueue(db, params(root), lambda _: None)
+    assert "沿用" in enqueue(db, params(root), lambda _: None)
+    assert len(db.runs(pid)) == 4
+
+
 def test_freeze_at_receipt_idempotence_and_launch(project):
     root, db, pid = project
     calls = []
@@ -251,7 +328,19 @@ def test_freeze_at_receipt_idempotence_and_launch(project):
     assert "沿用" in enqueue(db, params(root), wake)
     assert len(db.runs(pid)) == 1 and calls[0] == calls[1]
     rid = calls[0]["id"]
-    assert db.run(rid)["state"] == "排隊中"
+    run = db.run(rid)
+    assert run["state"] == "排隊中"
+    assert "summary" not in run["result"]["handoff"]
+    legacy_key = [
+        pid,
+        THREAD,
+        run["result"]["scope"],
+        db.snapshot(run["parent"]).signature(),
+        db.snapshot(run["target"]).signature(),
+        run["result"]["policy"],
+    ]
+    token = db.one("SELECT token FROM handoffs WHERE run=?", rid)["token"]
+    assert token == digest(dump(legacy_key))
     (root / "app.py").write_text("unrelated_after_handoff")
     second = enqueue(db, params(root), wake)
     assert "已交接" in second and db.next_handoff()["id"] == rid
@@ -318,6 +407,7 @@ def test_real_stdio_process_is_side_effect_free_on_discovery(tmp_path):
     out = subprocess.run(args, input=data, env=env, capture_output=True, timeout=20, check=True)
     replies = [json.loads(line) for line in out.stdout.splitlines()]
     assert [r["id"] for r in replies] == [0, 1, 2]
+    assert replies[1]["result"]["tools"] == [handoff.TOOL]
     assert not (tmp_path / "unused").exists()
 
 

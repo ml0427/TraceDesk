@@ -21,7 +21,9 @@ Remove-Item Env:QT_QPA_PLATFORM
 .\.venv\Scripts\python.exe build.py
 ```
 
-測試集以暫存目錄、獨立 Git 儲存庫和可控的模型回應執行，不使用訂閱。build.py 預設輸出 dist\TraceDesk.exe。只會在建置子程序縮小 PATH 搜尋範圍，避免其他軟體的 ICU DLL 被誤包。若要指定建置暫存及成品位置，可使用 --work 與 --dist。
+測試集以暫存目錄、獨立 Git 儲存庫和可控的模型回應執行，不使用訂閱。build.py 預設輸出本機開發版 dist\TraceDesk.exe。只會在建置子程序縮小 PATH 搜尋範圍，避免其他軟體的 ICU DLL 被誤包。若要指定建置暫存及成品位置，可使用 --work 與 --dist。
+
+執行檔內嵌建置模式、版本號和來源指紋。建置完成後，build.py 會核對內嵌資料，將成品大小與 SHA-256 一起寫入同目錄的 TraceDesk.build.json。這份建置紀錄只供發版時使用，使用者只需安裝 TraceDesk.exe。
 
 驗證打包後的原生視窗、本機差異、記憶、登入及 Git。限驗證用資料夾，測試不會呼叫模型。執行前先確保這個 PowerShell 工作階段沒有其他 TRACEDESK_HOME 設定。
 
@@ -35,18 +37,32 @@ Remove-Item Env:TRACEDESK_HOME
 
 ## 正式版與更新
 
-建置環境需有 64 位元 Windows、.NET Framework 4.x 的 csc.exe、Python 3.11 和 requirements-dev.txt。build.py 將 native/ 的兩個小程式編譯並嵌入單一 TraceDesk.exe。開發模式不自動檢查。安裝版透過公開的 GitHub Releases 下載，無須 GitHub 登入。
+建置環境需有 64 位元 Windows、.NET Framework 4.x 的 csc.exe、Python 3.11 和 requirements-dev.txt。build.py 將 native/ 的兩個小程式編譯並嵌入單一 TraceDesk.exe。從原始碼啟動時不自動檢查更新。打包後的本機開發版與正式版都能檢查公開的 GitHub Releases，無須 GitHub 登入。遇到版本號更高的正式版時，本機開發版會先說明覆蓋風險，使用者確認切換後才下載。這不影響原始碼或專案資料。
 
 首次建立全新發行管道才用 python release.py --init-key。既有管道不可重新建鑰。發行金鑰平時以 Windows DPAPI CurrentUser 保護於 %LOCALAPPDATA%\TraceDesk-Signing\ed25519.dpapi，與應用程式資料分開。不要提交或公開金鑰。必須使用原帳號與可解密的 Windows 設定檔進行簽署。遺失私鑰時既有版本無法自動信任新金鑰，需另行提供手動換版。
 
-1. 更新 tracedesk/__init__.py 的 VERSION 及正式版說明。執行 ruff check .、ruff format --check .、python -m pytest -q 與 python build.py。隔離測試成品與 MCP。
-2. 執行 python release.py --notes 版本說明.md。自訂輸出目錄可加 --dist。簽署的 latest.json 包含版本、說明、檔案大小與 SHA-256。它的簽章供循跡內部驗證，不代表 Windows Authenticode 憑證。
+1. 更新 tracedesk/__init__.py 的 VERSION 及正式版說明。執行 ruff check .、ruff format --check .、python -m pytest -q 與 python build.py --release。隔離測試成品與 MCP。
+2. 保留建置紀錄，執行 python release.py --notes 版本說明.md。自訂輸出目錄可加 --dist。簽署前先核對正式版標記、版本、來源指紋與成品大小、SHA-256。若是本機開發版、缺少建置紀錄或來源與成品已變動，請重新以 --release 建置並驗證。簽署的 latest.json 包含版本、說明、檔案大小與 SHA-256。它的簽章供循跡內部驗證，不代表 Windows Authenticode 憑證。
 3. 確認提交、標籤 vX.Y.Z 與成品版本一致，在 ml0427/TraceDesk 建立草稿 Release，只附 TraceDesk.exe 與 latest.json。下載草稿並核對簽章及實際成品後再發布為 latest。推送 main 不會自動發版。
 4. 不登入 GitHub 讀取 /releases/latest/download/latest.json 並用 tracedesk.updates.parse_manifest 驗證。下載 /releases/download/vX.Y.Z/TraceDesk.exe，核對大小及 SHA-256。測試從舊版升級時使用隔離的 TRACEDESK_HOME、CODEX_HOME 與可寫的暫存目錄，確認重開與資料保留。
 
+v2.5.0 為手動更新版本。未取得既有簽章時不產生 latest.json，不覆蓋已簽署的 latest 通道。發行頁提供執行檔的 SHA-256。
+
+## 貼上連結自動整理摘要
+
+RequestEdit 僅在實際貼入完整連結時觸發。Main.import_link 也支援主動讀取剪貼簿及重試。不要在 textChanged 中呼叫模型。透過本機 app-server 逐頁讀取 full 回合，避免漏掉回合中的補充。上限 48 頁、每頁 12 回合、1,200 則使用者訊息及 200 萬字。只取使用者文字與對應的前一則 AI 最終回覆，排除工具輸出和附件。過濾疑似敏感內容，AI 前文含可分離的單行賦值時整行遮蔽。
+
+conversation_summary 依時間順序將可用內容交給獨立的 Codex 請求。長文分批整理後合併，省略已取消、無法定位及未定的內容。compose_summary 的連結路徑只將最多三項、合計 180 字的修改方向寫成一段，原始引文節錄另存於任務來源資訊，不會把 AI 前文寫入任務。停止或失敗不應建立任務或覆寫草稿。測試使用合成對話和模擬模型。
+
+## 實作補查
+
+reference_check 在初審區分待查引用、待查實作與業務問題。implementation_context 只在允許的 Java 快照內尋找巢狀型別、參數驗證與兩層呼叫。單項複核先用原快照決定相關路徑，再以同一組檔案核對版本。已確認的錯誤、鎖定原文或業務選擇不可由查證限制自動解除。
+
 ## MCP 與隔離測試
 
-正式連接請用「設定 → MCP 交接」。TraceDesk-MCP.exe --mcp 持有連線，每收到一行請求就執行一次 TraceDesk.exe --mcp，回覆後結束子程序並釋放主程式檔案。打包後的 TraceDesk.exe --mcp 以標準輸入輸出提供單一 tracedesk_handoff 工具，唯一參數是已加入的 workspace 絕對路徑。對話識別碼從 Codex 放在 params._meta.threadId 的值取得。不要將對話或程式碼塞入工具參數。
+正式連接請用「設定 → MCP 交接」。TraceDesk-MCP.exe --mcp 持有連線，每收到一行請求就執行一次 TraceDesk.exe --mcp，回覆後結束子程序並釋放主程式檔案。打包後的 TraceDesk.exe --mcp 以標準輸入輸出提供單一 tracedesk_handoff 工具，參數為已加入的 workspace 絕對路徑及 summary 陣列。對話識別碼只從 Codex 的 params._meta.threadId 取得。summary 每項須有 section、text、quote。分類支援原始需求、最終方案、限制、排除範圍、已取消、待確認。僅待確認可用空引文。最多 16 項，每項說明 300 字、引文 240 字，合計 3,200 字。不要傳入完整對話、檔案內容、密鑰或測試輸出。舊客戶端若完全沒帶 summary，才使用近期訊息的相容流程。
+
+收件保存開發 AI 的摘要，審查前由本機 app-server 獨立尋找交接時間前的使用者引文。短答只接受整則相符。找不到來源時不可把開發 AI 自述當成使用者授權。已成功核對的需求會與任務一起保存，重試時不再讀取後續對話。
 
 開發版也可用 .venv\Scripts\python.exe app.py --mcp。需要測試 Codex 登記和移除時，請在測試子程序中設定獨立的 CODEX_HOME 與 TRACEDESK_HOME，並在 MCP 測試服務明確傳入兩個環境變數。不要把開發版的連接蓋過使用者已安裝的執行檔。MCP 本身不呼叫模型，呼叫工具後由桌面程式處理佇列。
 
@@ -62,11 +78,16 @@ Remove-Item Env:TRACEDESK_HOME
 - tracedesk/files.py 與 baseline.py 讀取 Git 物件和工作區文字，追蹤分支、共同祖先及 origin 狀態。
 - tracedesk/store.py 管理 SQLite 快照、分支進度、審查歷史、判定及收件佇列。projects.current 指向基準，branches.anchor 是待核對範圍的起點。工作區結案不改變基準。
 - tracedesk/handoff.py 負責一次性交接、重複收件檢查和 Codex MCP 登記。執行檔會由 Windows 桌面另行啟動，讓來源對話可以直接結束。
-- tracedesk/bridge.py 處理 Codex CLI 登入、模型清單、app-server、獨立審查和中止。threads.py 只讀取使用者文字與來源。
+- tracedesk/bridge.py 處理 Codex CLI 登入、模型清單、app-server、獨立審查和中止。threads.py 只讀取使用者文字與來源，requirements.py 驗證及編排交接摘要與原文。
 - tracedesk/knowledge.py 處理規範、資料擷取、差異分批、引文驗證與審查格式。
-- tracedesk/engine.py 管理階段、快取、重試、鎖定原文與結案。disputes.py 處理單項反證、裁決及相關檔案指紋。
+- tracedesk/rule_editor.py 與 rule_draft.py 負責產生、檢查、編輯和確認七欄草稿。套用範圍由使用者指定，模型無法寫入。rule_library.py 提供版本瀏覽、專案勾選與封存。
+- tracedesk/rule_templates.py 讀取資料目錄下 rule-templates/*.json 或使用者選取的 UTF-8 JSON 檔。根節點為 1 至 100 個物件的陣列，每筆只有 category、title、condition、rule、suggestion、severity、source 七個字串。severity 可填「阻擋」、「待確認」或「建議」。範本只供預覽及批次確認，不指定專案、不執行命令，個人範本不隨程式發行。
+- tracedesk/rule_store.py 管理共用規範、版本與專案關聯。更新核對版本，批次確認採單一交易。store.py 在建立審查及 MCP 收件時保存已確認的版本，MCP 去重包括共用規範。rule_context.py 只從本次允許的快照擷取相關建置線索。每個專案的規範序列化後上限為 18,000 字，超限取消整筆寫入。
+- tracedesk/declarations.py 保留原文位置，辨識方法宣告與內文。references.py 比對兩版宣告，僅搜尋傳入的有效快照，統計不受節錄數量影響。初審的兩個角色共用本機統計，補查只搜尋尚未統計的識別字。
+- tracedesk/reference_check.py 在保存初審結果前處理「待查引用」。透過 Pipeline.ask 逐項核對引文，保留其他意見，重試沿用已完成的快取。review_evidence.py 為兩種複核提供相同的引用查證與必要原文，區分原審查快照與最新選取檔案。
+- tracedesk/engine.py 管理階段、快取、重試、鎖定原文與結案。disputes.py 區分待確認與阻擋，處理單項反證、裁決及相關檔案指紋。single_review.py 依序複核勾選的問題，每項完成後存檔。
 - tracedesk/brief.py 產生白話報告，結論與爭議處理依任務紀錄判定。reports.py 保留技術詳情。舊報告可依需求及審查內容的指紋在 cache 儲存白話說明，不修改原始紀錄。
-- tracedesk/changes.py 核對專案路徑與快照。審查流程不執行專案測試。
+- tracedesk/changes.py 核對專案路徑與快照。scope_report.py 依保存的快照與原始審查批次列出範圍，dispute_ui.py 顯示單項與多項複核介面。審查流程不執行專案測試。
 - tracedesk/window.py、dialogs.py、panels.py、ui_kit.py 與 reports.py 管理桌面視窗、進度、對話與報告。sample.py 只供測試使用。
 
 ## 隨附元件

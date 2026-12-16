@@ -1,0 +1,259 @@
+"""Static reference evidence from two already filtered snapshots. No filesystem reads."""
+
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from .declarations import code_only, declarations
+from .display_order import path_key
+
+_TOKEN = re.compile(r"[\w$]+")
+_CALL = re.compile(r"\s*(?:\?\.\s*)?\(")
+_METHOD_REF = re.compile(r"::\s*(?:<[^;{}()]*>\s*)?$")
+_CTOR_REF = re.compile(r"\s*::\s*new\b")
+_SIMPLE_ARGS = re.compile(r"\s*\(([\w$.\s,\[\]]*)\)")
+DECLARATION, CALL, METHOD_REFERENCE, IDENTIFIER, TEXT = range(5)
+_KINDS = ("宣告", "呼叫形式", "方法參照", "其他識別字", "文字命中（含註解或字串）")
+_CODE = frozenset(
+    "java kt kts py pyi pyw js jsx mjs cjs ts tsx mts cts vue cs go rs c cc cpp h hpp".split()
+)
+_MAX_PATHS = 10
+
+
+def _methods(snapshot, path):
+    source = snapshot.files.get(path, "")
+    groups = defaultdict(list)
+    for d in declarations(path, source):
+        groups[d.name].append(source[d.start : d.end])
+    return groups
+
+
+def changed_names(old, new, paths):
+    """Compare complete declarations including bodies, independent of hunk boundaries."""
+    names = {}
+    for path in paths:
+        before, after = _methods(old, path), _methods(new, path)
+        for name in (*before, *after):
+            if before.get(name) != after.get(name):
+                names[name] = None
+    return list(names)
+
+
+def finding_names(old, new, finding):
+    """Keep both spellings even when a replacement moved away from the reported line."""
+    path = finding["path"]
+    if not path:
+        return []
+    line = finding["line"]
+    text = " ".join(finding.get(k, "") for k in ("evidence", "fix", "issue", "question"))
+    words = set(_TOKEN.findall(text))
+    versions = []
+    focus = {}
+    for snap in (new, old):
+        src = snap.files.get(path, "")
+        spans = list(declarations(path, src))
+        versions.append(spans)
+        lines = src.splitlines(True)
+        point = sum(map(len, lines[: max(0, line - 1)]))
+        end = point + (len(lines[line - 1]) if 1 <= line <= len(lines) else 0)
+        for d in spans:
+            if d.name in words or (d.start < end and d.end > point):
+                focus[d.name] = None
+    # Associate by proximity only to choose identifiers to search. Never assert a rename.
+    for i, spans in enumerate(versions):
+        other = {d.name for d in versions[1 - i]}
+        missing = [d for d in spans if d.name not in other]
+        if missing and (not focus or focus.keys() - {d.name for d in spans}):
+            src = (new, old)[i].files.get(path, "")
+            point = sum(map(len, src.splitlines(True)[: max(0, line - 1)]))
+            closest = min(missing, key=lambda d: abs(d.name_start - point))
+            focus[closest.name] = None
+    return list(focus)
+
+
+@dataclass
+class Tally:
+    counts: Counter = field(default_factory=Counter)
+    examples: dict = field(default_factory=dict)
+    files: set = field(default_factory=set)
+    arities: dict = field(default_factory=lambda: defaultdict(set))
+
+    def add(self, kind, path, match, source):
+        self.counts[kind] += 1
+        self.files.add(path)
+        # A simple argument count can surface a possible mismatch, never prove compatibility.
+        # For nested arguments, generics, varargs, strings etc. leave it unknown.
+        if path.lower().endswith(".java") and kind in (DECLARATION, CALL):
+            params = _SIMPLE_ARGS.match(source, match.end())
+            if params and "..." not in params[1]:
+                self.arities[kind].add(1 + params[1].count(",") if params[1].strip() else 0)
+        # Bound retained locations, not counts. Prefer different files over repeats.
+        paths = self.examples.setdefault(kind, {})
+        if len(paths) < _MAX_PATHS:
+            paths.setdefault(path, match.start())
+
+    def summary(self):
+        return "、".join(f"{self.counts[k]} 個{label}" for k, label in enumerate(_KINDS))
+
+
+def _kind(code, pos, end, declared):
+    if pos in declared:
+        return DECLARATION
+    if code[pos].isspace():
+        return TEXT
+    if _METHOD_REF.search(code, max(0, pos - 200), pos) or _CTOR_REF.match(code, end):
+        return METHOD_REFERENCE
+    return CALL if _CALL.match(code, end) else IDENTIFIER
+
+
+def _scan(snap, names, check):
+    result = {name: Tally() for name in names}
+    for path in sorted(snap.files, key=path_key):
+        check()
+        text = snap.files[path]
+        if len(result) < 20 and not any(n in text for n in result):
+            continue
+        code = None
+        is_code = path.rsplit(".", 1)[-1].lower() in _CODE
+        for m in _TOKEN.finditer(text):
+            if (tally := result.get(m[0])) is None:
+                continue
+            if not is_code:
+                kind = TEXT
+            else:
+                if code is None:
+                    code = code_only(path, text)
+                    declared = {d.name_start for d in declarations(path, text, masked=code)}
+                kind = _kind(code, m.start(), m.end(), declared)
+            tally.add(kind, path, m, text)
+    return result
+
+
+def _example(src, pos):
+    left = max(src.rfind("\n", 0, pos) + 1, pos - 115)
+    right = src.find("\n", pos, pos + 170)
+    return src[left : right if right >= 0 else pos + 170].strip()
+
+
+@dataclass
+class ReferenceSearch:
+    """Examples are bounded. Counts always cover all the supplied files on each side."""
+
+    snapshots: tuple
+    results: tuple
+    labels: tuple
+
+    @classmethod
+    def collect(cls, old, new, names, *, labels=("改動前", "待審查版本"), check=lambda: None):
+        names = list(dict.fromkeys(n for n in names if n and _TOKEN.fullmatch(n)))
+        sides = (old, new)
+        stats = tuple(_scan(s, names, check) if names else {} for s in sides)
+        return cls(sides, stats, labels)
+
+    def select(self, names, check):
+        """Share immutable counts between both roles and scan only new lookup identifiers."""
+        unique = list(dict.fromkeys(names))
+        missing = [n for n in unique if n not in self.results[0]]
+        if missing:
+            for snap, stats in zip(self.snapshots, self.results):
+                stats.update(_scan(snap, missing, check))
+        return ReferenceSearch(
+            self.snapshots,
+            tuple({n: stats[n] for n in unique} for stats in self.results),
+            self.labels,
+        )
+
+    def locations(self, names):
+        # Show possible residual uses first, including unchanged callers and same-file uses.
+        for kind in (CALL, METHOD_REFERENCE, DECLARATION, IDENTIFIER, TEXT):
+            for side in (1, 0):
+                for name in names:
+                    locations = self.results[side][name].examples.get(kind, {})
+                    for path, offset in locations.items():
+                        yield side, name, kind, path, offset
+
+    def paths(self, main):
+        found = {}
+        for _, _, kind, path, _ in self.locations(self.results[1]):
+            if path != main and kind != TEXT:
+                found[path] = None
+                if len(found) == _MAX_PATHS:
+                    break
+        return list(found)
+
+    def render(self, limit=12000, *, names=None, main=None, excerpts=None):
+        before, after = self.results
+        selected = list(before) if names is None else list(dict.fromkeys(names))
+        if not selected or limit < 360:
+            return ""
+        header = "兩版引用查證　" + "、".join(
+            f"{label} {len(snap.files)} 檔" for label, snap in zip(self.labels, self.snapshots)
+        )
+        header += (
+            "（含宣告所在檔及未改動檔）。\n"
+            "依完整識別字逐次統計，原文只節錄部分位置。呼叫形式與方法參照須核對接收者、參數和多載，"
+            "不能把同名項目直接當成同一方法。零命中僅適用所列範圍，無法證明動態呼叫、外部使用或編譯結果。\n"
+        )
+        used = len(header)
+        rows = [header]
+        shown = []
+        for name in selected:
+            count = (
+                f"  命中 {len(after[name].files - {main})} 個檔案（{self.labels[1]}主檔以外，含文字）"
+                if main
+                else ""
+            )
+            row = (
+                f"{name}{count}\n  {self.labels[0]}　{before[name].summary()}\n"
+                f"  {self.labels[1]}　{after[name].summary()}\n"
+            )
+            if used + len(row) > limit - 85:
+                break
+            used += len(row)
+            shown.append(name)
+            rows.append(row)
+        if omitted := len(selected) - len(shown):
+            notice = f"另有 {omitted} 個名稱未列出統計，不能視為零命中。\n"
+            rows.append(notice)
+            used += len(notice)
+        for side, name, kind, path, pos in self.locations(shown):
+            src = self.snapshots[side].files[path]
+            label = self.labels[side]
+            line = src.count("\n", 0, pos) + 1
+            example = _example(src, pos)
+            row = f"{label} · {name} · {_KINDS[kind]}　{path}:{line}\n{example}\n"
+            if used + len(row) > limit:
+                break
+            rows.append(row)
+            used += len(row)
+            if excerpts is not None and kind in (DECLARATION, CALL, METHOD_REFERENCE):
+                excerpts.setdefault((side, path), []).append((line, example, name, kind))
+        return "".join(rows)
+
+
+def finding_references(
+    old, new, finding, *, limit=7000, labels=("改動前", "待審查版本"), extra_names=()
+):
+    names = [*finding_names(old, new, finding), *extra_names]
+    search = ReferenceSearch.collect(old, new, names, labels=labels)
+    return search.render(limit, main=finding["path"]), search.paths(finding["path"])
+
+
+def batch_references(old, new, chunks, check=lambda: None, *, index=None):
+    """Scan each version once per review. Both reviewers get the same independent facts."""
+    by_path = {}
+    for paths, _ in chunks:
+        for path in paths:
+            if path not in by_path:
+                check()
+                by_path[path] = changed_names(old, new, [path])
+    names = [name for values in by_path.values() for name in values]
+    search = (index or ReferenceSearch.collect(old, new, [])).select(names, check)
+    reports = []
+    for paths, diff in chunks:
+        # Large files can span multiple batches. Prefer identifiers visible in this hunk.
+        visible = set(_TOKEN.findall(diff))
+        selected = [name for path in paths for name in by_path[path]]
+        selected.sort(key=lambda name: name not in visible)
+        reports.append(search.render(names=selected))
+    return reports

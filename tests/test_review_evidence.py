@@ -54,7 +54,7 @@ def test_long_diff_keeps_reported_line_and_its_method_without_user_keywords():
     assert method in body and len(body) <= 12000
 
 
-def test_single_review_uses_only_frozen_allowed_references_and_excludes_similar_names():
+def test_single_review_uses_only_frozen_allowed_references_and_excludes_similar_names(tmp_path):
     files = {
         "prices.py": "def calculate_total(value):\n    return value",
         "tests/test_order.py": "assert calculate_total(1) == 1",
@@ -72,6 +72,7 @@ def test_single_review_uses_only_frozen_allowed_references_and_excludes_similar_
         p={
             "settings": {"file_index": sorted(files.keys() - {"unapproved.py"})},
             "patterns": "/private.py",
+            "root": str(tmp_path),
         },
         r={"ignored_changes": ["ignored.py"]},
         db=SimpleNamespace(snapshot=snapshot),

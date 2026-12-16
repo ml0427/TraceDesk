@@ -1,10 +1,14 @@
 """Rebuild a portable Windows application from this directory."""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+from build_info import build_marker, record_build
+from tracedesk import BUNDLE_MARKER
 
 HERE = Path(__file__).resolve().parent
 
@@ -13,6 +17,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", type=Path, default=HERE / "build")
     parser.add_argument("--dist", type=Path, default=HERE / "dist")
+    parser.add_argument(
+        "--release", action="store_true", help="建置供簽署的正式版，預設為本機開發版"
+    )
     args = parser.parse_args()
     build = args.work.resolve()
     build.mkdir(parents=True, exist_ok=True)
@@ -26,7 +33,10 @@ def main():
             map(str, (Path(sys.executable).parent, Path(sys.base_prefix), win / "System32", win))
         )
     if os.name != "nt":
-        raise RuntimeError("請在 Windows 建置正式版")
+        raise RuntimeError("請在 Windows 建置循跡")
+    marker = build_marker(args.release)
+    metadata = build / BUNDLE_MARKER
+    metadata.write_text(json.dumps(marker), encoding="utf8")
     csc = win / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     helpers = []
     for name, source, target in [("MCP", "Mcp", "winexe"), ("Updater", "Updater", "winexe")]:
@@ -78,6 +88,8 @@ def main():
         "--specpath",
         str(build),
         "--add-data",
+        str(metadata) + os.pathsep + ".",
+        "--add-data",
         str(HERE / "README.md") + os.pathsep + ".",
         "--add-data",
         str(HERE / "LICENSES") + os.pathsep + "LICENSES",
@@ -98,6 +110,8 @@ def main():
         str(HERE / "app.py"),
     ]
     subprocess.run(cmd, cwd=HERE, check=True)
+    record_build(args.dist.resolve(), marker)
+    print("已建置正式版，仍需簽署及發布。" if args.release else "已建置本機開發版。")
 
 
 if __name__ == "__main__":

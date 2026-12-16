@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .changes import StaleReview, project_root
+from .changes import StaleReview, hidden_paths, project_root
 from .display_order import natural_key
 from .files import SECRET, Problem, Snapshot, capture, digest, git, git_root, reason, resolve_ref
 from .knowledge import units
@@ -56,7 +56,7 @@ def head(root):
 
 def _head_name(root):
     try:
-        return git(root, "symbolic-ref", "--short", "HEAD").decode().strip()
+        return git(root, "symbolic-ref", "HEAD").decode().strip().removeprefix("refs/heads/")
     except Problem:
         return "分離 HEAD"
 
@@ -154,6 +154,20 @@ def index_paths(p):
     return set(p["settings"]["file_index"])
 
 
+def effective_index(p):
+    """The project retains indexed names even while a custom rule hides them."""
+    paths = index_paths(p)
+    patterns = p["patterns"]
+    if not patterns:
+        return paths
+    folder = not git_root(Path(p["root"]))
+    return {
+        name
+        for name in paths
+        if not reason(name, patterns) and not (folder and excluded_parent(name, patterns))
+    }
+
+
 def candidates(db, p, interval=None, check=lambda: None, *, memory=False):
     """Enumerate eligible paths without requesting file bytes or Git blobs."""
     root = project_root(p)
@@ -177,14 +191,18 @@ def candidates(db, p, interval=None, check=lambda: None, *, memory=False):
     return found - index_paths(p)
 
 
-def check_index(db, p, *versions):
-    allowed = index_paths(p)
-    for vid in set(versions):
-        m = db.manifest(vid)
-        if m["project"] != p["id"] or any(
-            n not in allowed or reason(n, p["patterns"]) for n in m["files"]
-        ):
+def check_index(db, p, parent, target):
+    allowed = effective_index(p)
+    old = db.manifest(parent)
+    new = old if parent == target else db.manifest(target)
+    for m in (old, new):
+        if m["project"] != p["id"] or not m["files"].keys() <= allowed:
             raise Problem("舊快照含檔案索引以外的內容，請重新審查。")
+    # A file that has become unreadable is not an intentional deletion.
+    blocked = set(hidden_paths(old["files"], new["skipped"]))
+    blocked.update(hidden_paths(new["files"], old["skipped"]))
+    if blocked:
+        raise Problem("以下檔案進出排除範圍，請先核對：" + "、".join(sorted(blocked)[:8]))
 
 
 def current_base(db, p, check=lambda: None, name=None):
@@ -425,15 +443,29 @@ def workspace_scope(root, ref, base, work, patterns, check=lambda: None, at_head
     return scope
 
 
-def freeze_workspace(db, p, check=lambda: None):
+def freeze_workspace(db, p, check=lambda: None, *, pending=None):
     root = project_root(p)
     ref, base = current_base(db, p, check)
     start = head(root)
-    work = capture(root, patterns=p["patterns"], check=check, allowed=index_paths(p))
+    work = capture(
+        root, patterns=p["patterns"], check=check, allowed=index_paths(p), pending=pending
+    )
     scope = workspace_scope(root, ref, base, work, p["patterns"], check, start)
     if start != head(root) or (base.rev and resolve_ref(root, branch_ref(ref)) != base.rev):
         raise Problem("讀取時工作分支或基準已改變，請重新交接。")
     return base, work, scope
+
+
+def item_scope(p, scope):
+    """An unrelated repair may be committed on the same work branch.
+    Keep the frozen baseline, branch name and any detached HEAD fixed.
+    """
+    if scope.get("kind") == "workspace" and scope.get("tip") and scope["head"] != "分離 HEAD":
+        branch, tip = head(project_root(p))
+        if branch != scope["head"]:
+            raise StaleReview("工作分支已變更，請切回原分支複核。")
+        return scope | {"tip": tip}
+    return scope
 
 
 def verify_branch(p, scope):

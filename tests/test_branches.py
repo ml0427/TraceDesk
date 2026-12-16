@@ -106,6 +106,9 @@ def test_remember_exact_unstaged_edit_and_recheck_evidence(repo):
                     findings=[
                         dict(
                             level="阻擋",
+                            before="",
+                            after="",
+                            question="",
                             path="a.py",
                             line=1,
                             issue="本機改動",
@@ -126,7 +129,7 @@ def test_remember_exact_unstaged_edit_and_recheck_evidence(repo):
     assert Pipeline(db, rid, client=Block()).execute() == "需處理"
     key = next(iter(unresolved(db.run(rid)["result"]["rounds"][-1])))
     submit_dispute(db, rid, key, RECHECK, "僅本機")
-    assert Pipeline(db, rid, client=Recheck()).execute() == "需處理"
+    assert Pipeline(db, rid, client=Recheck()).execute() == "待確認"
     assert "未暫存" in db.run(rid)["result"]["rulings"][0]["git_evidence"]
     submit_dispute(db, rid, key, REMEMBER, "")
     assert Pipeline(db, rid, client=Pass()).execute() == "待結案"
@@ -174,6 +177,9 @@ def test_current_item_uses_live_helpers_and_skips_other_files(repo):
                     findings=[
                         dict(
                             level="阻擋",
+                            before="",
+                            after="",
+                            question="",
                             path="a.py",
                             line=1,
                             issue="檢查計算",
@@ -300,6 +306,36 @@ def test_update_uses_new_base_while_preserving_unreviewed_range(repo):
     assert not sync(db, pid)["pending"] and db.project(pid)["current"] == data["vid"]
     assert "首個版本" in report(db, full["id"])
     assert "second update" in report(db, full["id"])
+
+
+def test_remote_review_only_clears_selected_branch_with_identical_snapshots(repo):
+    root, db, pid = repo
+    remote = "遠端 · origin/main"
+    sync(db, pid)
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    sync(db, pid, remote)
+    put(root, "a.py", "a=7\n")
+    commit(root, "shared change")
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    pending = sync(db, pid, remote)["pending"]
+    baseline = sync(db, pid, "main")
+    assert pending == baseline["pending"]
+
+    before = disk(root)
+    preview, client = task(
+        db, pid, LOCAL, interval=[pending["start"], pending["end"]], interval_branch=remote
+    )
+    assert preview["state"] == "完成" and not client.calls
+    assert preview["result"]["scope"]["branch"] == remote
+    saved = [preview["parent"], preview["target"]]
+    assert saved == [pending["old"], pending["new"]]
+    run, _ = task(db, pid, RANGE, interval=saved, interval_branch=remote)
+    assert run["state"] == "待結案" and run["result"]["scope"]["branch"] == remote
+    accept(db, run["id"])
+    assert db.branch(pid, remote)["anchor"] == pending["new"]
+    assert db.branch(pid, "main")["anchor"] == pending["old"]
+    assert db.project(pid)["ref"] == "main" and db.project(pid)["current"] == baseline["vid"]
+    assert disk(root) == before
 
 
 def test_legacy_workspace_does_not_replace_baseline_or_erase_history(repo):

@@ -1,8 +1,8 @@
 """Carry review questions, never old verdicts or file bodies, into a fresh review."""
 
-from .baseline import index_paths
-from .disputes import FIX, RECHECK, items
-from .files import Problem, reason
+from .baseline import effective_index
+from .disputes import CONFIRM, FIX, RECHECK, items
+from .files import Problem
 
 
 def prepare(project, run, dispute=None):
@@ -17,17 +17,18 @@ def prepare(project, run, dispute=None):
     if result.get("imported"):
         initial["imported"] = result["imported"]
     rd = (result.get("rounds") or [{}])[-1]
-    allowed = index_paths(project)
+    allowed = effective_index(project)
     previous = result.get("prior_review", {}).get("questions", [])
     notes = [*result.get("rulings", [])]
     if pending := result.get("pending"):
         notes.append(pending)
+    notes.extend(result.get("fix_queue", []))
     if dispute:
         key, action, note = dispute
         notes.append(dict(key=key, action=action, note=note))
     for key, check, finding in items(rd):
         path = finding["path"]
-        if path and (path not in allowed or reason(path, project["patterns"])):
+        if path and path not in allowed:
             continue
         if not path and not set(result.get("changes", [])) <= allowed:
             continue
@@ -40,7 +41,7 @@ def prepare(project, run, dispute=None):
         remarks.extend(
             r["note"]
             for r in notes
-            if r["key"] == key and r["action"] in (FIX, RECHECK) and r.get("note")
+            if r["key"] == key and r["action"] in (FIX, RECHECK, CONFIRM) and r.get("note")
         )
         prior["questions"].append(
             dict(

@@ -236,51 +236,29 @@ def resolve_ref(root: Path, ref: str) -> str:
     return oid
 
 
-def refs(root: Path, *, frozen=False) -> list[tuple[str, str]]:
-    """When frozen, return the commit displayed beside each selectable reference."""
-    if not git_root(root):
-        return []
-    rows = []
-    try:
-        head = resolve_ref(root, "HEAD")
-    except Problem:
-        git(root, "rev-parse", "--git-dir")
-        return []
-    branch = "分離 HEAD"
-    names = git(
+def commit_page(root: Path, rev: str, limit: int = 100):
+    """Walk one mainline. The next page starts at a frozen commit, even if the ref moves."""
+    oid = resolve_ref(root, rev)
+    raw = git(
         root,
-        "for-each-ref",
-        "--sort=-creatordate",
-        "--format=%(refname)%00%(symref)%00%(HEAD)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)",
-        "refs/tags",
-        "refs/heads",
-        "refs/remotes",
+        "log",
+        "--first-parent",
+        f"--max-count={limit + 1}",
+        "--format=%H%x00%cs%x00%s",
+        oid,
+        "--",
     )
-    kinds = {"heads": "本機", "remotes": "遠端", "tags": "標籤"}
-    for row in names.decode("utf8", "replace").split("\n"):
-        if not row:
+    rows = []
+    for line in raw.decode("utf8", "replace").split("\n"):
+        if not line:
             continue
-        ref, symbolic, current, oid, kind, peeled, target = row.split("\0")
-        if symbolic:
-            continue
-        _, group, name = ref.split("/", 2)
-        if current == "*" and oid == head:
-            branch = name
-        if kind == "tag":
-            oid, kind = peeled, target
-        if kind != "commit":
-            continue
-        title = f"{kinds[group]}  ·  {name}  ·  {oid[:10]}"
-        rows.append((title, oid if frozen else ref))
-    rows.insert(0, (f"HEAD  ·  {branch}  ·  {head[:10]}", head if frozen else "HEAD"))
-    for line in (
-        git(root, "log", "-80", "--format=%H %cs  ·  %s", head)
-        .decode("utf8", "replace")
-        .splitlines()
-    ):
-        sha, _, title = line.partition(" ")
-        rows.append((f"提交  ·  {sha[:10]}  ·  {title[:72]}", sha))
-    return rows
+        sha, date, subject = line.split("\0", 2)
+        if len(rows) == limit:
+            return rows, sha
+        if SECRET.search(subject):
+            subject = "已隱藏提交說明"
+        rows.append((f"{date}  ·  {sha[:10]}  ·  {subject[:120]}", sha))
+    return rows, ""
 
 
 @dataclass

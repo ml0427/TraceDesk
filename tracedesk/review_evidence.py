@@ -4,8 +4,11 @@ import re
 from html import unescape
 from pathlib import PurePosixPath
 
+from .declarations import java_declarations
+from .implementation_context import implementation_context
 from .knowledge import context, delta_text, diff_chunks, order, symbols
 from .method_context import definitions, enclosing_names, method_names
+from .references import finding_references
 
 MAX_REFERENCES = 10
 
@@ -118,16 +121,34 @@ def focus_names(snap, finding):
     return list(dict.fromkeys(names))
 
 
-def reference_hits(old, snap, finding):
-    """Lexical matches in the supplied snapshot only, not proof of runtime calls."""
+def reference_hits(
+    old,
+    snap,
+    finding,
+    *,
+    include_methods=True,
+    labels=("改動前", "待審查版本"),
+    extra_names=(),
+):
+    """Prefer both versions of a changed method, retaining type and non-method matches."""
     path = finding["path"]
-    names = list(dict.fromkeys(focus_names(snap, finding) + focus_names(old, finding)))
-    if not names:
+    if not path:
         return "", []
+    methods, callers = (
+        finding_references(old, snap, finding, labels=labels, extra_names=extra_names)
+        if include_methods
+        else ("", [])
+    )
+    names = list(dict.fromkeys(focus_names(snap, finding) + focus_names(old, finding)))
+    if methods:
+        # Retain class/constructor uses (including ::new) without quoting method hits twice.
+        names = [name for name in names if name == PurePosixPath(path).stem]
+    if not names:
+        return methods, callers
     others = [p for p in snap.files if p != path]
     tests = {p for p in others if order(p)[0] == 3}
     summary = [
-        f"在主檔以外 {len(others)} 個檔案的全文搜尋識別字，其中 {len(tests)} 個依路徑歸為測試。"
+        f"{labels[1]}在主檔以外 {len(others)} 個檔案的全文搜尋識別字，其中 {len(tests)} 個依路徑歸為測試。"
         "呼叫形式只比對名稱後接左括號或 ::new。命中可能包含註解、匯入、宣告或同名項目，"
         "請核對實際用法。未命中不涵蓋動態呼叫或範圍外檔案。"
     ]
@@ -153,15 +174,45 @@ def reference_hits(old, snap, finding):
         summary.append(
             f"{name}  命中 {count} 個檔案，其中測試 {test_count} 個。含呼叫形式 {calls} 個檔案。"
         )
-    paths = sorted(hits, key=lambda p: (not hits[p][0], p not in tests, p))[:MAX_REFERENCES]
-    if paths:
+    ranked = sorted(hits, key=lambda p: (not hits[p][0], p not in tests, p))
+    paths = list(dict.fromkeys([*callers, *ranked]))[:MAX_REFERENCES]
+    other_hits = [p for p in paths if p not in callers]
+    if other_hits:
         summary.append("以下為部分原文，優先列出呼叫形式與測試。")
     examples = []
-    for p in paths:
+    for p in other_hits:
         text, offset = snap.files[p], hits[p][1]
         line = text.count("\n", 0, offset) + 1
         examples.append(f"{p} 第 {line} 行附近\n" + _window(text, offset, 320))
-    return "\n".join(summary) + "\n" + "\n".join(examples)[:3800], paths
+    lexical = "\n".join(summary) + "\n" + "\n".join(examples)[:3800]
+    return "\n".join(filter(None, (methods, lexical))), paths
+
+
+def linked_implementation(snap, finding, paths, query, budget=24000):
+    """Follow the location, including handlers whose route differs from their Java name."""
+    main = finding["path"]
+    roots = list(dict.fromkeys([main, *sorted(paths)]))
+    java = [p for p in roots if p.endswith(".java") and p in snap.files][:12]
+    if not java or budget < 500:
+        return "", []
+    anchors = focus_names(snap, finding) if main in java else []
+    routes = set(method_names(query))
+    for path in java:
+        text = snap.files[path]
+        if "Mapping" not in text or len(text) > 500000:
+            continue
+        for decl in java_declarations(text):
+            head = text[max(0, decl.start - 600) : decl.name_start]
+            # A route literal is a search hint, never evidence of the binding.
+            head = re.split(r"(?m)^\s*}\s*$", head)[-1]
+            if re.search(r"@\w*Mapping\b", head) and routes.intersection(
+                re.findall(r'[/"]([a-zA-Z_$][\w$]*)["/?]', head)
+            ):
+                anchors.append(decl.name)
+                anchors.extend(
+                    re.findall(r"\.([a-z][\w$]*)\s*\(", text[decl.name_start : decl.end])[:20]
+                )
+    return implementation_context(snap, java, " ".join(anchors) + "\n" + query, budget)
 
 
 def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
@@ -185,6 +236,11 @@ def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
             names = focus_names(snap, finding) + names
         chunks.append(piece)
         left -= len(piece)
+    if finding and compare is None and left > 3500:
+        linked, _ = linked_implementation(snap, finding, ordered, query, min(24000, left - 3000))
+        if linked:
+            chunks.append(linked)
+            left -= len(linked)
     if not names or not any(p.lower().endswith(".java") for p in paths):
         return "".join(chunks) + context(snap, paths, left, False, query)
     for p in paths:

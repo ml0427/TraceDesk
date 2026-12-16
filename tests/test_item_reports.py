@@ -66,10 +66,12 @@ def test_latest_item_outcome_and_remaining_count():
     brief = business_report(store, 1)
     text = brief.text()
     assert "剩餘 1 項意見待處理" in text
-    assert "舊複核理由" not in text and "折扣只扣一次" in text and "證據不足" in text
+    assert "舊複核理由" not in text and "折扣只扣一次" in text and "尚未確認原判" in text
+    assert "請先補充" not in text
     assert "原始測試輸出" not in text and "原審查的驗證狀況" in text
     assert "舊版測試紀錄" in text and "指定的測試通過" in text
-    assert "折扣重複" not in str(dict(brief.sections)["需要處理的問題"])
+    assert "折扣重複" not in str(dict(brief.sections)["待確認的問題"])
+    assert "需要修正" not in text
     details = report(store, 1)
     assert "原始測試輸出" in details
     assert "整份審查使用快照 #10" in details and "舊複核理由" in details

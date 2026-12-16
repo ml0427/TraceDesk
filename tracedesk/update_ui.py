@@ -9,8 +9,10 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QProgressBar
 
-from . import VERSION, updates
+from . import DISPLAY_VERSION, IS_RELEASE, updates
 from .ui_kit import Job, btn, col, confirm, label, put, row, view
+
+LOCAL_WARNING = "切換到正式版會取代目前的本機開發版，尚未發布的功能可能消失。"
 
 
 class UpdateDialog(QDialog):
@@ -21,6 +23,8 @@ class UpdateDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.setMinimumWidth(445)
         self.status = label("", "mint", True)
+        self.warning = label(LOCAL_WARNING, "muted", True)
+        self.warning.setVisible(not IS_RELEASE)
         self.notes = view()
         self.notes.setFixedHeight(156)
         self.auto = QCheckBox("啟動循跡時自動檢查更新")
@@ -34,7 +38,8 @@ class UpdateDialog(QDialog):
         self.later = btn("關閉", self.dismiss, "plain")
         put(
             col(self, 14, 20),
-            label("循跡  ·  v" + VERSION, "section"),
+            label("循跡  ·  " + DISPLAY_VERSION, "section"),
+            self.warning,
             self.status,
             self.notes,
             self.progress,
@@ -50,7 +55,8 @@ class UpdateDialog(QDialog):
         self.progress.setVisible(c.downloading)
         self.later.setText("稍後再說" if release else "關閉")
         self.later.setEnabled(not c.downloading)
-        self.action.setText("更新並重新開啟" if release else "重新檢查")
+        install_label = "更新並重新開啟" if IS_RELEASE else "切換到正式版…"
+        self.action.setText(install_label if release else "重新檢查")
         self.action.setEnabled(not c.checking and not c.downloading)
         self.status.setText(c.status)
         self.adjustSize()
@@ -117,11 +123,12 @@ class UpdateController(QObject):
     def checked(self, release):
         self.checking = False
         self.available = release if release.newer() else None
-        self.status = (
-            "發現新版本  v" + release.version + "   ·   按下更新後才會下載。"
-            if self.available
-            else "你使用的已是最新版本。"
-        )
+        if self.available:
+            self.status = f"發現新版  v{release.version}   ·   按下更新後才會下載。"
+            if not IS_RELEASE:
+                self.status = f"有較新的正式版 v{release.version}。確認切換後才會下載。"
+        else:
+            self.status = "你使用的已是最新版本。" if IS_RELEASE else "目前沒有版本號更高的正式版。"
         self.dialog.render()
         if not self.dialog.isVisible():
             self.notify()
@@ -174,15 +181,18 @@ class UpdateController(QObject):
             not getattr(sys, "frozen", False)
             or Path(sys.executable).name.lower() != "tracedesk.exe"
         ):
-            self.failed("請使用正式版 TraceDesk.exe。若下載時改了檔名，請先改回原名。")
+            self.failed("請使用打包後的 TraceDesk.exe。若下載時改了檔名，請先改回原名。")
             return
         w.save_draft()
-        if any(draft[0].strip() for draft in w.drafts.values()) and not confirm(
+        warnings = [] if IS_RELEASE else [LOCAL_WARNING]
+        if any(draft[0].strip() for draft in w.drafts.values()):
+            warnings.append("重開後工作台的暫存文字會消失。請先保留需要的草稿。")
+        if warnings and not confirm(
             self.dialog,
-            "更新前確認",
-            "重開後工作台的暫存文字會消失。請先保留需要的草稿。",
-            "繼續更新",
-            "先返回",
+            "更新前確認" if IS_RELEASE else f"切換到正式版 v{self.available.version}？",
+            "\n\n".join(warnings),
+            "繼續更新" if IS_RELEASE else "切換並重新開啟",
+            "先返回" if IS_RELEASE else "保留開發版",
         ):
             return
         self.downloading = True

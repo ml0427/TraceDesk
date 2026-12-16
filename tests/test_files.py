@@ -7,10 +7,10 @@ from tracedesk.files import (
     MAX_FILE,
     Problem,
     capture,
+    commit_page,
     git,
     inside,
     reason,
-    refs,
     resolve_ref,
 )
 from tracedesk.store import Store
@@ -51,9 +51,8 @@ def test_git_does_not_touch_index_or_checkout(repo):
     put(repo, "new file.txt", "new")
     index = repo / ".git" / "index"
     before = index.read_bytes()
-    versions = dict((ref, text) for text, ref in refs(repo))
-    assert any(v.startswith("標籤") for v in versions.values())
-    assert "refs/heads/main" in versions and pinned in versions
+    commits, more = commit_page(repo, "refs/heads/main")
+    assert commits[0][1] == pinned and not more
     base = capture(repo, "v1.0")
     work = capture(repo)
     assert base.rev == pinned
@@ -67,7 +66,8 @@ def test_git_does_not_touch_index_or_checkout(repo):
 
 def test_git_empty_and_invalid_refs(tmp_path):
     git(tmp_path, "init")
-    assert refs(tmp_path) == []
+    with pytest.raises(Problem):
+        commit_page(tmp_path, "HEAD")
     for ref in ["HEAD", "-x", "--help", "bad name", "", "a\0"]:
         with pytest.raises(Problem):
             resolve_ref(tmp_path, ref)
