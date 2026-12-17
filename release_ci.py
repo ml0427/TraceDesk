@@ -21,7 +21,7 @@ ASSETS = ("TraceDesk.exe", "latest.json")
 GROUPS = {
     "branches": {"branches", "remote_branches"},
     "review": {"engine", "selected_fixes", "item_scope", "scope_validity", "dispute_references"},
-    "ui": {"ui", "scope_accounting", "handoff", "summary_import", "pending_review"},
+    "ui": {"ui", "on_demand", "scope_accounting", "summary_import", "pending_review"},
 }
 
 
@@ -48,30 +48,21 @@ def tests(group):
 def smoke():
     build = verified_release(DIST)
     exe = (DIST / ASSETS[0]).resolve()
-    # Discovery exercises the packaged Windows transport without a Codex account.
-    data = b"".join(
-        json.dumps(dict(jsonrpc="2.0", id=i, method=method, params={})).encode() + b"\n"
-        for i, method in enumerate(("initialize", "tools/list", "ping"))
-    )
+    # Exercise the packaged desktop and local comparison without a Codex account.
     with tempfile.TemporaryDirectory() as temp:
-        result = subprocess.run(
-            [str(exe), "--mcp"],
-            input=data,
-            capture_output=True,
+        subprocess.run(
+            [str(exe), "--self-test", "--offline"],
             cwd=temp,
-            env=dict(os.environ, TRACEDESK_HOME=temp, CODEX_HOME=temp),
+            env=dict(os.environ, TRACEDESK_HOME=temp, CODEX_HOME=temp, QT_QPA_PLATFORM="offscreen"),
             timeout=90,
             check=True,
         )
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
-    if [reply["id"] for reply in replies] != [0, 1, 2] or any("error" in r for r in replies):
-        raise ValueError("MCP discovery failed")
-    if replies[0]["result"]["serverInfo"]["version"] != VERSION:
-        raise ValueError("Packaged version mismatch")
-    [tool] = replies[1]["result"]["tools"]
-    if tool["name"] != "tracedesk_handoff" or "summary" not in tool["inputSchema"]["required"]:
-        raise ValueError("Unexpected handoff schema")
-    print("Verified Windows executable and MCP", TAG, build["sha256"])
+        result = json.loads((Path(temp) / "self-test.txt").read_bytes())
+    if result.get("version") != VERSION or result.get("release") is not True:
+        raise ValueError("Packaged release version mismatch")
+    if result.get("start") != "OK" or result.get("snapshot") != "完成":
+        raise ValueError("Packaged local comparison failed")
+    print("Verified Windows executable and local comparison", TAG, build["sha256"])
 
 
 def gh(*args):

@@ -164,7 +164,7 @@ class Welcome(QWidget):
             put(row(), label("TRACEDESK     /     CODE REVIEW", "mint"), None),
             label("選擇要檢查的工作區", "headline"),
             label(
-                "選好基準分支，循跡就能比對工作區。\n可貼上 Codex 對話連結，或直接交接檢查。",
+                "選好基準分支，循跡就能比對工作區。\n可手動填寫需求或貼上 Codex 對話連結。",
                 "muted",
                 True,
             ),
@@ -485,11 +485,9 @@ class Main(QMainWindow):
         self.watching = False
         self.baseline = None
         self.remote_check = None
-        self.remote_time = 0
         self.remote_key = None
         self.closing = False
-        self.queue_active = False
-        self.queue_draft = None
+        self.rereview_draft = None
         self.stage = ""
         self.active_mode = ""
         self.live_start = 0
@@ -545,7 +543,10 @@ class Main(QMainWindow):
         self.pending_btn = btn("待核對提交", self.pending_review, "link")
         self.pending_btn.hide()
         self.refresh_btn = btn(
-            "重新整理", lambda: self.watch(force=True), "plain", "重新讀取本機基準與遠端狀態"
+            "重新整理",
+            lambda: self.watch(force=True, query_remote=True),
+            "plain",
+            "重新讀取本機分支與提交。若已啟用遠端查詢，會一併查詢 origin。",
         )
         self.config = btn("設定", self.settings, "plain")
         self.openroot = btn("開啟目錄", self.open_root, "plain", "在檔案總管中開啟工作區")
@@ -573,12 +574,8 @@ class Main(QMainWindow):
         self.tick = QTimer(self)
         self.tick.timeout.connect(self.timer)
         self.tick.start(500)
-        self.watch_timer = QTimer(self)
-        self.watch_timer.timeout.connect(self.watch)
-        self.watch_timer.start(20000)
-        self.queue_timer = QTimer(self)
-        self.queue_timer.timeout.connect(self.receive)
-        self.queue_timer.start(1300)
+        self.dash.prompt.textChanged.connect(self.schedule_memory)
+        self.pages.currentChanged.connect(self.schedule_memory)
         self.shortcuts = [
             QShortcut(QKeySequence(k), self, activated=fn)
             for k, fn in [
@@ -612,7 +609,6 @@ class Main(QMainWindow):
             self.tray.messageClicked.connect(self.restore)
             self.tray.show()
         self.refresh(self.db.pref("selected"), home=self.db.pref("home", False))
-        QTimer.singleShot(0, self.receive)
         if check_login:
             QTimer.singleShot(0, self.login_check)
             self.updates.schedule()
@@ -731,8 +727,7 @@ class Main(QMainWindow):
         p = self.db.project(pid)
         self.projects.setToolTip(p["root"] + "\nCtrl + O  選擇其他資料夾")
         self.baseline = None
-        self.remote_key = None
-        self.remote.clear()
+        self.clear_remote()
         self.compare.reset(p["ref"])
         self.pending_btn.hide()
         d = self.dash
@@ -1000,8 +995,7 @@ class Main(QMainWindow):
                 d.append("已停止整理，保留需求欄內容。", ink=GOLD)
             elif error is not None:
                 d.append(
-                    "整理摘要失敗　"
-                    + error[:420].replace("交接摘要", "需求摘要").replace("交接需求", "需求"),
+                    "整理摘要失敗　" + error[:420],
                     ink=RED,
                 )
                 d.set_state("整理失敗")
@@ -1082,14 +1076,7 @@ class Main(QMainWindow):
         d.usage.setText("本機" if mode == LOCAL else "ChatGPT")
         d.set_state("執行中")
         d.append(
-            f"#{self.rid}  {mode}"
-            + (
-                "  ·  MCP 交接"
-                if self.queue_active
-                else "  ·  重試"
-                if rid and mode not in (RESOLVE, FIX)
-                else ""
-            ),
+            f"#{self.rid}  {mode}" + ("  ·  重試" if rid and mode not in (RESOLVE, FIX) else ""),
             ink=MINT,
         )
         d.flow.show_steps(stages(mode))
@@ -1133,8 +1120,6 @@ class Main(QMainWindow):
             try:
                 d.record.state = "等待選擇檔案"
                 d.record.refresh()
-                if self.queue_active:
-                    self.restore()
                 dialog = IndexDialog(self, paths)
                 if dialog.exec():
                     answer = dialog.selected, dialog.dismissed
@@ -1143,13 +1128,6 @@ class Main(QMainWindow):
                 d.record.refresh()
                 reply.set_result(answer)
             return
-        if kind == "imported" and self.queue_active:
-            text, meta = msg
-            d.record.request = text
-            d.original = text
-            d.imported = meta
-            d.prompt.setPlainText(text)
-            d.update_source()
         if kind == "log":
             ink = (
                 MINT
@@ -1190,8 +1168,6 @@ class Main(QMainWindow):
             d.append(f"已停止，可按「{d.more.text()}」處理未讀區段。", ink=GOLD)
         elif self.active_mode == LEARN and r.get("remaining"):
             d.append(f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。", ink=GOLD)
-        if self.queue_active and r.get("imported"):
-            d.append("已保存交接來源與使用者需求，可在報告查看。", ink=DIM)
         self.restore_draft()
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
@@ -1202,12 +1178,11 @@ class Main(QMainWindow):
             )
 
     def restore_draft(self):
-        if not self.queue_active and not self.queue_draft:
+        if not self.rereview_draft:
             return
-        self.queue_active = False
         d = self.dash
-        text, imported, original = self.queue_draft
-        self.queue_draft = None
+        text, imported, original = self.rereview_draft
+        self.rereview_draft = None
         if text:
             d.imported = imported
             d.original = original
@@ -1290,7 +1265,7 @@ class Main(QMainWindow):
             return
         d = self.dash
         if d.prompt.toPlainText().strip():
-            self.queue_draft = d.prompt.toPlainText(), d.imported, d.original
+            self.rereview_draft = d.prompt.toPlainText(), d.imported, d.original
         d.imported = initial.get("imported")
         d.original = run["request"]
         d.prompt.setPlainText(run["request"])
@@ -1449,6 +1424,7 @@ class Main(QMainWindow):
         if self.pid and self.baseline:
             self.db.set_pref(f"comparison:{self.pid}", self.compare.preference())
             self.dash.update_source()
+            self.schedule_memory()
 
     def reload_target(self, switching):
         self.watch(force=True, preference=self.compare.preference(switching))
@@ -1460,7 +1436,7 @@ class Main(QMainWindow):
         if name and (not self.baseline or name != self.baseline["ref"]):
             self.watch(name, True)
 
-    def watch(self, name=None, force=False, preference=None):
+    def watch(self, name=None, force=False, preference=None, *, query_remote=False):
         if self.busy or not self.pid or self.closing or QApplication.activeModalWidget():
             return
         if self.watching or (
@@ -1526,20 +1502,19 @@ class Main(QMainWindow):
                     )
                 if self.pages.currentIndex() == 1:
                     self.memory.load()
-            if data["oid"] and p["settings"]["remote"] and not self.compare.uncommitted:
-                self.check_remote(p, data, force)
-            else:
-                self.remote_key = None
-                self.remote.clear()
-            if not self.busy and not self.closing:
-                QTimer.singleShot(0, self.receive)
+            remote_key = (pid, data["ref"], data["oid"])
+            allowed = data["oid"] and p["settings"]["remote"] and not self.compare.uncommitted
+            if not allowed or self.remote_key != remote_key:
+                self.clear_remote()
+            if allowed and query_remote:
+                self.check_remote(root, remote_key)
+            self.schedule_memory()
 
         def fail(msg):
             if not release():
                 return
             self.baseline = None
-            self.remote_key = None
-            self.remote.clear()
+            self.clear_remote()
             self.compare.reset(
                 "請選分支", "無法同步  ·  " + msg, target_message="讀取失敗，請重新整理"
             )
@@ -1556,31 +1531,43 @@ class Main(QMainWindow):
 
         Job(self, read, ready, fail)
 
-    def check_remote(self, p, data, force):
-        key = p["id"], data["ref"], data["oid"]
-        if self.remote_key == key and (
-            self.remote_check == key or (not force and time.monotonic() - self.remote_time < 300)
-        ):
+    def clear_remote(self):
+        self.remote_key = self.remote_check = None
+        self.remote.clear()
+        self.remote.setToolTip("")
+
+    def check_remote(self, root, key):
+        if self.remote_check is not None:
             return
-        self.remote_key = self.remote_check = key
+        self.remote_key = key
+        request = self.remote_check = object()
         self.remote.setText("查詢遠端…")
+        self.remote.setToolTip("")
 
         def finish(msg):
-            if self.remote_key == key:
-                self.remote_check = None
-                self.remote_time = time.monotonic()
-                self.remote.setText(msg)
-                self.remote.setToolTip("比較基準分支尖端與 origin，所選提交仍使用已下載的版本。")
+            if self.remote_check is not request:
+                return
+            self.remote_check = None
+            stamp = datetime.datetime.now()
+            self.remote.setText(f"{msg}  ·  {stamp:%H:%M}")
+            self.remote.setToolTip(
+                f"上次查詢 {stamp:%Y-%m-%d %H:%M:%S}。按「重新整理」可再次查詢。\n"
+                "比較基準分支尖端與 origin，所選提交仍使用已下載的版本。"
+            )
 
         Job(
             self,
-            lambda _: remote_status(Path(p["root"]), key[1], key[2]),
+            lambda _: remote_status(root, key[1], key[2]),
             finish,
             lambda _: finish("遠端狀態未知"),
         )
 
-    def receive(self):
-        self.updates.yield_to_handoff()
+    def schedule_memory(self):
+        # Reconsider pending work when the baseline, page or draft changes.
+        if self.pid and self.baseline and not self.dash.prompt.toPlainText().strip():
+            QTimer.singleShot(0, self.start_pending_memory)
+
+    def start_pending_memory(self):
         if (
             self.busy
             or self.closing
@@ -1591,17 +1578,6 @@ class Main(QMainWindow):
             or self.updates.downloading
         ):
             return
-        receipt = self.db.next_handoff()
-        if receipt:
-            if self.pid != receipt["project"]:
-                self.refresh(receipt["project"])
-            self.queue_active = True
-            d = self.dash
-            self.queue_draft = d.prompt.toPlainText(), d.imported, d.original
-            d.prompt.clear()
-            d.note.setText("MCP 交接  ·  讀取需求與快照")
-            self.begin(REVIEW_ONLY, "", receipt["id"])
-            return
         if not self.pid or not self.baseline or not self.baseline["oid"]:
             return
         p = self.db.project(self.pid)
@@ -1610,7 +1586,6 @@ class Main(QMainWindow):
             and self.compare.workspace
             and not self.compare.uncommitted
             and self.compare.base.currentIndex() == 0
-            and not self.compare.paging
             and self.pages.currentIndex() == 0
             and not self.dash.prompt.toPlainText().strip()
             and (record := self.db.branch(self.pid, p["ref"]))
@@ -1662,8 +1637,6 @@ class Main(QMainWindow):
                 self.showMinimized()
             return
         self.closing = True
-        self.watch_timer.stop()
-        self.queue_timer.stop()
         if any(j.thread.isRunning() for j in self.findChildren(Job)):
             event.ignore()
             QTimer.singleShot(250, self.close)

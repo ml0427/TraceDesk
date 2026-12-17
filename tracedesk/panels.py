@@ -56,6 +56,7 @@ from .reports import report
 from .rule_editor import RuleEditor
 from .rule_library import RuleLibrary
 from .scope_report import GROUPS, ScopeReport, recorded_scope
+from .store import needs_manual_import
 from .ui_kit import (
     BLUE,
     DIM,
@@ -432,7 +433,7 @@ class ResultDialog(QDialog):
         tabs.currentChanged.connect(labels)
         self.log_text = log
         actions = put(row(), export, None, copy, btn("關閉", self.reject, "plain"))
-        if not busy:
+        if not busy and not (state in ("失敗", "中斷", "已停止") and needs_manual_import(run)):
             workspace = mode == REVIEW_ONLY and scope.get("kind") == "workspace"
             if workspace and state not in ("排隊中", "執行中"):
                 put(

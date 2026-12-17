@@ -12,6 +12,10 @@ from tracedesk.window import Main
 def test_delete_run_preserves_project_and_shared_data(tmp_path):
     db = Store(tmp_path / "data")
     pid = create_demo(db)
+    # Upgraded installations still have the old receipt table.
+    db.execute(
+        "CREATE TABLE handoffs(token TEXT, run INTEGER PRIMARY KEY REFERENCES runs ON DELETE CASCADE, received INTEGER)"
+    )
     project = db.project(pid)
     vid = project["current"]
     db.remember(vid, [], ["unit"])

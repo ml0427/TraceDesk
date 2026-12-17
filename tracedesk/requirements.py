@@ -12,7 +12,7 @@ MAX_ITEMS = 16
 MAX_TEXT = 300
 MAX_QUOTE = 240
 MAX_TOTAL = 3200
-# The dashboard is an editable brief. Keep the wider MCP contract for existing handoffs.
+# The editable draft is shorter than the structured summary and its supporting quotes.
 DRAFT_ITEMS = 3
 DRAFT_LENGTH = 180
 
@@ -49,26 +49,26 @@ SUMMARY_SCHEMA = dict(
 
 def validate_summary(value):
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_ITEMS:
-        raise Problem(f"請提供 1 至 {MAX_ITEMS} 項交接需求。")
+        raise Problem(f"請提供 1 至 {MAX_ITEMS} 項需求。")
     result = []
     total = 0
     for item in value:
         if not isinstance(item, dict) or set(item) != {"section", "text", "quote"}:
-            raise Problem("交接摘要每項須含 section、text 和 quote。")
+            raise Problem("需求摘要每項須含 section、text 和 quote。")
         if not all(isinstance(v, str) for v in item.values()):
-            raise Problem("交接摘要欄位須為文字。")
+            raise Problem("需求摘要欄位須為文字。")
         if any(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", v) for v in item.values()):
-            raise Problem("交接摘要含無效字元。")
+            raise Problem("需求摘要含無效字元。")
         section, text, quote = item["section"], item["text"].strip(), item["quote"].strip()
         if section not in SECTIONS or not text or (not quote and section != "待確認"):
             raise Problem("請檢查摘要分類及內容，沒有使用者引文的項目請列為待確認。")
         if len(item["text"]) > MAX_TEXT or len(item["quote"]) > MAX_QUOTE:
             raise Problem(f"每項說明最多 {MAX_TEXT} 字，使用者引文最多 {MAX_QUOTE} 字。")
         if any(sensitive_text(v) for v in (text, quote)):
-            raise Problem("交接摘要或引文含疑似機密，請移除後再交接。")
+            raise Problem("需求摘要或引文含疑似機密，請移除後再試。")
         total += len(text) + len(quote)
         if total > MAX_TOTAL:
-            raise Problem(f"交接摘要及引文合計不得超過 {MAX_TOTAL} 字。")
+            raise Problem(f"需求摘要及引文合計不得超過 {MAX_TOTAL} 字。")
         result.append(dict(section=section, text=text, quote=quote))
     return result
 
@@ -152,7 +152,7 @@ def compose_summary(source, summary, *, manual=False):
         lines.extend(["", "找不到引文時仍待確認。短答只能核對原句，無法單憑短答證明方案內容。"])
     text = "\n".join(lines)
     if len(text) > MAX_IMPORT:
-        raise Problem("摘要加上核對原文過長，請縮短摘要後重新交接。")
+        raise Problem("摘要加上核對原文過長，請縮短摘要後重試。")
     # Keep room for later corrections without displacing any referenced requirement.
     recent = []
     room = min(900, MAX_IMPORT - len(text) - 36)
@@ -177,7 +177,7 @@ def compose_summary(source, summary, *, manual=False):
         used.add(key)
         room -= len(line) + 1
     if not used:
-        raise Problem("找不到可核對的使用者原文，請先補充需求再交接。")
+        raise Problem("找不到可核對的使用者原文，請先補充需求再試。")
     if recent:
         text += "\n\n近期使用者原文（核對更正用）\n" + "\n".join(reversed(recent))
     evidence = [m for m in reversed(messages) if m["id"] in used]

@@ -6,7 +6,6 @@ from tracedesk.baseline import FIXED
 from tracedesk.brief import business_report
 from tracedesk.engine import LOCAL, REVIEW_ONLY, Pipeline
 from tracedesk.files import capture
-from tracedesk.handoff import enqueue
 from tracedesk.reports import report
 from tracedesk.scope_report import counts_text, recorded_scope
 from tracedesk.store import Store
@@ -15,14 +14,6 @@ from tracedesk.store import Store
 class Reviewer:
     def __init__(self):
         self.prompts = []
-
-    def messages(self, tid, cutoff):
-        return dict(
-            thread=tid,
-            messages=[dict(id="1", turn="t", stamp=cutoff - 1, text="檢查變更")],
-            omitted=0,
-            more=False,
-        )
 
     def ask(self, prompt, *args):
         self.prompts.append(prompt)
@@ -120,18 +111,11 @@ def test_no_diffs_and_inventory_do_not_imply_ai_review(project, mode, state):
     assert scope["unindexed"] == ["later.py"]
 
 
-def test_partial_mcp_selection_keeps_remaining_paths_at_handoff(project):
+def test_partial_selection_freezes_remaining_paths_at_review(project):
     db, pid, root = project
     (root / "selected.py").write_bytes(b"confirmed")
     (root / "skip.py").write_bytes(b"unapproved_skip")
-    params = dict(
-        name="tracedesk_handoff",
-        arguments={"workspace": str(root)},
-        _meta={"threadId": "12345678-1234-4567-8042-123456789abc"},
-    )
-    enqueue(db, params, wake=lambda _: None)
-    rid = db.next_handoff()["id"]
-    (root / "after.py").write_bytes(b"unapproved_after_handoff")
+    rid = db.new_run(pid, REVIEW_ONLY, "檢查變更")
 
     def choose(paths):
         assert paths == {"selected.py", "later.py", "skip.py"}
@@ -140,7 +124,10 @@ def test_partial_mcp_selection_keeps_remaining_paths_at_handoff(project):
     reviewer = Reviewer()
     pipeline = Pipeline(db, rid, client=reviewer, choose=choose)
     assert pipeline.execute() == "待結案", db.run(rid)
-    assert all("confirmed" in p and "unapproved_" not in p for p in reviewer.prompts)
+    (root / "after.py").write_bytes(b"unapproved_after_review")
+    assert reviewer.prompts and all(
+        "confirmed" in p and "unapproved_" not in p for p in reviewer.prompts
+    )
     expected = (
         "檔案索引 4  ·  有變更 1  ·  送審差異 1  ·  記住並略過 0  ·  排除清單 1"
         "  ·  尚未納入 1  ·  不再詢問 2"

@@ -18,7 +18,6 @@ DEFAULTS = dict(
     effort="medium",
     auto_memory=True,
     remote=True,
-    handoff=True,
     batch=6,
     timeout=600,
     rules="",
@@ -33,6 +32,14 @@ def now():
 
 def dump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def needs_manual_import(run):
+    """Old receipts without a request can no longer fetch their source automatically."""
+    r = run["result"]
+    return bool(
+        r.get("handoff") and not (r.get("imported") or run.get("request") or r.get("pending"))
+    )
 
 
 def app_dir() -> Path:
@@ -75,10 +82,6 @@ CREATE TABLE IF NOT EXISTS branches(
  project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE, ref TEXT NOT NULL,
  tip INTEGER NOT NULL REFERENCES versions, anchor INTEGER NOT NULL REFERENCES versions,
  learn INTEGER NOT NULL DEFAULT 0, stamp TEXT NOT NULL, PRIMARY KEY(project,ref));
-CREATE TABLE IF NOT EXISTS handoffs(
- token TEXT NOT NULL, run INTEGER PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
- received INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS handoff_key ON handoffs(token,received);
 CREATE TABLE IF NOT EXISTS waivers(
  project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE,
  branch TEXT NOT NULL, path TEXT NOT NULL, before_hash TEXT NOT NULL,
@@ -96,6 +99,12 @@ class Store:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            # Preserve old receipts and snapshots, but never run queued reviews on startup.
+            db.execute(
+                """UPDATE runs SET state='已停止', updated=?, result=json_set(result,'$.error',?)
+                   WHERE state='排隊中' AND json_type(result,'$.handoff')='object'""",
+                (now(), "舊版交接已停止。請在工作台貼上 Codex 對話連結後重新審查。"),
+            )
             # Upgrade from the visible baseline only. Historical worktrees may
             # contain local files the user has never agreed to index.
             db.execute("""UPDATE projects SET settings=json_set(settings,'$.file_index',
@@ -239,6 +248,7 @@ class Store:
     def project(self, pid):
         row = self.one("SELECT * FROM projects WHERE id=?", pid)
         saved = json.loads(row["settings"])
+        saved.pop("handoff", None)
         if "file_index" not in saved:
             saved["file_index"] = sorted(self.manifest(row["current"])["files"])
         row["settings"] = DEFAULTS | saved
@@ -463,7 +473,7 @@ class Store:
             if row["state"] in ("執行中", "排隊中"):
                 raise Problem("執行中或排隊中的任務無法刪除。")
             db.execute("DELETE FROM revisions WHERE project=? AND run=?", (pid, rid))
-            # Events, cached responses and MCP receipts reference runs with ON DELETE CASCADE.
+            # Events, cached responses and legacy receipts reference runs with ON DELETE CASCADE.
             db.execute("DELETE FROM runs WHERE project=? AND id=?", (pid, rid))
 
     def update(self, rid, **kwargs):
@@ -671,47 +681,3 @@ class Store:
                 (pid, row["target"], rid, row["request"] or "審查變更", now()),
             )
             db.execute("UPDATE runs SET state='已結案',updated=? WHERE id=?", (now(), rid))
-
-    def enqueue(self, project, base, work, result, token, timestamp):
-        """Persist both endpoints and the receipt atomically before returning to the caller."""
-        pid = project["id"]
-        with self.connection(True) as db:
-            frozen = self._run_input(db, pid, "審查變更", result)
-            if "shared_rules" in frozen:
-                token = digest(dump([token, frozen["shared_rules"]]))
-            previous = db.execute(
-                """SELECT h.run FROM handoffs h JOIN runs r ON r.id=h.run
-                   WHERE h.token=? AND (h.received>=? OR r.state IN ('排隊中','執行中'))
-                   AND r.state NOT IN ('已停止','失敗','已捨棄','中斷') ORDER BY h.run DESC LIMIT 1""",
-                (token, timestamp - 60),
-            ).fetchone()
-            if previous:
-                return previous[0], False
-            row = db.execute(
-                "SELECT ref,settings,patterns FROM projects WHERE id=?", (pid,)
-            ).fetchone()
-            if (
-                not row
-                or row["ref"] != project["ref"]
-                or row["patterns"] != project["patterns"]
-                or json.loads(row["settings"]).get("file_index")
-                != project["settings"]["file_index"]
-                or not json.loads(row["settings"]).get("handoff", True)
-            ):
-                raise Problem("專案設定已變更，請重新交接。")
-            parent = self._save(db, pid, base)
-            target = self._save(db, pid, work)
-            rid = db.execute(
-                """INSERT INTO runs(project,mode,request,state,parent,source,target,result,created,updated)
-                   VALUES(?, '審查變更', '', '排隊中', ?, ?, ?, ?, ?, ?)""",
-                (pid, parent, target, target, dump(frozen), now(), now()),
-            ).lastrowid
-            db.execute("INSERT INTO handoffs VALUES(?,?,?)", (token, rid, timestamp))
-        return rid, True
-
-    def next_handoff(self):
-        rows = self.all(
-            """SELECT r.id,r.project FROM runs r JOIN handoffs h ON h.run=r.id
-               WHERE r.state='排隊中' ORDER BY r.id LIMIT 1"""
-        )
-        return rows[0] if rows else None

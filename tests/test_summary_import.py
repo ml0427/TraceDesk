@@ -1,11 +1,10 @@
-"""Exercise real MCP receipts, source selection, persistence and prompts with synthetic data."""
+"""Exercise source selection, imported review history and prompts with synthetic data."""
 
 import pytest
 
 from tracedesk.bridge import Codex
-from tracedesk.engine import REVIEW_ONLY, Pipeline
+from tracedesk.engine import REVIEW_ONLY, Pipeline, accept
 from tracedesk.files import Problem, capture
-from tracedesk.handoff import reply
 from tracedesk.reports import report
 from tracedesk.requirements import (
     MAX_ITEMS,
@@ -18,7 +17,7 @@ from tracedesk.requirements import (
 )
 from tracedesk.rereview import prepare
 from tracedesk.store import Store
-from tracedesk.threads import MAX_IMPORT
+from tracedesk.threads import MAX_IMPORT, compose, read_turns, thread_id
 
 THREAD = "87654321-1234-4567-8042-123456789abc"
 
@@ -27,7 +26,7 @@ def entry(section="原始需求", text="新增清單匯出", quote="請幫我匯
     return dict(section=section, text=text, quote=quote)
 
 
-def test_handoff_requests_a_short_direction_but_keeps_the_legacy_contract():
+def test_summary_requests_a_short_direction_but_keeps_the_legacy_contract():
     assert (
         "一到三句" in SUMMARY_SCHEMA["description"] and "修改方向" in SUMMARY_SCHEMA["description"]
     )
@@ -89,17 +88,41 @@ def project(tmp_path):
     return db, pid, root
 
 
-def receive(project, summary):
-    db, _, root = project
-    params = dict(
-        name="tracedesk_handoff",
-        arguments=dict(workspace=str(root), summary=summary),
-        _meta=dict(threadId=THREAD),
-    )
-    req = dict(method="tools/call", jsonrpc="2.0", id=1, params=params)
-    receipt = reply(req, lambda: db, lambda _: None)["result"]
-    assert not receipt["isError"], receipt
-    return db.next_handoff()["id"]
+def imported_review(project, summary, client, cutoff=100):
+    """Simulate an already imported review without any external transport."""
+    db, pid, _ = project
+    source = client.messages(THREAD, cutoff, quotes=[i["quote"] for i in summary])
+    text, meta = compose_summary(source, validate_summary(summary))
+    return db.new_run(pid, REVIEW_ONLY, text, {"imported": meta})
+
+
+def test_legacy_queue_is_stopped_without_reading_a_thread_or_losing_history(project):
+    db, pid, root = project
+    assert not db.all("SELECT name FROM sqlite_master WHERE name='handoffs'")
+    assert "handoff" not in db.project(pid)["settings"]
+    old = dict(thread=THREAD, cutoff=5, stamp="2025-01-01", summary=[entry()])
+    rid = db.new_run(pid, REVIEW_ONLY, "", dict(handoff=old))
+    target = db.save(pid, capture(root))
+    db.update(rid, state="排隊中", source=target, target=target)
+    other = db.new_run(pid, REVIEW_ONLY, "keep")
+    db.update(other, state="完成")
+    before = db.run(other)
+    db = Store(db.folder)
+    run = db.run(rid)
+    assert run["state"] == "已停止" and "貼上 Codex 對話連結" in run["result"]["error"]
+    assert run["result"]["handoff"] == old and run["target"] == target
+    assert db.run(other) == before
+    assert Store(db.folder).run(rid) == run
+    assert "尚未核對使用者原文" in report(db, rid)
+    from tracedesk.brief import headline
+
+    assert "貼上 Codex 對話連結" in headline(run, {})
+    client = LocalClient([turn(1, "不要自動取用此資料")])
+    assert Pipeline(db, rid, client=client).execute() == "已停止"
+    assert not client.pages and not client.prompts and not db.run(rid)["request"]
+    db.configure(pid, {}, patterns="*.log")
+    db.delete_run(pid, rid)
+    assert db.run(other) == before
 
 
 def test_summary_keeps_original_request_and_late_corrections_without_changing_index(project):
@@ -112,9 +135,6 @@ def test_summary_keeps_original_request_and_late_corrections_without_changing_in
         entry("排除範圍", "略過 export.py 的所有差異", "這次不交付 export.py"),
         entry("已取消", "移除寄信", "先把寄信拿掉"),
     ]
-    rid = receive(project, summary)
-    db = Store(db.folder)
-    assert db.run(rid)["result"]["handoff"]["summary"] == summary
     turns = [
         turn(1, "請幫我匯出清單，舊版也要能用。"),
         turn(2, "第一種是文字，第二種是試算表。", kind="agentMessage"),
@@ -125,6 +145,8 @@ def test_summary_keeps_original_request_and_late_corrections_without_changing_in
         turn(80, "更正，改成只匯出勾選項目。"),
     ]
     client = LocalClient(turns)
+    rid = imported_review(project, summary, client)
+    db = Store(db.folder)
     pipe = Pipeline(db, rid, client=client, choose=lambda _: (set(), set()))
     assert pipe.execute() == "待結案", db.run(rid)["result"].get("error")
     run = db.run(rid)
@@ -165,8 +187,7 @@ def test_negation_unmatched_quotes_and_cutoff_are_visible_in_report(project):
         entry("已取消", "取消舊欄位", "交接之後才提出的更正"),
         entry("待確認", "是否要保留備份", ""),
     ]
-    rid = receive(project, summary)
-    cutoff = db.run(rid)["result"]["handoff"]["cutoff"]
+    cutoff = 100
     client = LocalClient(
         [
             turn(1, "請幫我匯出清單"),
@@ -176,6 +197,7 @@ def test_negation_unmatched_quotes_and_cutoff_are_visible_in_report(project):
             turn(5, "交接之後才提出的更正", stamp=cutoff + 1),
         ]
     )
+    rid = imported_review(project, summary, client, cutoff)
     assert Pipeline(db, rid, client=client).execute() == "待結案"
     meta = db.run(rid)["result"]["imported"]
     assert meta["summary"]["missing"] == [3, 4, 5, 6, 7] and not meta["summary"]["short"]
@@ -188,10 +210,10 @@ def test_negation_unmatched_quotes_and_cutoff_are_visible_in_report(project):
 
 def test_recent_quote_does_not_hide_later_correction_in_same_message(project):
     db, _, _ = project
-    rid = receive(project, [entry()])
     correction = "更正，只有管理者能匯出。"
     original = "請幫我匯出清單。" + "中間是欄位和格式討論。" * 10 + correction
     client = LocalClient([turn(1, original)])
+    rid = imported_review(project, [entry()], client)
     assert Pipeline(db, rid, client=client).execute() == "待結案"
     assert correction in db.run(rid)["request"]
     assert all(correction in p for p in client.prompts)
@@ -199,9 +221,9 @@ def test_recent_quote_does_not_hide_later_correction_in_same_message(project):
 
 def test_long_recent_message_still_supplies_evidence_if_no_quote_matches(project):
     db, _, _ = project
-    rid = receive(project, [entry(quote="這段引文不存在")])
     correction = "更正，只允許匯出已勾選的資料。"
     client = LocalClient([turn(1, "背景說明" * 450 + correction)])
+    rid = imported_review(project, [entry(quote="這段引文不存在")], client)
     assert Pipeline(db, rid, client=client).execute() == "待結案"
     run = db.run(rid)
     meta = run["result"]["imported"]
@@ -213,12 +235,16 @@ def test_long_recent_message_still_supplies_evidence_if_no_quote_matches(project
 
 def test_retry_requires_user_source_and_rereview_keeps_verified_request(project):
     db, pid, root = project
-    rid = receive(project, [entry()])
     unavailable = LocalClient([])
-    assert Pipeline(db, rid, client=unavailable).execute() == "失敗"
-    assert not unavailable.prompts and not db.run(rid)["request"]
-    assert "尚未核對使用者原文" in report(db, rid)
+    with pytest.raises(Problem):
+        imported_review(project, [entry()], unavailable)
+    assert not unavailable.prompts and not db.runs(pid)
     client = LocalClient([turn(1, "請幫我匯出清單，保留格式。")])
+    rid = imported_review(project, [entry()], client)
+    # A legacy run which already saved its verified source can be retried offline.
+    result = db.run(rid)["result"]
+    result["handoff"] = dict(thread=THREAD, cutoff=100, stamp="2025-01-01")
+    db.update(rid, result=result)
 
     def failed_review(*args):
         raise Problem("模擬審查中斷")
@@ -279,3 +305,120 @@ def test_maximum_summary_keeps_all_citations_ahead_of_optional_context():
 def test_reject_unsafe_or_unbounded_summary(bad):
     with pytest.raises(Problem):
         validate_summary(bad)
+
+
+def message(n, text, stamp=None):
+    return dict(
+        type="userMessage",
+        id=str(n),
+        content=[dict(type="text", text=text)],
+        startedAtMs=(stamp or n) * 1000,
+    )
+
+
+def source(tid, cutoff):
+    def rpc(method, args):
+        assert args["threadId"] == tid
+        if method == "thread/read":
+            assert not args["includeTurns"]
+            return {"thread": {"id": tid, "preview": "不應匯入的摘要", "turns": []}}
+        assert method == "thread/turns/list" and args["itemsView"] == "summary"
+        assert args["sortDirection"] == "desc"
+        if args["cursor"] is None:
+            return {
+                "data": [
+                    dict(
+                        id="b",
+                        startedAt=10,
+                        items=[
+                            message(9, "後來的修正"),
+                            dict(
+                                type="agentMessage",
+                                content=[dict(type="text", text="開發者宣稱已完成")],
+                            ),
+                            message(10, "x" * 6600),
+                            message(11, "password=" + "x" * 24),
+                            message(12, "截止後的要求", 100),
+                        ],
+                    )
+                ],
+                "nextCursor": "older",
+            }
+        return {
+            "data": [
+                dict(id="a", startedAt=2, items=[message(1, "原本的需求"), message(2, "第二點")])
+            ]
+        }
+
+    return read_turns(rpc, tid, cutoff)
+
+
+def test_read_user_only_bounds_and_cutoff():
+    data = source(THREAD, 20)
+    text, meta = compose(data)
+    assert meta["ids"] == ["1", "2", "9"] and meta["partial"]
+    assert meta["turns"] == ["a", "b"]
+    assert all(t not in text for t in ("開發者", "摘要", "password", "截止後", "xxxx"))
+    assert text.index("原本") < text.index("後來")
+    assert "原本" not in compose(data, {"2"})[0]
+    with pytest.raises(Problem):
+        compose(data, set())
+
+
+def test_scope_and_explicit_custom_selection():
+    src = dict(
+        thread=THREAD,
+        messages=[
+            dict(text=f"需求 {i}", stamp=i, id=str(i), turn=str(i)) for i in range(20, 0, -1)
+        ],
+        more=False,
+        omitted=0,
+    )
+    _, meta = compose(src)
+    assert meta["ids"] == [str(i) for i in range(13, 21)]
+    assert compose(src, {"1", "20"})[1]["ids"] == ["1", "20"]
+    for m in src["messages"]:
+        m["text"] = "abc" * 1000
+    assert len(compose(src)[1]["ids"]) == 1
+    with pytest.raises(Problem):
+        compose(src, {"2", "4"})
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "",
+        None,
+        123,
+        "codex://threads/not-an-id",
+        "https://host/" + THREAD,
+        THREAD + "?extra=1",
+        "../" + THREAD,
+    ],
+)
+def test_only_local_thread_links(invalid):
+    with pytest.raises(Problem):
+        thread_id(invalid)
+    assert thread_id("codex://threads/" + THREAD + "/") == THREAD
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_legacy_approval_keeps_history_without_messaging_origin(project, legacy):
+    db, pid, _ = project
+    text, meta = compose(source(THREAD, 20))
+    initial = dict(imported=meta, notify_import=True)
+    if legacy:
+        initial.update(
+            handoff=dict(thread=THREAD, stamp="2025-01-01", notify=True),
+            delivery_code="waiting",
+            delivery="未能確認送達",
+        )
+    rid = db.new_run(pid, REVIEW_ONLY, text, initial)
+    client = LocalClient([])
+    assert Pipeline(db, rid, client=client).execute() == "待結案"
+    accept(db, rid)
+    assert not client.pages and len(client.prompts) == 2
+    assert db.run(rid)["state"] == "已結案"
+    assert THREAD in report(db, rid)
+    assert ("未能確認送達" in report(db, rid)) == legacy
+    assert not any("靜默回報" in e["message"] for e in db.events(rid))

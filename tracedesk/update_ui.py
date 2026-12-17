@@ -82,7 +82,6 @@ class UpdateController(QObject):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
-        self.reminding = False
         self.checking = False
         self.downloading = False
         self.available = None
@@ -101,7 +100,6 @@ class UpdateController(QObject):
             self.check()
 
     def manual(self):
-        self.reminding = False
         self.delay.stop()
         self.check()
         self.show_dialog()
@@ -148,22 +146,10 @@ class UpdateController(QObject):
             or not w.isVisible()
             or w.isMinimized()
             or QApplication.activeModalWidget()
-            or w.db.next_handoff()
         ):
             self.delay.start(3000)
             return
-        self.reminding = True
         self.show_dialog()
-
-    def yield_to_handoff(self):
-        if (
-            self.reminding
-            and not self.downloading
-            and QApplication.activeModalWidget() is self.dialog
-            and self.owner.db.next_handoff()
-        ):
-            self.dialog.reject()
-            self.delay.start(3000)
 
     def failed(self, message):
         self.checking = self.downloading = False
@@ -174,7 +160,7 @@ class UpdateController(QObject):
         w = self.owner
         if not self.available or self.downloading or w.closing:
             return
-        if w.busy or w.watching or w.db.next_handoff():
+        if w.busy or w.watching:
             self.failed("請先完成目前的審查或同步，稍後再按更新。")
             return
         if (
@@ -211,7 +197,7 @@ class UpdateController(QObject):
     def ready(self, temp):
         w = self.owner
         try:
-            if w.closing or w.busy or w.db.next_handoff():
+            if w.closing or w.busy:
                 temp.unlink(missing_ok=True)
                 self.failed("有待處理的任務，請在審查完成後再更新。")
                 return

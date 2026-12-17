@@ -10,18 +10,13 @@ from pathlib import Path
 
 
 def main():
-    if "--mcp" in sys.argv:
-        from tracedesk.handoff import serve
-
-        return serve()
-    if "--receive" in sys.argv:
-        for flag, key in [("--data-dir", "TRACEDESK_HOME"), ("--codex-home", "CODEX_HOME")]:
-            if flag in sys.argv:
-                index = sys.argv.index(flag)
-                if index + 1 >= len(sys.argv) or not Path(sys.argv[index + 1]).is_absolute():
-                    return 2
-                os.environ[key] = sys.argv[index + 1]
-                del sys.argv[index : index + 2]
+    # A retired launcher must never open a desktop window or access project data.
+    if "--mcp" in sys.argv or "--receive" in sys.argv:
+        return 2
+    test = "--self-test" in sys.argv
+    offline = "--offline" in sys.argv
+    if (test and not os.getenv("TRACEDESK_HOME")) or (offline and not test):
+        return 2
     from PySide6.QtCore import QLockFile, Qt, QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -35,21 +30,16 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("TraceDesk.Desktop.1")
     app = QApplication(sys.argv)
     theme(app)
-    test = "--self-test" in sys.argv
-    if test and not os.getenv("TRACEDESK_HOME"):
-        return 2
     home = app_dir()
     home.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(home / "app.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
-        if "--receive" in sys.argv:
-            return 0
         info(None, "這個資料目錄已在使用。請查看工作列或系統匣的循跡視窗。")
         return 1
 
     def error(tp, exc, tb):
-        if "--self-test" in sys.argv:
+        if test:
             import traceback
 
             (home / "self-test-error.txt").write_text(
@@ -71,6 +61,7 @@ def main():
             win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         win.show()
         if test:
+            from tracedesk import IS_RELEASE, VERSION
             from tracedesk.bridge import Codex
             from tracedesk.engine import LOCAL, Pipeline
             from tracedesk.files import git
@@ -78,7 +69,7 @@ def main():
 
             def smoke():
                 assert not win.grab().isNull() and win.dash.go.text() == "開始審查"
-                result = {"start": "OK"}
+                result = {"start": "OK", "version": VERSION, "release": IS_RELEASE}
                 pid = create_demo(win.db)
                 win.refresh(pid)
                 rid = win.db.new_run(pid, LOCAL, "")
@@ -94,7 +85,8 @@ def main():
                     win.pid == pid and win.dash.isVisible() and win.db.run(rid)["state"] == "完成"
                 )
                 result["home"] = "返回與重開成功"
-                result["login"] = Codex().status()
+                if not offline:
+                    result["login"] = Codex().status()
                 result["git"] = git(Path(tmp.name), "--version").decode().strip()
                 if hasattr(sys, "_MEIPASS"):
                     assert (Path(sys._MEIPASS) / "README.md").is_file()

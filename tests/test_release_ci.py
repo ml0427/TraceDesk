@@ -186,25 +186,34 @@ def test_bad_public_download_fails_after_retry(sandbox):
     assert sandbox.fetched.count(ci.updates.LATEST) > 1 and len(sandbox.patches) == 1
 
 
-def test_manual_smoke_only_runs_an_isolated_mcp(sandbox, monkeypatch):
+@pytest.mark.parametrize("flag", ["--mcp", "--receive"])
+def test_retired_launchers_exit_without_starting_the_app(flag, monkeypatch, tmp_path):
+    import app
+
+    home = tmp_path / "retired"
+    monkeypatch.setattr(app.sys, "argv", ["TraceDesk.exe", flag, "--data-dir", str(home)])
+    monkeypatch.setenv("TRACEDESK_HOME", str(home))
+    assert app.main() == 2
+    assert not home.exists()
+
+
+@pytest.mark.parametrize(
+    "override", [{}, {"version": "0.0.1"}, {"release": False}, {"snapshot": "失敗"}]
+)
+def test_manual_smoke_runs_an_isolated_offline_comparison(sandbox, monkeypatch, override):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
 
-    def run(cmd, *, cwd, env, input, **kwargs):
-        assert cmd == [str((ci.DIST / "TraceDesk.exe").resolve()), "--mcp"]
+    def run(cmd, *, cwd, env, check, **kwargs):
+        assert cmd == [str((ci.DIST / "TraceDesk.exe").resolve()), "--self-test", "--offline"]
         assert env["CODEX_HOME"] == env["TRACEDESK_HOME"] == cwd
-        assert [json.loads(row)["method"] for row in input.splitlines()] == [
-            "initialize",
-            "tools/list",
-            "ping",
-        ]
-        tool = dict(name="tracedesk_handoff", inputSchema=dict(required=["summary"]))
-        responses = [dict(serverInfo=dict(version=ci.VERSION)), dict(tools=[tool]), {}]
-        return SimpleNamespace(
-            stdout=b"\n".join(
-                json.dumps(dict(id=i, result=r)).encode() for i, r in enumerate(responses)
-            )
-        )
+        assert check and env["QT_QPA_PLATFORM"] == "offscreen"
+        result = dict(version=ci.VERSION, release=True, start="OK", snapshot="完成")
+        (Path(cwd) / "self-test.txt").write_text(json.dumps(result | override), encoding="utf8")
 
     monkeypatch.setattr(ci.subprocess, "run", run, raising=False)
-    ci.smoke()
+    if override:
+        with pytest.raises(ValueError, match="Packaged"):
+            ci.smoke()
+    else:
+        ci.smoke()
     assert not sandbox.created and not sandbox.patches and not sandbox.fetched

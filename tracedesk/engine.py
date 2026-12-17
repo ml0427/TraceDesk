@@ -55,13 +55,11 @@ from .knowledge import (
 )
 from .reference_check import check_references
 from .references import ReferenceSearch, batch_references
-from .requirements import compose_summary
 from .rereview import context as previous_questions
 from .rule_context import format_shared_rules
 from .single_review import check_selected, item_paths
 from .single_review import finish as finish_single
-from .store import Store, dump
-from .threads import compose
+from .store import Store, dump, needs_manual_import
 from .waivers import matching, review_view, validate_rule
 
 LEARN = "建立記憶"
@@ -93,7 +91,7 @@ def check_request(request):
 
 
 def legacy_policy(settings):
-    # Reconstruct old hashes solely to validate existing reviews and handoffs.
+    # Reconstruct old hashes solely to validate existing reviews.
     return dict(
         rules=settings["rules"],
         pins=settings["pins"],
@@ -407,45 +405,23 @@ class Pipeline:
         self.r["card_count"] = len(cards)
         return len(cards)
 
-    def handoff_changed(self):
-        pending = set(self.r["scope"].get("pending_files", []))
-        if pending.intersection(index_paths(self.p)):
-            message = "等待審查時，部分新增檔案已由其他操作納入索引。"
-        else:
-            message = "交接後，審查範圍、規範或鎖定原文已有變動。"
-        self.r["handoff_problem"] = (
-            message + "為保留交接當時的版本，這筆任務已停止。請回原對話重新交接。"
-        )
-        raise Problem(self.r["handoff_problem"])
-
     def confirm_files(self):
         """Only an interactive choice may extend a project index."""
-        if self.choose is None:
+        if self.choose is None or self.run["target"] or self.r.get("incremental"):
             return
-        scope = self.r.get("scope", {})
-        handoff = self.r.get("handoff")
-        if handoff:
-            paths = set(scope.get("pending_files", []))
-            if not paths or self.r.get("index_confirmed"):
-                return
-            if not policy_matches(self.r, self.opts):
-                self.handoff_changed()
-        elif self.run["target"] or self.r.get("incremental"):
-            return
-        else:
-            interval = self.r.get("interval")
-            if self.mode != LEARN and (choice := self.r.get("workspace_selection")):
-                if choice.get("uncommitted"):
-                    verify_uncommitted(project_root(self.p), choice)
-                # Include paths that only existed at the explicitly selected baseline.
-                interval = [choice["base"], ""]
-            paths = candidates(
-                self.db,
-                self.p,
-                interval,
-                self.control.check,
-                memory=self.mode == LEARN,
-            )
+        interval = self.r.get("interval")
+        if self.mode != LEARN and (choice := self.r.get("workspace_selection")):
+            if choice.get("uncommitted"):
+                verify_uncommitted(project_root(self.p), choice)
+            # Include paths that only existed at the explicitly selected baseline.
+            interval = [choice["base"], ""]
+        paths = candidates(
+            self.db,
+            self.p,
+            interval,
+            self.control.check,
+            memory=self.mode == LEARN,
+        )
         self.discovered.update(paths)
         paths -= set(self.opts.get("index_dismissed", []))
         if not paths:
@@ -465,28 +441,6 @@ class Pipeline:
             self.p = self.db.project(self.pid)
             self.opts = self.p["settings"]
         self.log(f"新增檔案 {len(paths)} 個，納入 {len(selected)} 個，其餘未讀取。")
-        if handoff and selected:
-            self.discovered.update(scope.get("dismissed_files", []))
-            # New bytes can only be frozen after confirmation. Never substitute
-            # a newer copy of a file that was already frozen at handoff.
-            base, work, fresh = freeze_workspace(self.db, self.p, self.control.check)
-            for key in ("base", "head", "tip", "branch"):
-                if fresh[key] != scope[key]:
-                    raise Problem("確認新增檔案期間分支已變動，請重新交接。")
-            for snap, vid in ((base, self.run["parent"]), (work, self.run["target"])):
-                prior = self.db.manifest(vid)
-                if {n: digest(t) for n, t in snap.files.items() if n not in selected} != prior[
-                    "files"
-                ]:
-                    raise Problem("交接時的檔案已變動，請重新交接。")
-            parent = self.db.save(self.pid, base)
-            target = self.db.save(self.pid, work)
-            self.r["scope"] = fresh
-            self.r["policy"] = relevant_settings(self.opts)
-            self.persist(parent=parent, source=target, target=target)
-            self.run = self.db.run(self.id)
-        self.r["index_confirmed"] = True
-        self.persist()
 
     def freeze_file_scope(self, old, source):
         # Avoid rewriting the entire manifest with every pipeline event.
@@ -506,7 +460,7 @@ class Pipeline:
         self.log(f"未納入索引 {len(outside - dismissed)} 個，不再詢問 {len(dismissed)} 個。")
 
     def endpoints(self):
-        # Once captured, retries, adjudications and MCP jobs all reuse the same pair.
+        # Reuse frozen snapshots for retries, including previously imported reviews.
         scope = self.r.get("scope")
         if scope and self.run["target"]:
             if not self.r.get("handoff") and scope["kind"] != "range" and self.mode != LEARN:
@@ -619,10 +573,7 @@ class Pipeline:
         return paths, scope
 
     def go(self):
-        if (
-            self.run["state"] not in ("執行中", "已停止", "中斷", "失敗", "排隊中")
-            or self.mode not in MODES
-        ):
+        if self.run["state"] not in ("執行中", "已停止", "中斷", "失敗") or self.mode not in MODES:
             raise Problem("此任務不適用重試。")
         check_request(self.request)
         check_request(self.opts["rules"])
@@ -634,6 +585,8 @@ class Pipeline:
             if pending["action"] == FIX:
                 return check_selected(self)
             return self.resolve()
+        if needs_manual_import(self.run):
+            raise Stopped("舊版交接未匯入需求，請在工作台貼上 Codex 對話連結後重新審查。")
         snapshot = Activity(
             self,
             "讀取快照",
@@ -656,8 +609,6 @@ class Pipeline:
             return "完成"
         source = self.db.snapshot(target)
         if not policy_matches(self.r, self.opts):
-            if self.r.get("handoff"):
-                self.handoff_changed()
             raise Problem("審查設定已變更，請重新審查。")
         changed = old.delta(source)
         self.emit(
@@ -719,38 +670,6 @@ class Pipeline:
                 return "已略過"
         review_old = review_view(old, ignored)
         review_source = review_view(source, ignored)
-        handoff = self.r.get("handoff")
-        if handoff and not self.r.get("imported"):
-            if not self.opts["handoff"]:
-                raise Problem("已關閉此專案的 MCP 交接。")
-            self.log("讀取交接時間以前的使用者需求")
-            handoff_check = Activity(
-                self,
-                "核對交接",
-                "哪些需求有使用者原文可核對？",
-                focus="只採用交接前的使用者訊息。",
-            )
-            if not self.client:
-                self.client = Codex()
-            if summary := handoff.get("summary"):
-                source_text = self.client.messages(
-                    handoff["thread"], handoff["cutoff"], quotes=[i["quote"] for i in summary]
-                )
-                self.control.check()
-                self.request, meta = compose_summary(source_text, summary)
-            else:
-                source_text = self.client.messages(handoff["thread"], handoff["cutoff"])
-                self.request, meta = compose(source_text)
-            check_request(self.request)
-            self.r["imported"] = meta
-            self.persist(request=self.request)
-            self.emit("imported", (self.request, meta))
-            if provenance := meta.get("summary"):
-                message = f"已收到 {provenance['total']} 項需求摘要，{len(provenance['missing'])} 項缺少原文，{len(provenance['short'])} 項只找到短答。"
-            else:
-                message = f"舊版交接，取用 {len(meta['ids'])} 則使用者訊息，未匯入 AI 回覆。"
-            self.log(message)
-            handoff_check.finish("完成", message)
         cards = [c for c in self.db.cards(vid) if c["path"] in review_old.files]
         guide_files = {
             n

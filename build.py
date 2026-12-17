@@ -85,26 +85,20 @@ def main():
     metadata = build / BUNDLE_MARKER
     metadata.write_text(json.dumps(marker), encoding="utf8")
     csc = win / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    helpers = []
-    for name, source, description in [
-        ("MCP", "Mcp", "TraceDesk 與 Codex 的 MCP 交接程式"),
-        ("Updater", "Updater", "TraceDesk 更新程式"),
-    ]:
-        binary = build / f"{PRODUCT}-{name}.exe"
-        subprocess.run(
-            [
-                str(csc),
-                "/nologo",
-                "/optimize+",
-                "/codepage:65001",
-                "/target:winexe",
-                f"/out:{binary}",
-                str(helper_assembly_info(binary, description)),
-                str(HERE / f"native/{source}.cs"),
-            ],
-            check=True,
-        )
-        helpers.extend(["--add-data", str(binary) + os.pathsep + "."])
+    updater = build / f"{PRODUCT}-Updater.exe"
+    subprocess.run(
+        [
+            str(csc),
+            "/nologo",
+            "/optimize+",
+            "/codepage:65001",
+            "/target:winexe",
+            f"/out:{updater}",
+            str(helper_assembly_info(updater, "TraceDesk 更新程式")),
+            str(HERE / "native/Updater.cs"),
+        ],
+        check=True,
+    )
     from PySide6.QtWidgets import QApplication
 
     from tracedesk.ui_kit import logo
@@ -119,7 +113,8 @@ def main():
         "PyInstaller",
         "--noconfirm",
         "--onefile",
-        *helpers,
+        "--add-data",
+        str(updater) + os.pathsep + ".",
         "--copy-metadata",
         "cryptography",
         "--copy-metadata",

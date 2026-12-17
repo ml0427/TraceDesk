@@ -2,7 +2,6 @@
 
 import pytest
 import test_engine as cases
-import test_handoff as handoff
 from test_rule_store import FIELDS
 
 from tracedesk.disputes import FIX, RECHECK, ROLES
@@ -14,7 +13,6 @@ from tracedesk.rule_store import retire_rule, save_rule
 from tracedesk.store import Store
 
 project = cases.ctx
-receipt_project = handoff.project
 FIRST = FIELDS["rule"]
 SECOND = "新版條件只適用於選填欄位。"
 
@@ -89,28 +87,20 @@ def test_old_disputes_keep_original_rule_after_edit_and_archive(project, action)
         accept(db, old)
 
 
-def test_mcp_receipt_freezes_rules_and_deduplicates_only_identical_versions(receipt_project):
-    root, db, pid = receipt_project
+def test_each_review_freezes_its_own_rule_version(project):
+    db, pid = project.db, project.pid
+    project.file.write_text("return price - 2")
     key = save_rule(db, FIELDS, [pid])
-
-    def send():
-        receipt = handoff.enqueue(db, handoff.params(root), wake=lambda _: None)
-        return int(receipt.split("#", 1)[1].split("。", 1)[0])
-
-    first = send()
-    assert first == send()
+    first = db.new_run(pid, REVIEW_ONLY, "")
     save_rule(db, FIELDS | {"rule": SECOND}, [pid], rule_id=key, expected_version=1)
-    second = send()
-    assert first != second and second == send()
-    assert len(db.runs(pid)) == 2
+    second = db.new_run(pid, REVIEW_ONLY, "")
     retire_rule(db, key, 2)
     db = Store(db.folder)
     for rid, rule in ((first, FIRST), (second, SECOND)):
-        assert db.next_handoff()["id"] == rid
         assert db.run(rid)["result"]["shared_rules"][0]["rule"] == rule
-        client = handoff.Client()
+        client = cases.Fake(cases.review(), cases.review())
         assert Pipeline(db, rid, client=client).execute() == "待結案"
-        assert len(client.calls) == 2 and all(rule in p for p in client.calls)
+        assert len(client.calls) == 2 and all(rule in p for p, _ in client.calls)
 
 
 @pytest.mark.parametrize("legacy", [True, False])

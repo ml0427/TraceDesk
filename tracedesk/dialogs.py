@@ -24,7 +24,6 @@ from .bridge import Codex, cli_version
 from .display_order import path_key
 from .engine import check_request
 from .files import Problem, capture, commit_page, git_root, root_of
-from .handoff import install
 from .knowledge import batches
 from .rule_library import RuleLibrary
 from .scope_dialog import ScopeDialog
@@ -280,16 +279,10 @@ class Settings(QDialog):
         self.rules.setPlainText(opts["rules"])
         self.rules.setPlaceholderText("例：標籤一律經由共用解析器處理，禁止另寫第二套解析邏輯。")
         self.auto_memory = Tick("基準更新時自動用訂閱補齊記憶")
-        self.remote = Tick("唯讀查詢 origin 的同名分支")
-        self.handoff = Tick("允許此工作區接收 Codex 交接")
-        for key in ("auto_memory", "remote", "handoff"):
+        self.remote = Tick("按「重新整理」時查詢 origin 的同名分支")
+        for key in ("auto_memory", "remote"):
             getattr(self, key).setChecked(opts[key])
         self.remote.setEnabled(git_root(Path(self.p["root"])))
-        self.connect_btn = btn("連接 Codex", lambda: self.change_mcp(True))
-        self.remove_btn = btn("移除連接", lambda: self.change_mcp(False), "plain")
-        self.mcp_status = label("連接後，在 Codex 新對話中說「交給循跡檢查」即可。", "muted", True)
-        self.connecting = False
-        self.checked_mcp = False
         self.saving = False
         model = QWidget()
         form = QFormLayout()
@@ -334,34 +327,9 @@ class Settings(QDialog):
             self.auto_memory,
             self.remote,
             label(
-                "每 20 秒檢查本機基準，遠端約每 5 分鐘查詢一次。只顯示同步狀態，不執行 fetch 或 pull。",
+                "閒置時不會定期檢查 Git。開啟專案或切換分支時讀取本機紀錄，審查與盤點前會核對版本。"
+                "遠端查詢只顯示狀態，不執行 fetch 或 pull。「只看未提交修改」只查本機。",
                 "muted",
-                True,
-            ),
-            None,
-        )
-        mcp = QWidget()
-        put(
-            col(mcp, 12, (2, 10, 2, 0)),
-            label("Codex 單向交接", "section"),
-            label(
-                "Codex 送出工作區路徑和需求摘要。循跡收到後會獨立開啟，使用 ChatGPT 訂閱檢查當下的快照。",
-                "muted",
-                True,
-            ),
-            self.handoff,
-            label(
-                "循跡從本機對話核對使用者引文。舊版交接只取最近 8 則可用訊息。原對話只收到收件編號。",
-                "muted",
-                True,
-            ),
-            line(),
-            label("此電腦的 Codex 連接", "section"),
-            put(row(), self.connect_btn, self.remove_btn, None),
-            self.mcp_status,
-            label(
-                "連接與移除會立即更新此帳號的 Codex MCP 設定。工作區選項須按儲存才會生效。",
-                "small",
                 True,
             ),
             None,
@@ -429,7 +397,6 @@ class Settings(QDialog):
             (model, "執行方式"),
             (rules, "手動規範"),
             (sync, "同步設定"),
-            (mcp, "MCP 交接"),
             (storage, "資料管理"),
             (exclusions, "排除管理"),
         ]:
@@ -446,14 +413,7 @@ class Settings(QDialog):
             ),
         )
 
-        self.tabs.currentChanged.connect(self.show_mcp)
         self.load_models()
-
-    def show_mcp(self, index):
-        if index != 3 or self.checked_mcp:
-            return
-        self.checked_mcp = True
-        self.change_mcp(None)
 
     def load_models(self):
         if self.poll_models.isActive():
@@ -525,49 +485,16 @@ class Settings(QDialog):
             old if old in options else preferred if preferred in options else options[0]
         )
 
-    def change_mcp(self, on):
-        if self.connecting:
-            return
-        self.connecting = True
-        self.connect_btn.setEnabled(False)
-        self.remove_btn.setEnabled(False)
-        self.mcp_status.setText("正在檢查連接…" if on is None else "正在更新 Codex 連接…")
-
-        def finish(message):
-            self.connecting = False
-            self.mcp_status.setText(str(message))
-            self.connect_btn.setEnabled(True)
-            self.remove_btn.setEnabled(True)
-
-        def ready(result):
-            if result == "legacy":
-                finish(
-                    "目前為舊版連接。按「連接 Codex」切換到新版，重新連線後即可在待機時更新循跡。"
-                )
-                return
-            enabled = result if on is None else on
-            finish(
-                "已連接 Codex。開新對話後可說「交給循跡檢查」。"
-                if enabled
-                else "尚未連接。按「連接 Codex」即可啟用。"
-            )
-            self.connect_btn.setEnabled(not enabled)
-            self.remove_btn.setEnabled(enabled)
-
-        Job(self, lambda _: install(on), ready, finish)
-
     def reject(self):
-        if not self.connecting and not self.saving:
+        if not self.saving:
             super().reject()
 
     def finish(self, action):
-        if self.connecting:
-            return
         self.action = action
         self.accept()
 
     def save(self):
-        if self.connecting or self.saving:
+        if self.saving:
             return
         rules = self.rules.toPlainText().strip()
         try:
@@ -580,7 +507,6 @@ class Settings(QDialog):
                 rules=rules,
                 auto_memory=self.auto_memory.isChecked(),
                 remote=self.remote.isChecked(),
-                handoff=self.handoff.isChecked(),
             )
             patterns = self.patterns.toPlainText().strip()
             remove = [

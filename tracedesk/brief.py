@@ -26,7 +26,7 @@ from .disputes import (
 from .files import SECRET, Problem, digest
 from .knowledge import HEADER, READER, READER_GUIDE
 from .scope_report import count_entries, recorded_scope
-from .store import dump
+from .store import dump, needs_manual_import
 
 
 @dataclass
@@ -144,6 +144,8 @@ def verification(rd, rules=()):
 
 def headline(run, rd):
     state, mode, r = run["state"], run["mode"], run["result"]
+    if state in ("中斷", "已停止", "失敗") and needs_manual_import(run):
+        return "舊版交接未匯入需求。請在工作台貼上 Codex 對話連結，確認摘要後再開始審查。"
     if state == "失敗" and r.get("handoff_problem"):
         return r["handoff_problem"]
     if state == "已略過":

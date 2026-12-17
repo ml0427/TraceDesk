@@ -38,8 +38,6 @@ def window(qtbot, themed_app, tmp_path, monkeypatch):
     # pytest-qt calls deleteLater even if closeEvent() deliberately defers
     # closing a busy window. Drain the native threads before its automatic teardown.
     def drain(widget):
-        widget.queue_timer.stop()
-        widget.watch_timer.stop()
         if widget.control:
             widget.control.stop.set()
         qtbot.waitUntil(lambda: not widget.busy and not widget.watching, timeout=20000)
@@ -208,7 +206,7 @@ def test_expand_prompt_keeps_draft_and_review_controls(qtbot, window):
     assert not d.prompt.isReadOnly() and d.prompt.toPlainText() == text
 
 
-def test_handoff_prompt_scrolls_while_review_is_locked(qtbot, window):
+def test_manual_prompt_scrolls_while_review_is_locked(qtbot, window):
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QWheelEvent
     from PySide6.QtWidgets import QApplication
@@ -218,10 +216,9 @@ def test_handoff_prompt_scrolls_while_review_is_locked(qtbot, window):
     qtbot.waitUntil(lambda: not w.watching)
     prompt = w.dash.prompt
     text = "\n\n".join(f"〔12/13 11:{i:02d}〕 第 {i} 則需求" for i in range(8))
-    w.queue_active = True
+    prompt.setPlainText(text)
     w.set_busy(True)
     try:
-        w.progress("imported", (text, {"ids": list(range(8)), "thread": "example"}))
         bar = prompt.verticalScrollBar()
         qtbot.waitUntil(lambda: bar.isVisible() and bar.maximum() > 0)
         viewport = prompt.viewport()
@@ -251,7 +248,6 @@ def test_handoff_prompt_scrolls_while_review_is_locked(qtbot, window):
         qtbot.keyClick(prompt, Qt.Key.Key_X)
         assert prompt.toPlainText() == text
     finally:
-        w.queue_active = False
         w.set_busy(False)
     assert not prompt.isReadOnly()
     assert w.dash.preview.isEnabled() and prompt.verticalScrollBar().isEnabled()
@@ -468,8 +464,6 @@ def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_pat
     from tracedesk.comparison import UNCOMMITTED
 
     w = window
-    w.queue_timer.stop()
-    w.watch_timer.stop()
     root = make(tmp_path / "sample-merchant-client-api")
     put(root, "a.py", "a=1\n")
     first = commit(root, "初始提交")
@@ -650,8 +644,6 @@ def test_selecting_a_range_does_not_start_memory_or_review(window, qtbot, monkey
     pid = create_demo(w.db)
     w.refresh(pid)
     qtbot.waitUntil(lambda: not w.watching)
-    w.queue_timer.stop()
-    w.watch_timer.stop()
     w.db.configure(pid, {"auto_memory": True})
     w.baseline = {"oid": "a" * 40}
     monkeypatch.setattr(w.db, "branch", lambda *a: {"learn": True})
@@ -661,7 +653,7 @@ def test_selecting_a_range_does_not_start_memory_or_review(window, qtbot, monkey
     w.compare.end.addItem("測試提交", "b" * 40)
     w.compare.end.setCurrentIndex(1)
     assert not w.compare.workspace
-    w.receive()
+    w.start_pending_memory()
     assert w.dash.go.text() == "開始審查"
     assert "測試" not in w.dash.footer.text()
 
@@ -1165,66 +1157,6 @@ def test_pasted_link_never_sends_restored_drafts_or_mixed_text(qtbot, window, pa
     assert not d.imported and not calls and not window.db.runs(window.pid)
 
 
-def test_receipt_queue_preserves_manual_draft_and_accepts_multiple_projects(
-    qtbot, window, monkeypatch
-):
-    from tracedesk.handoff import enqueue
-
-    w = window
-    first = create_demo(w.db)
-    second = create_demo(w.db)
-    w.refresh(first)
-    qtbot.waitUntil(lambda: not w.watching)
-    w.dash.prompt.setPlainText("原有草稿")
-    tid = "12345678-1234-4567-8042-123456789abc"
-
-    def schedule(pid):
-        params = {
-            "name": "tracedesk_handoff",
-            "_meta": dict(threadId=tid),
-            "arguments": {"workspace": w.db.project(pid)["root"]},
-        }
-        enqueue(w.db, params, lambda _: None)
-        return w.db.runs(pid)[0]["id"]
-
-    first_id = schedule(first)
-    second_id = schedule(second)
-    monkeypatch.setattr("tracedesk.engine.Codex", lambda: Codex("fake"))
-    monkeypatch.setattr(
-        Codex,
-        "messages",
-        lambda *args: dict(
-            thread=tid,
-            omitted=0,
-            more=False,
-            messages=[dict(id="2", turn="t2", text="交接內容", stamp=1722000030)],
-        ),
-    )
-
-    def answer(self, prompt, *args):
-        assert "交接內容" in prompt and "原有草稿" not in prompt
-        return dict(
-            summary="已核對",
-            findings=[],
-            verdict="PASS",
-            reader=dict(goal="", change="", effects=[], clarification="", concern=""),
-        ), {}
-
-    monkeypatch.setattr(Codex, "ask", answer)
-    w.receive()
-    qtbot.waitUntil(
-        lambda: w.db.run(second_id)["state"] == "待結案" and not w.busy and not w.watching,
-        timeout=18000,
-    )
-    assert w.db.run(first_id)["state"] == "待結案"
-    assert all("delivery" not in w.db.run(i)["result"] for i in (first_id, second_id))
-    assert w.pid == second and w.db.next_handoff() is None
-    assert "交接內容" in w.dash.prompt.toPlainText()
-    w.projects.setCurrentIndex(w.projects.findData(first))
-    assert w.dash.prompt.toPlainText() == "原有草稿"
-    qtbot.waitUntil(lambda: not w.watching, timeout=15000)
-
-
 def test_branch_picker_changes_only_comparison_target(qtbot, window, tmp_path):
     from tracedesk.baseline import head
 
@@ -1292,34 +1224,22 @@ def test_folder_picker_cancel_restores_original_selection(qtbot, window, monkeyp
     assert window.welcome.recent.count() == 1
 
 
-def test_mcp_settings_reports_real_state_and_changes_only_on_click(qtbot, window, monkeypatch):
+def test_settings_use_manual_import_without_mcp(qtbot, window):
     pid = create_demo(window.db)
-    calls = []
-
-    def status(value):
-        calls.append(value)
-        return value is None
-
-    monkeypatch.setattr("tracedesk.dialogs.install", status)
     dlg = Settings(window, window.db, pid)
     qtbot.addWidget(dlg)
-    dlg.show()
-    dlg.tabs.setCurrentIndex(3)
-    qtbot.waitUntil(lambda: not dlg.connecting)
-    assert calls == [None] and "已連接" in dlg.mcp_status.text()
-    assert not dlg.connect_btn.isEnabled() and dlg.remove_btn.isEnabled()
-    dlg.remove_btn.click()
-    qtbot.waitUntil(lambda: not dlg.connecting)
-    assert calls == [None, False] and dlg.connect_btn.isEnabled()
-    dlg.connect_btn.click()
-    qtbot.waitUntil(lambda: not dlg.connecting)
-    assert calls == [None, False, True] and not dlg.connect_btn.isEnabled()
-    assert not hasattr(dlg, "silent_report")
-    assert dlg.tabs.tabText(2) == "同步設定"
-    assert not hasattr(dlg, "cmd") and not hasattr(dlg, "handoff_tests")
-    dlg.handoff.setChecked(False)
+    assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
+        "執行方式",
+        "手動規範",
+        "同步設定",
+        "資料管理",
+        "排除管理",
+    ]
+    assert "重新整理" in dlg.remote.text()
+    assert not hasattr(dlg, "connect_btn")
+    assert not hasattr(window, "queue_timer")
     dlg.save()
-    assert not window.db.project(pid)["settings"]["handoff"]
+    assert "handoff" not in window.db.project(pid)["settings"]
 
 
 def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
@@ -1355,25 +1275,6 @@ def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
     assert not c.dialog.isVisible()
     assert window.db.pref("update_auto") is False
     assert window.db.pref("update_skipped") == "3.4.5"
-
-
-def test_pending_handoff_defers_automatic_reminder(window, monkeypatch, qtbot):
-    from tracedesk import updates
-
-    c = window.updates
-    release = updates.Release("98.0.0", "新版", 3, "f" * 64)
-    monkeypatch.setattr(updates, "latest", lambda: release)
-    c.checked(release)
-    assert c.dialog.isVisible()
-    monkeypatch.setattr(window.db, "next_handoff", lambda: {"id": 1})
-    c.yield_to_handoff()
-    assert not c.dialog.isVisible() and c.delay.isActive()
-    assert not window.db.pref("update_skipped")
-    c.manual()
-    qtbot.waitUntil(lambda: not c.checking)
-    c.yield_to_handoff()
-    assert c.dialog.isVisible()
-    c.dialog.reject()
 
 
 def test_update_offline_retry_and_guard(window, qtbot, monkeypatch, tmp_path):

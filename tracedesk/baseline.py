@@ -535,7 +535,7 @@ def freeze_workspace(db, p, check=lambda: None, *, pending=None, choice=None):
             scope.update(uncommitted=True, project_ref=p["ref"], right="工作區（只看未提交修改）")
         verify_branch(p, scope)
     elif start != head(root) or (base.rev and resolve_ref(root, branch_ref(ref)) != base.rev):
-        raise Problem("讀取時工作分支或基準已改變，請重新交接。")
+        raise Problem("讀取時工作分支或基準已改變，請重新整理後再試。")
     return base, work, scope
 
 

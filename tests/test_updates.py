@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import build_info
 import tracedesk
-from tracedesk import handoff, updates
+from tracedesk import updates
 from tracedesk.files import Problem
 
 
@@ -195,7 +195,7 @@ def test_switching_local_build_requires_explicit_consent(qtbot, monkeypatch, tmp
     owner = QWidget()
     qtbot.addWidget(owner)
     owner.busy = owner.watching = owner.closing = False
-    owner.db = SimpleNamespace(pref=lambda *_: False, next_handoff=lambda: None)
+    owner.db = SimpleNamespace(pref=lambda *_: False)
     owner.drafts = {}
     owner.save_draft = lambda: None
     monkeypatch.setattr(update_ui, "IS_RELEASE", release)
@@ -222,33 +222,3 @@ def test_switching_local_build_requires_explicit_consent(qtbot, monkeypatch, tmp
     dialog.action.click()
     assert len(prompts) == 2 and "草稿" in prompts[-1][2] and "取代" in prompts[-1][2]
     assert controller.downloading and len(jobs) == 1
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows packaged bridge")
-def test_legacy_mcp_migration_is_explicit(monkeypatch, tmp_path):
-    from subprocess import CompletedProcess
-
-    app = tmp_path / "TraceDesk.exe"
-    helper = tmp_path / "TraceDesk-MCP.exe"
-    embed = tmp_path / "bundle"
-    embed.mkdir()
-    (embed / helper.name).write_bytes(b"bundled")
-    monkeypatch.setattr(sys, "executable", str(app))
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "_MEIPASS", str(embed), raising=False)
-    monkeypatch.setattr(handoff, "find_codex", lambda: "codex")
-    transport = dict(type="stdio", command=str(app), args=["--mcp"])
-
-    def run(cmd, **opts):
-        if cmd[2] == "add":
-            assert cmd[3:] == ["tracedesk", "--", str(helper), "--mcp"]
-            transport["command"] = cmd[5]
-        data = [dict(name="tracedesk", transport=transport)]
-        return CompletedProcess(cmd, 0, json.dumps(data).encode())
-
-    monkeypatch.setattr(handoff.subprocess, "run", run)
-    assert handoff.install(None) == "legacy"
-    assert not helper.exists()
-    handoff.install()
-    assert handoff.install(None) is True
-    assert Path(transport["command"]).read_bytes() == b"bundled"
