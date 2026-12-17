@@ -25,6 +25,8 @@ Remove-Item Env:QT_QPA_PLATFORM
 
 執行檔內嵌建置模式、版本號和來源指紋。建置完成後，build.py 會核對內嵌資料，將成品大小與 SHA-256 一起寫入同目錄的 TraceDesk.build.json。這份建置紀錄只供發版時使用，使用者只需安裝 TraceDesk.exe。
 
+TraceDesk.exe、TraceDesk-MCP.exe 和 TraceDesk-Updater.exe 的 Windows 檔案版本與產品版本都取自 tracedesk/__init__.py 的 VERSION（X.Y.Z）。在檔案內容的「詳細資料」頁可核對產品名稱 TraceDesk、各檔案的用途及版本。公司名稱欄位沿用 GitHub 專案帳號 ml0427，這項資訊無法取代 Windows Authenticode 簽章。檢查新成品時請核對本次建置的檔案，既有安裝目錄中的 MCP 可能仍是上次連接 Codex 時的版本。
+
 驗證打包後的原生視窗、本機差異、記憶、登入及 Git。限驗證用資料夾，測試不會呼叫模型。執行前先確保這個 PowerShell 工作階段沒有其他 TRACEDESK_HOME 設定。
 
 ```powershell

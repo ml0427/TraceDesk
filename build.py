@@ -8,9 +8,56 @@ import sys
 from pathlib import Path
 
 from build_info import build_marker, record_build
-from tracedesk import BUNDLE_MARKER
+from tracedesk import BUNDLE_MARKER, VERSION
 
 HERE = Path(__file__).resolve().parent
+PRODUCT = "TraceDesk"
+PUBLISHER = "ml0427"
+
+
+def app_version_file(build):
+    """Write the Windows version resource consumed by PyInstaller."""
+    from PyInstaller.utils.win32 import versioninfo as vi
+
+    major, minor, patch = map(int, VERSION.split("."))
+    version = (major, minor, patch, 0)
+    fields = {
+        "CompanyName": PUBLISHER,
+        "ProductName": PRODUCT,
+        "FileDescription": "循跡 TraceDesk 專案記憶與程式碼審查",
+        "InternalName": PRODUCT,
+        "OriginalFilename": f"{PRODUCT}.exe",
+        "FileVersion": VERSION,
+        "ProductVersion": VERSION,
+    }
+    strings = [vi.StringStruct(key, value) for key, value in fields.items()]
+    info = vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=version, prodvers=version),
+        kids=[
+            vi.StringFileInfo([vi.StringTable("040404B0", strings)]),
+            vi.VarFileInfo([vi.VarStruct("Translation", [0x0404, 1200])]),
+        ],
+    )
+    path = build / "TraceDesk.version.txt"
+    path.write_text(str(info), encoding="utf8")
+    return path
+
+
+def helper_assembly_info(binary, description):
+    """The C# compiler maps AssemblyTitle to the Windows file description."""
+    path = binary.with_suffix(".AssemblyInfo.cs")
+    path.write_text(
+        f"""using System.Reflection;
+[assembly: AssemblyCompany("{PUBLISHER}")]
+[assembly: AssemblyProduct("{PRODUCT}")]
+[assembly: AssemblyTitle("{description}")]
+[assembly: AssemblyVersion("{VERSION}.0")]
+[assembly: AssemblyFileVersion("{VERSION}")]
+[assembly: AssemblyInformationalVersion("{VERSION}")]
+""",
+        encoding="utf8",
+    )
+    return path
 
 
 def main():
@@ -39,16 +86,20 @@ def main():
     metadata.write_text(json.dumps(marker), encoding="utf8")
     csc = win / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     helpers = []
-    for name, source, target in [("MCP", "Mcp", "winexe"), ("Updater", "Updater", "winexe")]:
-        binary = build / f"TraceDesk-{name}.exe"
+    for name, source, description in [
+        ("MCP", "Mcp", "TraceDesk 與 Codex 的 MCP 交接程式"),
+        ("Updater", "Updater", "TraceDesk 更新程式"),
+    ]:
+        binary = build / f"{PRODUCT}-{name}.exe"
         subprocess.run(
             [
                 str(csc),
                 "/nologo",
                 "/optimize+",
                 "/codepage:65001",
-                f"/target:{target}",
+                "/target:winexe",
                 f"/out:{binary}",
+                str(helper_assembly_info(binary, description)),
                 str(HERE / f"native/{source}.cs"),
             ],
             check=True,
@@ -78,7 +129,9 @@ def main():
         "--windowed",
         "--noupx",
         "--name",
-        "TraceDesk",
+        PRODUCT,
+        "--version-file",
+        str(app_version_file(build)),
         "--icon",
         str(icon),
         "--distpath",
