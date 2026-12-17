@@ -71,7 +71,7 @@ gh secret list --repo ml0427/TraceDesk --env release
 3. 確認提交、標籤 vX.Y.Z 與成品版本一致，在 ml0427/TraceDesk 建立草稿 Release，只附 TraceDesk.exe 與 latest.json。下載草稿並核對簽章及實際成品後再發布為 latest。推送 main 不會自動發版。
 4. 不登入 GitHub 讀取 /releases/latest/download/latest.json 並用 tracedesk.updates.parse_manifest 驗證。下載 /releases/download/vX.Y.Z/TraceDesk.exe，核對大小及 SHA-256。測試從舊版升級時使用隔離的 TRACEDESK_HOME、CODEX_HOME 與可寫的暫存目錄，確認重開與資料保留。
 
-v2.5.0 為手動更新版本。未取得既有簽章時不產生 latest.json，不覆蓋已簽署的 latest 通道。發行頁提供執行檔的 SHA-256。
+未取得既有金鑰的簽章時，不產生 latest.json，也不將未簽署的版本設為 Latest。
 
 ## 貼上連結自動整理摘要
 
@@ -99,6 +99,7 @@ reference_check 在初審區分待查引用、待查實作與業務問題。impl
 
 ## 模組分工
 
+- tracedesk/activity.py 記錄當下已知的目標與查證結果。Pipeline 將事件送到工作台，並隨任務結果存入 activity。重跑初審時以 attempt 區分重用的意見編號，補查引用及實作以 goal 串接，裁決依原意見 key 對應。activity_view.py 負責工作台與小窗，activity_history.py 從保存的事件、審查及裁決產生結束畫面，兩者共用 activity_format.py。顯示執行紀錄不另呼叫模型。
 - app.py 負責 GUI、單一執行個體、收件與 MCP 標準輸入輸出入口。
 - tracedesk/files.py 與 baseline.py 讀取 Git 物件和工作區文字，追蹤分支、共同祖先及 origin 狀態。
 - tracedesk/store.py 管理 SQLite 快照、分支進度、審查歷史、判定及收件佇列。projects.current 指向基準，branches.anchor 是待核對範圍的起點。工作區結案不改變基準。

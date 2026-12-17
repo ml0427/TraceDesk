@@ -64,6 +64,22 @@ def version(title):
     return ""
 
 
+def selected_comparison(scope, *, commits=True):
+    """Show explicit endpoints when a branch name or release date alone is ambiguous."""
+    branch = scope.get("branch", "")
+    start = f" ({scope['base'][:9]})" if commits and scope.get("base") else ""
+    target = scope.get("target_branch")
+    if scope.get("kind") == "range" and target and target != branch:
+        end = f" ({scope['end'][:9]})" if commits and scope.get("end") else ""
+        return f"{branch}{start} → {target}{end}"
+    if scope.get("uncommitted"):
+        return f"{branch} HEAD{start} → 工作區（只看未提交修改）"
+    if scope.get("kind") == "workspace" and scope.get("pinned"):
+        work = " ".join(filter(None, (scope.get("head"), "工作區")))
+        return f"固定基準 {branch}{start} → {work}"
+    return ""
+
+
 def plain(value):
     text = " ".join(value.split())
     if SECRET.search(text) or re.search(r"://|[0-9a-fA-F]{24,}|[\\/][\w.-]+\.\w{1,8}\b|\x60", text):
@@ -184,7 +200,9 @@ def business_report(store, rid):
     meta = [run["state"], run["updated"][:16].replace("T", " ").replace("-", "/")]
     if prior := r.get("prior_review"):
         meta.append(f"重新審查 #{prior['id']}")
-    if scope.get("kind") == "range":
+    if pair := selected_comparison(scope):
+        meta.append(pair)
+    elif scope.get("kind") == "range":
         start, end = version(scope["left"]), version(scope["right"])
         if start and end and start != end:
             meta.append(f"比較版本 {start} 與 {end}")

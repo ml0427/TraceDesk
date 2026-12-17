@@ -74,8 +74,8 @@ def test_index_confirmation_on_worker_and_reopen(qtbot, window, monkeypatch):
         return True
 
     monkeypatch.setattr(IndexDialog, "exec", confirm)
-    w.dash.mode.setCurrentText(LOCAL)
-    w.run_new()
+    qtbot.waitUntil(lambda: not w.watching)
+    w.dash.preview.click()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert seen == [["a.py", "b.py"]]
     run = w.db.run(w.rid)
@@ -95,11 +95,11 @@ def test_demo_navigate_and_monitor(qtbot, window):
     assert not hasattr(w.welcome, "demo")
     w.refresh(create_demo(w.db))
     w.dash.prompt.setPlainText(DEMO_REQUEST)
-    w.dash.mode.setCurrentText(LOCAL)
-    w.run_new()
+    qtbot.waitUntil(lambda: not w.watching)
+    w.dash.preview.click()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert w.dash.prompt.toPlainText() == DEMO_REQUEST
-    assert w.dash.mode.currentText() == LOCAL
+    assert w.db.run(w.rid)["mode"] == LOCAL
     assert w.db.run(w.rid)["state"] == "完成"
     assert "2 個變更" in w.dash.console.toPlainText()
     assert w.dash.result.isEnabled()
@@ -144,7 +144,7 @@ def test_add_scan_offline_and_switch(qtbot, tmp_path, window):
     qtbot.waitUntil(lambda: bool(d.pid), timeout=10000)
     window.refresh(d.pid)
     assert window.pid == d.pid
-    assert window.dash.mode.currentText() == REVIEW_ONLY
+    assert window.dash.go.text() == "開始審查" and window.compare.workspace
     assert window.db.project(d.pid)["patterns"] == "*.csv"
     # Rules persist per project.
     s = Settings(window, window.db, d.pid)
@@ -254,10 +254,7 @@ def test_handoff_prompt_scrolls_while_review_is_locked(qtbot, window):
         w.queue_active = False
         w.set_busy(False)
     assert not prompt.isReadOnly()
-    w.dash.mode.setCurrentText(LOCAL)
-    assert prompt.isReadOnly() and prompt.verticalScrollBar().isEnabled()
-    w.dash.mode.setCurrentText(REVIEW_ONLY)
-    assert not prompt.isReadOnly()
+    assert w.dash.preview.isEnabled() and prompt.verticalScrollBar().isEnabled()
 
 
 def test_controlled_review_and_pending_report(qtbot, window, monkeypatch):
@@ -280,6 +277,7 @@ def test_controlled_review_and_pending_report(qtbot, window, monkeypatch):
 
     monkeypatch.setattr(Codex, "ask", fake)
     w.dash.prompt.setPlainText(DEMO_REQUEST)
+    qtbot.waitUntil(lambda: not w.watching)
     w.run_new()
     assert not w.dash.go.isEnabled() and not w.projects.isEnabled()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
@@ -318,6 +316,110 @@ def test_pause_stop_and_retry(qtbot, window, monkeypatch):
     assert w.db.run(w.rid)["state"] == "完成"
 
 
+def test_execution_record_follows_live_review_pause_and_failure(qtbot, window, monkeypatch):
+    from threading import Event
+
+    from test_engine import Fake, finding, review
+
+    from tracedesk.files import Problem
+
+    w, d = window, window.dash
+    w.resize(1020, 790)
+    w.refresh(create_demo(w.db))
+    qtbot.waitUntil(lambda: not w.watching, timeout=15000)
+    release = Event()
+    item = finding() | dict(
+        level="待查實作",
+        issue="未滿 500 元時運費會調整為 70 元嗎？",
+        evidence="若仍使用原費率，結帳會少收 10 元。",
+        path="cart.py",
+        line=12,
+    )
+
+    def respond():
+        assert release.wait(15)
+        return dict(
+            outcome="疑慮排除",
+            reason="原文已套用新費率。",
+            path="cart.py",
+            quote="else 70",
+            issue="",
+            action="",
+            question="",
+        )
+
+    fake = Fake(review("UNCERTAIN", [item]), respond, Problem("後續審查無法執行"))
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
+    d.prompt.setPlainText(DEMO_REQUEST)
+    qtbot.waitUntil(lambda: not w.watching)
+    w.run_new()
+    panel = d.record
+    try:
+        qtbot.waitUntil(
+            lambda: panel.current.get("stage") == "補查實作" and panel.waiting, timeout=30000
+        )
+        assert panel.goal.title.full == item["issue"]
+        assert panel.goal.reason.full == item["evidence"]
+        assert "cart.py" in panel.goal.position.text() and "第 12 行" in panel.goal.position.text()
+        assert panel.history.isVisible() and not d.console.isVisible()
+        w.navigate(2)
+        w.history.open()
+        assert d.isVisible()
+        w.compact()
+        assert w.monitor.goal.title.full == item["issue"]
+        assert "等待模型回覆" in w.monitor.goal.status.text()
+        w.restore()
+        w.resize(730, 576)
+        d.expand.click()
+        panel.toggle.click()
+        qtbot.waitUntil(lambda: d.console.isVisible() and d.console.height() >= 40)
+        assert panel.goal.title.height() >= panel.goal.title.fontMetrics().height()
+        assert d.halt.isVisible() and d.pause.isVisible()
+        panel.toggle.click()
+        d.expand.click()
+        w.resize(910, 726)
+        w.pause()
+        assert "結束後暫停" in panel.goal.status.text()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: d.state.text() == "已暫停", timeout=15000)
+    assert not panel.waiting and len(fake.calls) == 2
+    assert any(e["outcome"] == "已排除" for e in panel.events)
+    w.pause()
+    qtbot.waitUntil(lambda: not w.busy, timeout=15000)
+    assert "失敗" in panel.goal.status.text() and "後續審查" in panel.goal.reason.text()
+    assert panel.events == w.db.run(w.rid)["result"]["activity"]
+    assert not panel.waiting and d.result.isEnabled()
+
+
+def test_history_keeps_reader_position_and_escapes_long_text(qtbot, window):
+    from PySide6.QtCore import QPoint
+
+    w = window
+    w.refresh(create_demo(w.db))
+    w.resize(910, 726)
+    qtbot.waitUntil(lambda: not w.watching, timeout=15000)
+    panel = w.dash.record
+    rid = w.db.new_run(w.pid, REVIEW_ONLY, "核對邊界")
+    panel.begin(w.db.run(rid), REVIEW_ONLY, "購物車範例")
+    event = dict(stage="補查引用", stamp="2026-12-17T09:42:13", goal="g", outcome="")
+    for n in range(35):
+        panel.add_event(event | dict(title=f"檢查第 {n} 個條件"))
+    tree = panel.history
+    qtbot.waitUntil(lambda: tree.verticalScrollBar().maximum() >= 20)
+    tree.verticalScrollBar().setValue(12)
+    anchor = tree.itemAt(QPoint(10, 5))
+    assert anchor and anchor.text(2) == "檢查第 22 個條件"
+    title = "<img src='example.invalid'>" + "極長內容" * 100
+    panel.add_event(event | dict(title=title, path="a/" * 200 + "main.py", line=123))
+    qtbot.waitUntil(lambda: panel.goal.position.isVisible())
+    assert tree.itemAt(QPoint(10, 5)) is anchor
+    assert panel.goal.title.textFormat() == Qt.TextFormat.PlainText
+    assert panel.goal.title.text().endswith("…")
+    assert "第 123 行" in panel.goal.position.text()
+    assert w.width() == 910
+
+
 def test_branch_follows_commit_while_dirty(qtbot, tmp_path, window, monkeypatch):
     w = window
     root = tmp_path / "git"
@@ -348,19 +450,199 @@ def test_branch_follows_commit_while_dirty(qtbot, tmp_path, window, monkeypatch)
     qtbot.waitUntil(lambda: not w.watching, timeout=20000)
     assert w.rid is None
     assert w.pending_btn.isVisible()
-    assert w.branch.currentText() == "main" and "next" in w.ref.text()
+    assert w.branch.currentText() == "main" and "next" in w.compare.base.display()
     assert w.projects.currentText() == "sample"
     assert w.db.snapshot(w.db.project(pid)["current"]).files["a.py"] == "x=2\n"
     assert path.read_bytes() == b"x=3\n"
-    assert [w.dash.mode.itemText(i) for i in range(w.dash.mode.count())] == [
-        REVIEW_ONLY,
-        RANGE,
-        LOCAL,
-    ]
-    w.dash.mode.setCurrentText(LOCAL)
-    w.run_new()
+    assert w.compare.workspace and w.dash.go.text() == "開始審查"
+    w.dash.preview.click()
     qtbot.waitUntil(lambda: not w.watching and not w.busy, timeout=15000)
     assert w.db.run(w.rid)["result"]["changes"] == ["a.py"]
+
+
+def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QStyleOptionComboBox
+    from test_branches import commit, make, put
+
+    from tracedesk.baseline import head
+    from tracedesk.comparison import UNCOMMITTED
+
+    w = window
+    w.queue_timer.stop()
+    w.watch_timer.stop()
+    root = make(tmp_path / "sample-merchant-client-api")
+    put(root, "a.py", "a=1\n")
+    first = commit(root, "初始提交")
+    put(root, "a.py", "a=2\n")
+    main = commit(root, "第二次修改")
+    topic = "feature-adjust-notification-email-layout"
+    git(root, "switch", "-c", topic)
+    put(root, "a.py", "a=3\n")
+    tip = commit(root, "第三次修改")
+    put(root, "a.py", "a=4\n")
+    pid = w.db.add(
+        root, root.name, "main", "", capture(root, "main"), {"auto_memory": False, "remote": False}
+    )
+    c = w.compare
+
+    def idle():
+        qtbot.waitUntil(lambda: not w.watching and not w.busy, timeout=30000)
+
+    def choose(pick, value):
+        i = pick.findData(value)
+        assert i >= 0 and pick.isEnabled()
+        pick.setCurrentIndex(i)
+        pick.activated.emit(i)
+        idle()
+
+    w.resize(870, 726)
+    w.refresh(pid)
+    idle()
+    assert c.workspace and c.target.currentData() == topic
+    assert c.base.currentData() == main and main[:8] in c.base.display()
+    assert "第二次修改" in c.base.display() and main in c.base.toolTip()
+
+    # The Git worker can finish before Qt has applied the new column widths.
+    def check_branch_text():
+        option = QStyleOptionComboBox()
+        c.target.initStyleOption(option)
+        assert option.currentText == topic
+
+    qtbot.waitUntil(check_branch_text)
+    assert c.branch.x() == c.target.x() and c.base.x() == c.end.x()
+    choose(c.base, first)
+    assert not w.db.runs(pid)
+    w.dash.prompt.setPlainText("保留這份草稿")
+    w.dash.preview.click()
+    idle()
+    preview = w.db.run(w.rid)
+    assert preview["mode"] == LOCAL and not preview["request"]
+    assert w.db.manifest(preview["parent"])["rev"] == first
+    assert w.db.snapshot(preview["target"]).files == {"a.py": "a=4\n"}
+    assert w.dash.prompt.toPlainText() == "保留這份草稿"
+    assert c.base.currentData() == first
+    choose(c.end, tip)
+    assert not c.workspace
+    w.dash.preview.click()
+    idle()
+    preview = w.db.run(w.rid)
+    assert preview["result"]["scope"]["target_branch"] == topic
+    assert w.db.snapshot(preview["target"]).files == {"a.py": "a=3\n"}
+    choose(c.target, "main")
+    assert c.end.currentData() == main
+    w.refresh(pid)
+    idle()
+    assert c.base.currentData() == first and c.end.currentData() == main
+    choose(c.end, UNCOMMITTED)
+    w.dash.preview.click()
+    idle()
+    work = w.db.run(w.rid)
+    assert work["state"] == "完成", work["result"].get("error")
+    assert work["result"]["scope"]["uncommitted"]
+    assert w.db.snapshot(work["parent"]).files == {"a.py": "a=3\n"}
+    assert w.db.snapshot(work["target"]).files == {"a.py": "a=4\n"}
+    choose(c.target, "main")
+    assert c.base.currentData() == first and c.end.currentData() == main
+    calls = []
+    monkeypatch.setattr(w, "begin", lambda mode, text, initial: calls.append((mode, text, initial)))
+    w.dash.go.click()
+    assert calls[-1][0] == RANGE and calls[-1][2]["interval"] == [first, main]
+    choose(c.target, UNCOMMITTED)
+    assert c.workspace and c.uncommitted and c.target.currentData() == topic
+    assert c.branch.currentData() == topic and c.base.currentData() == tip
+    assert "HEAD" in c.base.display() and "未提交" in c.end.display()
+    assert not c.branch.isEnabled() and not c.base.isEnabled()
+    assert w.db.project(pid)["ref"] == "main"
+    w.refresh(pid)
+    idle()
+    assert c.uncommitted and c.base.currentData() == tip
+    w.dash.preview.click()
+    w.dash.go.click()
+    assert [m for m, _, _ in calls[-2:]] == [LOCAL, REVIEW_ONLY]
+    for _, _, initial in calls[-2:]:
+        assert initial["workspace_selection"] == dict(
+            branch=topic, base=tip, pinned=True, uncommitted=True, head=topic, tip=tip
+        )
+    choose(c.end, "")
+    assert c.workspace and c.target.currentData() == topic
+    assert c.branch.isEnabled() and c.base.isEnabled() and c.branch.currentData() == "main"
+    choose(c.end, UNCOMMITTED)
+    assert c.uncommitted and c.base.currentData() == tip
+    choose(c.end, "")
+    w.dash.go.click()
+    assert calls[-1][0] == REVIEW_ONLY and calls[-1][2]["workspace_selection"]["base"] == first
+    assert head(root) == (topic, tip)
+
+
+def test_comparison_loading_failure_and_folder_status(qtbot, window, monkeypatch):
+    from tracedesk.baseline import FIXED
+    from tracedesk.comparison import LOADING, WORK
+    from tracedesk.files import Problem
+
+    w = window
+    c = w.compare
+    pid = create_demo(w.db)
+    w.refresh(pid)
+    for pick in (c.base, c.end):
+        assert pick.currentIndex() == 0 and pick.currentText() == LOADING
+        assert not pick.isEnabled() and not pick.placeholderText()
+    qtbot.waitUntil(lambda: not w.watching)
+    assert c.base.currentText() == FIXED and c.end.currentText() == WORK
+
+    def fail(*args):
+        raise Problem("Git 讀取逾時")
+
+    monkeypatch.setattr("tracedesk.window.sync", fail)
+    w.watch(force=True, preference={})
+    assert c.end.currentText() == LOADING
+    qtbot.waitUntil(lambda: not w.watching)
+    assert "Git 讀取逾時" in c.base.currentText()
+    assert "讀取失敗" in c.end.currentText()
+    assert not w.dash.go.isEnabled() and not w.dash.preview.isEnabled()
+
+
+def test_comparison_version_paging_and_stale_choices(qtbot, window, tmp_path, monkeypatch):
+    from tracedesk.comparison import MORE
+    from tracedesk.files import Problem
+
+    c = window.compare
+    first, last = "a" * 40, "b" * 40
+    data = dict(head="main", tip=last, names=["main"], ref="main", oid=last)
+    rows = [("2026-10-02  ·  bbbbbbbbbb  ·  後一版", last)]
+    older = ("2026-10-01  ·  aaaaaaaaaa  ·  早一版", first)
+    pages = ((rows, first), (rows + [older], ""))
+    c.update_choices(tmp_path, data, {}, pages)
+    assert c.base.itemText(1) == MORE
+    monkeypatch.setattr("tracedesk.comparison.commit_page", lambda root, oid: ([older], ""))
+    c.base.setCurrentIndex(1)
+    c.base.activated.emit(1)
+    qtbot.waitUntil(lambda: not c.paging)
+    assert c.base.currentData() == last and c.base.itemData(1) == first
+    c.end.setCurrentIndex(c.end.findData(last))
+    with pytest.raises(Problem, match="同一筆"):
+        c.parameters()
+    c.end.setCurrentIndex(c.end.findData(first))
+    with pytest.raises(Problem, match="早"):
+        c.parameters()
+    c.update_choices(tmp_path, data, {"base_oid": "d" * 40}, pages)
+    assert c.base.currentIndex() == -1
+    assert "無法確認原提交" in c.base.placeholderText()
+    with pytest.raises(Problem, match="重新選擇"):
+        c.parameters()
+    c.update_choices(tmp_path, data, {"target": "gone", "target_oid": first}, (pages[0], ([], "")))
+    assert not c.workspace and c.target.currentIndex() == -1
+    assert "找不到原分支" in c.target.placeholderText()
+    assert "請先選擇目標分支" in c.end.placeholderText()
+    with pytest.raises(Problem, match="重新選擇"):
+        c.parameters()
+    c.reset("main")
+    assert c.target.currentText() == "工作區"
+    assert all(p.currentText() == "正在讀取提交紀錄…" for p in (c.base, c.end))
+    c.update_choices(tmp_path, data, {"target": "main"}, (pages[0], ([], "")))
+    assert c.end.currentIndex() == -1 and "尚無提交" in c.end.placeholderText()
+    c.update_choices(tmp_path, data, {}, pages)
+    assert c.base.currentData() == last and c.workspace
+    assert not c.end.placeholderText()
 
 
 def test_selecting_a_range_does_not_start_memory_or_review(window, qtbot, monkeypatch):
@@ -375,9 +657,12 @@ def test_selecting_a_range_does_not_start_memory_or_review(window, qtbot, monkey
     monkeypatch.setattr(w.db, "branch", lambda *a: {"learn": True})
     monkeypatch.setattr(w.db, "claim_memory", lambda *a: pytest.fail("unexpected auto-memory"))
     monkeypatch.setattr(w, "begin", lambda *a, **kw: pytest.fail("unexpected review"))
-    w.dash.mode.setCurrentText(RANGE)
+    w.compare.data = w.baseline
+    w.compare.end.addItem("測試提交", "b" * 40)
+    w.compare.end.setCurrentIndex(1)
+    assert not w.compare.workspace
     w.receive()
-    assert w.dash.go.text() == "選擇提交"
+    assert w.dash.go.text() == "開始審查"
     assert "測試" not in w.dash.footer.text()
 
 
@@ -508,8 +793,8 @@ def test_return_home_and_restore_demo(qtbot, window):
     assert not hasattr(w.welcome, "demo")
     w.refresh(create_demo(w.db))
     w.dash.prompt.setPlainText(DEMO_REQUEST)
-    w.dash.mode.setCurrentText(LOCAL)
-    w.run_new()
+    qtbot.waitUntil(lambda: not w.watching)
+    w.dash.preview.click()
     assert not w.home_button.isEnabled()
     w.go_home()
     assert w.pid
@@ -522,6 +807,7 @@ def test_return_home_and_restore_demo(qtbot, window):
     assert w.welcome.recent.currentData() == pid and w.welcome.resume.isVisible()
     assert not w.home_button.isVisible() and not w.mini.isVisible()
     assert w.db.pref("home") and w.db.run(rid)["state"] == "完成"
+    qtbot.waitUntil(lambda: not w.watching)
     w.run_new()
     w.watch()
     assert not w.busy and not w.watching
@@ -626,6 +912,7 @@ def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
 
     monkeypatch.setattr(Codex, "ask", answer)
     w.dash.prompt.setPlainText("原始需求")
+    qtbot.waitUntil(lambda: not w.watching)
     w.run_new()
     qtbot.waitUntil(lambda: not w.busy and not w.watching, timeout=20000)
     old = w.db.run(w.rid)
@@ -727,6 +1014,7 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
 
     monkeypatch.setattr(Codex, "ask", answer)
     w.dash.prompt.setPlainText("審查範例")
+    qtbot.waitUntil(lambda: not w.watching)
     w.run_new()
     qtbot.waitUntil(lambda: not w.busy, timeout=15000)
     rid = w.rid
@@ -979,8 +1267,8 @@ def test_branch_picker_changes_only_comparison_target(qtbot, window, tmp_path):
     w.branch.activated.emit(index)
     qtbot.waitUntil(lambda: not w.watching, timeout=15000)
     assert w.db.project(pid)["ref"] == "feature"
-    assert head(root)[0] == "main" and "main" in w.actual.text()
-    assert "test" in w.ref.text()
+    assert head(root)[0] == "main" and w.compare.target.currentText() == "main"
+    assert "test" in w.compare.base.display()
     assert "main" not in w.projects.currentText()
 
 
@@ -1520,6 +1808,7 @@ def test_review_from_modal_checks_only_selected_items(qtbot, window, monkeypatch
 
     monkeypatch.setattr(Codex, "ask", answer)
     w.dash.prompt.setPlainText("確認免運條件")
+    qtbot.waitUntil(lambda: not w.watching)
     w.run_new()
     qtbot.waitUntil(lambda: not w.busy and not w.watching, timeout=20000)
     rid = w.rid

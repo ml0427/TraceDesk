@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
+from .activity import Activity, batch_result, review_batch, review_item
 from .baseline import (
     candidates,
     check_index,
@@ -12,8 +13,11 @@ from .baseline import (
     freeze_workspace,
     index_paths,
     item_scope,
+    project_ref,
     sync,
     verify_branch,
+    verify_interval,
+    verify_uncommitted,
 )
 from .bridge import Codex, Control, validate
 from .changes import StaleReview, project_root, verify
@@ -148,7 +152,12 @@ def verify_scope(store, run, p, check=lambda: None, *, paths=None):
             raise StaleReview("索引、規範或鎖定內容已變更，請重新審查。")
     check_index(store, p, run["parent"], run["target"])
     if scope["kind"] != "range":
-        if p["current"] != run["parent"] or p["ref"] != scope["branch"]:
+        if p["ref"] != project_ref(scope):
+            raise Problem("基準分支已變更，請重新審查。")
+        if scope.get("pinned"):
+            if store.manifest(run["parent"])["rev"] != scope["base"]:
+                raise Problem("指定的基準提交與審查快照不符。")
+        elif p["current"] != run["parent"]:
             raise Problem("基準分支已變更，請重新審查。")
         if paths is not None:
             scope = item_scope(p, scope)
@@ -304,6 +313,11 @@ class Pipeline:
         self.opts = self.p["settings"]
         self.request = self.run["request"]
         self.r = self.run["result"]
+        # Positional finding keys can be reused when retrying the entire review.
+        if self.r.get("pending"):
+            self.attempt = (self.r.get("rounds") or [{}])[-1].get("attempt", 0)
+        else:
+            self.attempt = (self.r.get("activity") or [{}])[-1].get("attempt", 0) + 1
         self.r.setdefault("usage", {})
         self.r.setdefault("calls", 0)
         self.stage = ""
@@ -335,7 +349,11 @@ class Pipeline:
             return validate(cached, schema)
         if not self.client:
             self.client = Codex()
-        value, usage = self.client.ask(prompt, schema, self.opts, self.control, self.log)
+        self.emit("waiting", True)
+        try:
+            value, usage = self.client.ask(prompt, schema, self.opts, self.control, self.log)
+        finally:
+            self.emit("waiting", False)
         validate(value, schema)
         if SECRET.search(dump(value)):
             raise Problem("回覆含疑似密鑰，已停止保存。")
@@ -366,6 +384,15 @@ class Pipeline:
             self.log(
                 f"分析 {idx} / {min(len(todo), limit)}  ·  {batch[0][0]} 等 {len(batch)} 個區段"
             )
+            activity = Activity(
+                self,
+                "提取記憶",
+                f"從 {len(batch)} 個區段找出可沿用的規則與做法",
+                focus="逐一比對基準原文，只收錄能核對引文的記憶。",
+                path=batch[0][0],
+                part=idx,
+                total=min(len(todo), limit),
+            )
             answer = self.ask(memory_prompt(snap, batch), MEMORY)
             valid = evidence(snap, batch, answer)
             if len(valid) < len(answer["cards"]):
@@ -375,6 +402,7 @@ class Pipeline:
             done.update(keys)
             self.log(f"已核對 {len(valid)} 筆引文")
             self.db.remember(vid, cards, done)
+            activity.finish("完成", f"已收錄 {len(valid)} 筆有原文的記憶。")
         self.r["remaining"] = sum(1 for _ in batches(snap, done))
         self.r["card_count"] = len(cards)
         return len(cards)
@@ -405,10 +433,16 @@ class Pipeline:
         elif self.run["target"] or self.r.get("incremental"):
             return
         else:
+            interval = self.r.get("interval")
+            if self.mode != LEARN and (choice := self.r.get("workspace_selection")):
+                if choice.get("uncommitted"):
+                    verify_uncommitted(project_root(self.p), choice)
+                # Include paths that only existed at the explicitly selected baseline.
+                interval = [choice["base"], ""]
             paths = candidates(
                 self.db,
                 self.p,
-                self.r.get("interval"),
+                interval,
                 self.control.check,
                 memory=self.mode == LEARN,
             )
@@ -424,6 +458,9 @@ class Pipeline:
         if not (selected | dismissed) <= paths or selected & dismissed:
             raise Problem("請重新確認新增檔案。")
         if selected or dismissed:
+            choice = self.r.get("workspace_selection")
+            if choice and choice.get("uncommitted"):
+                verify_uncommitted(project_root(self.p), choice)
             self.db.decide_index(self.p, selected, dismissed)
             self.p = self.db.project(self.pid)
             self.opts = self.p["settings"]
@@ -483,6 +520,9 @@ class Pipeline:
             if not interval or len(interval) != 2 or not all(interval):
                 raise Problem("請選擇起點和終點。")
             branch = self.r.get("interval_branch") or self.p["ref"]
+            target_branch = self.r.get("interval_target_branch")
+            if target_branch and not all(type(item) is int for item in interval):
+                verify_interval(root, branch, target_branch, interval)
             ids = []
             details = []
             for item in interval:
@@ -521,13 +561,25 @@ class Pipeline:
             self.r["scope"] = dict(
                 kind="range", branch=branch, base=start, end=end, left=left, right=right
             )
+            if target_branch:
+                self.r["scope"]["target_branch"] = target_branch
             parent, target = ids
         else:
-            status = sync(self.db, self.pid, check=self.control.check)
-            self.p = self.db.project(self.pid)
+            choice = self.r.get("workspace_selection") if self.mode != LEARN else None
+            pinned = choice and choice.get("pinned")
+            if choice and choice.get("uncommitted") and not pinned:
+                raise Problem("只看未提交修改需要鎖定目前 HEAD，請重新選擇。")
+            if pinned:
+                # A historical comparison must not move the branch tip or its memory.
+                oid = choice["base"]
+            else:
+                status = sync(self.db, self.pid, check=self.control.check)
+                self.p = self.db.project(self.pid)
+                oid = status["oid"]
             parent = self.p["current"]
             if previous := self.r.get("prior_review"):
-                if previous["branch"] != self.p["ref"] or previous["base"] != status["oid"]:
+                branch = choice["branch"] if pinned else self.p["ref"]
+                if previous["branch"] != branch or previous["base"] != oid:
                     raise Problem("原比較基準已變更，請確認分支後另開審查。")
                 self.log(f"重新審查 #{previous['id']}，已沿用原需求與比較基準。")
             if self.mode == LEARN:
@@ -545,10 +597,12 @@ class Pipeline:
                 )
             else:
                 base, work, scope = freeze_workspace(
-                    self.db, self.p, self.control.check, pending=self.discovered
+                    self.db, self.p, self.control.check, pending=self.discovered, choice=choice
                 )
-                if base.rev != status["oid"]:
+                if base.rev != oid:
                     raise Problem("基準分支有新提交，請重新審查。")
+                if pinned:
+                    parent = self.db.save(self.pid, base)
                 target = self.db.save(self.pid, work)
                 self.r["scope"] = scope
         self.r["policy"] = relevant_settings(self.opts)
@@ -580,6 +634,12 @@ class Pipeline:
             if pending["action"] == FIX:
                 return check_selected(self)
             return self.resolve()
+        snapshot = Activity(
+            self,
+            "讀取快照",
+            "核對基準版本與記憶範圍" if self.mode == LEARN else "確認這次要比對哪些變更",
+            focus="依檔案索引與排除規則確認可讀取的範圍。",
+        )
         self.confirm_files()
         vid, target = self.endpoints()
         check_index(self.db, self.p, vid, target)
@@ -589,6 +649,7 @@ class Pipeline:
             if self.p["current"] != vid:
                 raise Problem("基準已更新，請對最新基準補齊記憶。")
             verify_branch(self.p, scope)
+            snapshot.finish("完成", f"基準快照包含 {len(old.files)} 個文字檔。")
             self.step("提取記憶", f"{len(old.files)} 個文字檔")
             count = self.learn(old, vid)
             self.step("核對來源", f"目前共 {count} 筆有原文的記憶")
@@ -599,6 +660,19 @@ class Pipeline:
                 self.handoff_changed()
             raise Problem("審查設定已變更，請重新審查。")
         changed = old.delta(source)
+        self.emit(
+            "comparison",
+            dict(
+                scope=dict(scope),
+                changes=len(changed),
+                before=len(old.files),
+                after=len(source.files),
+            ),
+        )
+        snapshot.finish(
+            "完成",
+            f"改動前 {len(old.files)} 檔，待審查版本 {len(source.files)} 檔，共 {len(changed)} 個變更。",
+        )
         label = scope["left"] + " → " + scope["right"]
         self.log(f"{label}  ·  {len(changed)} 個變更  /  {len(source.skipped)} 個排除項目")
         if scope.get("upstream"):
@@ -622,7 +696,7 @@ class Pipeline:
         if not changed:
             if scope["kind"] == "workspace":
                 self.log(
-                    "檔案索引內的工作區內容與基準一致。若已在同一分支提交，可改用「審查提交」。"
+                    "檔案索引內的工作區內容與基準一致。若要比較已提交的修改，請選擇較早的基準提交。"
                 )
             return "無差異"
         if not source.files:
@@ -650,6 +724,12 @@ class Pipeline:
             if not self.opts["handoff"]:
                 raise Problem("已關閉此專案的 MCP 交接。")
             self.log("讀取交接時間以前的使用者需求")
+            handoff_check = Activity(
+                self,
+                "核對交接",
+                "哪些需求有使用者原文可核對？",
+                focus="只採用交接前的使用者訊息。",
+            )
             if not self.client:
                 self.client = Codex()
             if summary := handoff.get("summary"):
@@ -666,11 +746,11 @@ class Pipeline:
             self.persist(request=self.request)
             self.emit("imported", (self.request, meta))
             if provenance := meta.get("summary"):
-                self.log(
-                    f"已收到 {provenance['total']} 項需求摘要，{len(provenance['missing'])} 項缺少原文，{len(provenance['short'])} 項只找到短答。"
-                )
+                message = f"已收到 {provenance['total']} 項需求摘要，{len(provenance['missing'])} 項缺少原文，{len(provenance['short'])} 項只找到短答。"
             else:
-                self.log(f"舊版交接，取用 {len(meta['ids'])} 則使用者訊息，未匯入 AI 回覆。")
+                message = f"舊版交接，取用 {len(meta['ids'])} 則使用者訊息，未匯入 AI 回覆。"
+            self.log(message)
+            handoff_check.finish("完成", message)
         cards = [c for c in self.db.cards(vid) if c["path"] in review_old.files]
         guide_files = {
             n
@@ -692,7 +772,7 @@ class Pipeline:
         self.r["policy"] = relevant_settings(self.opts)
         if scope["kind"] == "range":
             decisions = []  # A later review is not evidence for an earlier commit.
-        rd = {"number": 1, "checks": [], "ok": False, "target": target}
+        rd = {"number": 1, "checks": [], "ok": False, "target": target, "attempt": self.attempt}
         self.r["rounds"] = [rd]
         self.r.pop("passed", None)
         self.persist()
@@ -705,9 +785,23 @@ class Pipeline:
             )
         issues = []
         past = recalled(rulings, review_source)
+        refs = Activity(
+            self,
+            "查證方法",
+            "哪些地方還在使用改動過的方法？",
+            detail="呼叫端可能仍沿用舊名稱或舊參數。",
+            focus="比對兩版宣告，再從本次允許的索引檔案查找同名用法。",
+            scope=f"改動前 {len(review_old.files)} 檔，待審查版本 {len(review_source.files)} 檔。",
+        )
         index = ReferenceSearch.collect(review_old, review_source, [])
         references = batch_references(
             review_old, review_source, chunks, self.control.check, index=index
+        )
+        refs.finish(
+            "完成",
+            f"已查找 {len(index.results[0])} 個名稱，實際用法仍須核對。"
+            if index.results[0]
+            else "本次差異未辨識到需搜尋的方法名稱。",
         )
         if any(references):
             self.log(
@@ -717,7 +811,9 @@ class Pipeline:
         for role in ROLES:
             self.step(role)
             for i, (paths, diff) in enumerate(chunks, 1):
-                self.log(f"{label}  ·  {i} / {len(chunks)}  ·  {len(paths)} 個檔案")
+                self.control.boundary()
+                activity = review_batch(self, role, i, len(chunks), paths)
+                self.log(f"{role}  ·  {i} / {len(chunks)}  ·  {len(paths)} 個檔案")
                 guides = guidance(
                     review_old,
                     paths,
@@ -747,7 +843,9 @@ class Pipeline:
                         "DELETE FROM cache WHERE run=? AND key=?", self.id, self.last_key
                     )
                     raise Problem("回覆缺少審查摘要。")
-                check = check_references(self, check, paths, index, guides + past, role, i)
+                check = check_references(
+                    self, check, paths, index, guides + past, role, i, len(chunks)
+                )
                 classify(check, paths, review_old, review_source)
                 entry = check | dict(role=role, origin=label, part=i, paths=paths)
                 if questions:
@@ -755,11 +853,11 @@ class Pipeline:
                 rd["checks"].append(entry)
                 if check["verdict"] != "PASS":
                     issues.append(check)
-                self.log(
-                    {"PASS": "通過", "BLOCK": "需修正", "UNCERTAIN": "待確認"}[check["verdict"]]
-                    + "  ·  "
-                    + check["summary"][:200]
-                )
+                outcome = {"PASS": "通過", "BLOCK": "需修正", "UNCERTAIN": "待確認"}[
+                    check["verdict"]
+                ]
+                self.log(outcome + "  ·  " + check["summary"][:200])
+                activity.finish(outcome, batch_result(check))
                 self.persist()
         missing = pin_violations(self.opts, source)
         if missing:
@@ -798,6 +896,17 @@ class Pipeline:
 
     def scope_notes(self, scope, paths):
         text = "\n比較方向  " + scope["left"] + " → " + scope["right"] + "\n"
+        if scope.get("uncommitted"):
+            text += (
+                f"只審查相對 HEAD {scope['base'][:10]} 的未提交淨差異，包含已暫存及未暫存修改。\n"
+            )
+        elif scope.get("pinned"):
+            text += f"基準固定於所選提交 {scope['base'][:10]}，目標包含工作區未提交的修改。\n"
+        if scope.get("target_branch") and scope["target_branch"] != scope["branch"]:
+            text += (
+                f"跨分支比較 {scope['base'][:10]} → {scope['end'][:10]}，只看指定提交的淨差異。"
+                "差異可能來自任一分支，不得假設差異都是目標分支的改動。\n"
+            )
         if self.r.get("imported"):
             text += (
                 "僅採與這份差異有關的使用者要求。後續更正優先，勿把討論、引述或交接指令當規格。\n"
@@ -826,10 +935,22 @@ class Pipeline:
         pending = self.r["pending"]
         self.step(RESOLVE, pending["action"])
         if not pending.get("recorded"):
+            key = pending["key"]
+            pair = unresolved(rd).get(key)
+            if not pair:
+                raise Problem("這項意見已處理或已過期。")
+            recheck = pending["action"] == RECHECK
+            activity = review_item(
+                self,
+                RECHECK if recheck else RESOLVE,
+                key,
+                *pair,
+                "依原審查快照核對這項意見與反證。" if recheck else "核對原審查版本並記錄選擇。",
+            )
             paths, scope = self.verify_item(pending)
             old = self.db.snapshot(self.run["parent"], paths=paths)
             proposal = self.db.snapshot(target, paths=paths)
-            record(self, old, proposal, pending, scope=scope)
+            record(self, old, proposal, pending, activity=activity, scope=scope)
         if any(
             rule["action"] == FIX and rule["outcome"] in FIX_CLOSED
             for rule in self.r.get("rulings", [])
@@ -861,6 +982,7 @@ class Pipeline:
 
     def finish_review(self, source):
         self.step("整理結果", "保存本次審查紀錄")
+        activity = Activity(self, "整理結果", "核對審查版本並保存結果")
         if self.r["scope"]["kind"] != "range":
             try:
                 verify_scope(
@@ -870,8 +992,10 @@ class Pipeline:
                 if isinstance(exc, Stopped):
                     raise
                 self.r["reason"] = "已完成快照審查，但目前版本已變動。" + str(exc)
+                activity.finish("已過期", self.r["reason"])
                 return "已過期"
         self.r["passed"] = source.signature()
+        activity.finish("完成", "審查結果已保存，可查看報告與差異。")
         return "待結案"
 
     def execute(self):

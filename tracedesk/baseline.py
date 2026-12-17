@@ -28,6 +28,45 @@ def branch_ref(name):
     return "refs/heads/" + name
 
 
+def _on_mainline(root, oid, tip):
+    """Match commit_page's first-parent history, including across merge commits."""
+    if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        raise Problem("請選擇完整的提交版本。")
+    # Excluding only first-parent history keeps merged side branches out of the picker.
+    return oid == tip or not git(
+        root,
+        "rev-list",
+        "--first-parent",
+        "--exclude-first-parent-only",
+        "--max-count=1",
+        oid,
+        "^" + tip,
+        "--",
+    )
+
+
+def verify_commit(root, branch, oid):
+    if branch == "分離 HEAD":
+        current, tip = head(root)
+        if current != branch:
+            raise Problem("工作分支已變更，請重新選擇提交。")
+    else:
+        tip = resolve_ref(root, branch_ref(branch))
+    if not _on_mainline(root, oid, tip):
+        raise Problem("所選提交不在分支主線上，請重新選擇。")
+
+
+def verify_interval(root, branch, target_branch, interval):
+    start, end = interval
+    if start == end:
+        raise Problem("比較基準與審查目標是同一筆提交，請選擇不同版本。")
+    verify_commit(root, target_branch, end)
+    if branch != target_branch:
+        verify_commit(root, branch, start)
+    elif not _on_mainline(root, start, end):
+        raise Problem("同分支的比較基準必須是目標主線上較早的提交。")
+
+
 def branches(root):
     if not git_root(root):
         return []
@@ -250,6 +289,7 @@ def sync(db, pid, name=None, check=lambda: None):
             ref=p["ref"],
             names=[],
             head="",
+            tip="",
             oid="",
             title=FIXED,
             pending=None,
@@ -308,10 +348,12 @@ def sync(db, pid, name=None, check=lambda: None):
         pending = dict(
             start=start["rev"], end=oid, old=start["id"], new=vid, left=left, right=title
         )
+    active, tip = head(root)
     return dict(
         ref=ref,
         names=names,
-        head=head(root)[0],
+        head=active,
+        tip=tip,
         oid=oid,
         title=title,
         pending=pending,
@@ -443,15 +485,56 @@ def workspace_scope(root, ref, base, work, patterns, check=lambda: None, at_head
     return scope
 
 
-def freeze_workspace(db, p, check=lambda: None, *, pending=None):
+def project_ref(scope):
+    """HEAD-only comparisons do not change the project's tracked branch."""
+    return scope.get("project_ref") if scope.get("uncommitted") else scope.get("branch")
+
+
+def verify_uncommitted(root, selection):
+    # A historical commit on the same branch would include committed work.
+    current = head(root)
+    if (
+        not selection.get("pinned")
+        or not current[1]
+        or current != (selection.get("head"), selection.get("tip"))
+        or current != (selection.get("branch"), selection.get("base"))
+    ):
+        raise Problem("工作分支或 HEAD 已變更，請重新整理後再選擇只看未提交修改。")
+    return current
+
+
+def freeze_workspace(db, p, check=lambda: None, *, pending=None, choice=None):
     root = project_root(p)
-    ref, base = current_base(db, p, check)
-    start = head(root)
+    pinned = bool(choice and choice.get("pinned"))
+    uncommitted = bool(choice and choice.get("uncommitted"))
+    if choice and not uncommitted and choice["branch"] != p["ref"]:
+        raise Problem("比較基準已變更，請重新整理後確認。")
+    start = verify_uncommitted(root, choice) if uncommitted else None
+    if pinned:
+        ref = choice["branch"]
+        if not uncommitted:
+            verify_commit(root, ref, choice["base"])
+        base = capture(
+            root, choice["base"], p["patterns"], check, allowed=index_paths(p), pending=pending
+        )
+    else:
+        ref, base = current_base(db, p, check)
+    start = start or head(root)
+    if choice:
+        if choice["base"] != base.rev:
+            raise Problem("比較基準已變更，請重新整理後確認。")
+        if start[0] != choice["head"] or start[1] != choice.get("tip", start[1]):
+            raise Problem("工作區分支或提交已變更，請重新整理後確認。")
     work = capture(
         root, patterns=p["patterns"], check=check, allowed=index_paths(p), pending=pending
     )
     scope = workspace_scope(root, ref, base, work, p["patterns"], check, start)
-    if start != head(root) or (base.rev and resolve_ref(root, branch_ref(ref)) != base.rev):
+    if choice:
+        scope["pinned"] = pinned
+        if uncommitted:
+            scope.update(uncommitted=True, project_ref=p["ref"], right="工作區（只看未提交修改）")
+        verify_branch(p, scope)
+    elif start != head(root) or (base.rev and resolve_ref(root, branch_ref(ref)) != base.rev):
         raise Problem("讀取時工作分支或基準已改變，請重新交接。")
     return base, work, scope
 
@@ -460,6 +543,8 @@ def item_scope(p, scope):
     """An unrelated repair may be committed on the same work branch.
     Keep the frozen baseline, branch name and any detached HEAD fixed.
     """
+    if scope.get("uncommitted"):
+        return scope
     if scope.get("kind") == "workspace" and scope.get("tip") and scope["head"] != "分離 HEAD":
         branch, tip = head(project_root(p))
         if branch != scope["head"]:
@@ -472,7 +557,12 @@ def verify_branch(p, scope):
     if scope["kind"] == "range":
         return
     root = project_root(p)
-    if scope.get("base"):
+    if scope.get("uncommitted"):
+        verify_uncommitted(root, scope)
+        return
+    if scope.get("pinned"):
+        verify_commit(root, scope["branch"], scope["base"])
+    elif scope.get("base"):
         if resolve_ref(root, branch_ref(scope["branch"])) != scope["base"]:
             raise Problem("基準分支有新提交，請重新審查。")
     if "tip" in scope and head(root) != (scope["head"], scope["tip"]):

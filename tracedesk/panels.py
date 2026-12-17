@@ -23,8 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .activity import compact
+from .activity_history import ActivityHistory
+from .activity_view import ShortLine
 from .baseline import candidates
-from .brief import business_report, summarize_legacy
+from .brief import business_report, selected_comparison, summarize_legacy
 from .display_order import excluded_text, path_key
 from .dispute_ui import BatchReviewDialog, FindingDetail, caption, location
 from .disputes import (
@@ -375,6 +378,8 @@ class ResultDialog(QDialog):
         self.technical = view(report(db, rid))
         tabs.addTab(self.technical, "技術詳情")
         r = run["result"]
+        scope = r.get("scope", {})
+        cross_branch = scope.get("target_branch") and scope["target_branch"] != scope.get("branch")
         rd = (r.get("rounds") or [{}])[-1]
         retry_dispute = (
             state in ("失敗", "已停止", "中斷")
@@ -396,9 +401,8 @@ class ResultDialog(QDialog):
             if run["source"] and run["source"] != run["target"] and not r.get("scope"):
                 tabs.addTab(ChangesPanel(db.snapshot(run["source"]), new), "舊版提案")
             if mode != LEARN:
-                tabs.addTab(
-                    ChangesPanel(db.snapshot(run["parent"]), new, scope=r.get("scope")), "檔案差異"
-                )
+                self.changes = ChangesPanel(db.snapshot(run["parent"]), new, scope=r.get("scope"))
+                tabs.addTab(self.changes, "檔案差異")
                 if mode == LOCAL:
                     tabs.setCurrentIndex(tabs.count() - 1)
             if coverage := recorded_scope(db, run):
@@ -411,22 +415,24 @@ class ResultDialog(QDialog):
                     "排除範圍",
                 )
         log = "\n".join(e["stamp"][11:19] + "   " + e["message"] for e in db.events(rid))
-        tabs.addTab(view(log, True), "執行紀錄")
+        self.activity = ActivityHistory(self, run, log)
+        tabs.addTab(self.activity, "執行紀錄")
         export = btn("匯出報告", self.export_report, "link")
         copy = btn(
             "複製報告", lambda: QApplication.clipboard().setText(self.report_text()), "plain"
         )
 
         def labels(_):
-            details = tabs.currentWidget() is self.technical
-            export.setText("匯出技術詳情" if details else "匯出報告")
-            copy.setText("複製技術詳情" if details else "複製報告")
+            name = {self.technical: "技術詳情", self.activity: "執行紀錄"}.get(
+                tabs.currentWidget(), "報告"
+            )
+            export.setText("匯出" + name)
+            copy.setText("複製" + name)
 
         tabs.currentChanged.connect(labels)
         self.log_text = log
         actions = put(row(), export, None, copy, btn("關閉", self.reject, "plain"))
         if not busy:
-            scope = r.get("scope", {})
             workspace = mode == REVIEW_ONLY and scope.get("kind") == "workspace"
             if workspace and state not in ("排隊中", "執行中"):
                 put(
@@ -438,7 +444,9 @@ class ResultDialog(QDialog):
                     ),
                 )
             branch = (
-                db.branch(run["project"], scope["branch"]) if scope.get("kind") == "range" else None
+                db.branch(run["project"], scope["branch"])
+                if scope.get("kind") == "range" and not cross_branch
+                else None
             )
             if (
                 state == "無差異"
@@ -490,9 +498,25 @@ class ResultDialog(QDialog):
                         "primary",
                     ),
                 )
+        project = db.project(run["project"])["label"]
+        direction = ShortLine(middle=True)
+        direction.setObjectName("muted")
+        direction.show_text(
+            selected_comparison(scope, commits=False)
+            or scope.get("head")
+            or scope.get("branch", "")
+        )
         put(
             col(self, 12, 18),
-            put(row(), label(f"#{rid}   {mode}", "section"), None, title),
+            put(
+                row(),
+                label(f"#{rid}   {mode}", "section"),
+                12,
+                label(compact(project, 24), "muted"),
+                8,
+                (direction, 1),
+                title,
+            ),
             tabs,
             actions,
         )
@@ -509,12 +533,16 @@ class ResultDialog(QDialog):
         self.rewrite.setVisible(brief.can_summarize)
 
     def report_text(self):
+        if self.tabs.currentWidget() is self.activity:
+            return self.activity.full_text()
         if self.tabs.currentWidget() is self.technical:
             return self.technical.toPlainText()
         return self.summary
 
     def export_report(self):
-        if self.tabs.currentWidget() is self.technical:
+        if self.tabs.currentWidget() is self.activity:
+            save_text(self, f"trace-{self.rid}-activity.txt", self.report_text())
+        elif self.tabs.currentWidget() is self.technical:
             save_text(
                 self,
                 f"trace-{self.rid}-details.md",

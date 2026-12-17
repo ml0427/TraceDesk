@@ -171,6 +171,7 @@ class Control:
     def __init__(self):
         self.stop = threading.Event()
         self.pause = threading.Event()
+        self.paused = threading.Event()
 
     def check(self):
         if self.stop.is_set():
@@ -178,9 +179,14 @@ class Control:
 
     def boundary(self):
         self.check()
-        while self.pause.is_set():
-            self.stop.wait(0.15)
-            self.check()
+        if self.pause.is_set():
+            self.paused.set()
+            try:
+                while self.pause.is_set():
+                    self.stop.wait(0.15)
+                    self.check()
+            finally:
+                self.paused.clear()
 
 
 def run_process(args, cwd, data, control, timeout, on_line, env=None):

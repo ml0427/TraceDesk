@@ -621,7 +621,10 @@ class Store:
             ).fetchone()
             if not row:
                 raise Problem("這筆任務並非空白的提交範圍。")
-            branch = json.loads(row["result"])["scope"]["branch"]
+            scope = json.loads(row["result"])["scope"]
+            branch = scope["branch"]
+            if scope.get("target_branch", branch) != branch:
+                raise Problem("跨分支比較無法核對單一分支的待核對提交。")
             changed = db.execute(
                 "UPDATE branches SET anchor=tip WHERE project=? AND ref=? AND anchor=? AND tip=?",
                 (row["project"], branch, row["parent"], row["target"]),
@@ -631,6 +634,8 @@ class Store:
             db.execute("UPDATE runs SET state='已核對',updated=? WHERE id=?", (now(), rid))
 
     def conclude(self, rid):
+        from .baseline import project_ref
+
         with self.connection(True) as db:
             row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
             if row["state"] != "待結案" or not row["target"]:
@@ -643,11 +648,19 @@ class Store:
                 raise Problem("版本與專案不符。")
             if scope["kind"] == "range":
                 # A different range must never clear the outstanding interval.
-                db.execute(
-                    """UPDATE branches SET anchor=tip
-                       WHERE project=? AND ref=? AND anchor=? AND tip=?""",
-                    (pid, scope["branch"], row["parent"], row["target"]),
-                )
+                if scope.get("target_branch", scope["branch"]) == scope["branch"]:
+                    db.execute(
+                        """UPDATE branches SET anchor=tip
+                           WHERE project=? AND ref=? AND anchor=? AND tip=?""",
+                        (pid, scope["branch"], row["parent"], row["target"]),
+                    )
+            elif scope.get("pinned"):
+                if not db.execute(
+                    """SELECT p.id FROM projects p JOIN versions v ON p.id=v.project
+                       WHERE p.id=? AND p.ref=? AND v.id=? AND v.rev=?""",
+                    (pid, project_ref(scope), row["parent"], scope["base"]),
+                ).fetchone():
+                    raise Problem("基準分支或指定提交已變動，請重新審查。")
             elif not db.execute(
                 "SELECT id FROM projects WHERE id=? AND current=? AND ref=?",
                 (pid, row["parent"], scope["branch"]),

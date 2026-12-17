@@ -2,7 +2,8 @@
 
 from pathlib import PurePosixPath
 
-from .baseline import effective_index, head
+from .activity import path_list, review_item
+from .baseline import effective_index, head, verify_uncommitted
 from .changes import hidden_paths, project_root
 from .disputes import FIX, FIX_CLOSED, LIMITED, RECHECK, describe, record, unresolved
 from .files import Problem, capture
@@ -169,6 +170,9 @@ def check_one(pipe):
         raise Problem("這項問題已處理。")
     check, finding = pair
     pipe.step(FIX, finding["issue"][:100])
+    activity = review_item(
+        pipe, "單項複核", key, check, finding, "比對原審查快照與最新工作區，只查本項相關檔案。"
+    )
     prior = [x for x in r.get("rulings", []) if x["key"] == key]
     history = "\n".join(describe(x) for x in prior)[-5000:]
     # A previous model's diagnosis may mention the wrong file. Use the
@@ -176,7 +180,7 @@ def check_one(pipe):
     query = item_query(finding, pending, prior)
     paths, guides, search = selected_paths(pipe, check, finding, query)
     root = project_root(pipe.p)
-    start = head(root)
+    start = verify_uncommitted(root, scope) if scope.get("uncommitted") else head(root)
     if start[0] != scope["head"] or (start[0] == "分離 HEAD" and start[1] != scope["tip"]):
         raise Problem("工作分支不同，請切回原工作分支再複核。")
     scope = scope | {"tip": start[1]}
@@ -282,6 +286,10 @@ def check_one(pipe):
     if room < 6000:
         raise Problem("複核資料過長，請縮短反證或規範以保留原始程式。")
     now = source_context(current, ordered, query, room, finding=finding)
+    activity.scope = (
+        f"最新工作區候選 {len(ordered)} 檔，僅核對節錄的 {len(now):,} 字（含標題）　"
+        + path_list(ordered)
+    )
     prompt += "\n" + now
     decision = pipe.ask(
         prompt, FIX_RESULT, f"fix:{key}:{current.signature()}:{len(r.get('rulings', []))}"
@@ -306,5 +314,5 @@ def check_one(pipe):
             outcome="證據不足", reason="找不到可核對的最新原文，這項問題仍保留。", path="", quote=""
         )
     decision = dict(decision, reviewed_version=pipe.db.save(pipe.pid, current))
-    record(pipe, original, current, pending, fix_result=decision)
+    record(pipe, original, current, pending, activity=activity, fix_result=decision)
     return finish(pipe, rd)

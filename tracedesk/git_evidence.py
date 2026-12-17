@@ -2,7 +2,7 @@
 
 import re
 
-from .baseline import verify_branch
+from .baseline import project_ref, verify_branch
 from .changes import project_root
 from .files import SECRET, Problem, git, safe_name
 
@@ -10,7 +10,7 @@ from .files import SECRET, Problem, git, safe_name
 def _facts(p, scope, paths):
     if not scope or scope.get("kind") != "workspace" or scope.get("unrelated"):
         return {}
-    if not scope.get("head") or not scope.get("branch") or scope["branch"] != p.get("ref"):
+    if not scope.get("head") or not scope.get("branch") or project_ref(scope) != p.get("ref"):
         return {}
     base, tip = scope.get("base"), scope.get("tip")
     if not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid or "") for oid in (base, tip)):

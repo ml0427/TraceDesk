@@ -2,6 +2,7 @@
 
 import re
 
+from .activity import Activity, concern, lookup_focus, path_list, question
 from .knowledge import HEADER, STR, enum, obj
 from .method_context import method_names
 from .references import CALL, DECLARATION, METHOD_REFERENCE, finding_names
@@ -55,7 +56,7 @@ def implementation_question(finding):
     return any(_CODE.search(finding.get(k, "")) for k in ("action", "fix", "evidence"))
 
 
-def _implementation(pipe, finding, lookup, guides, role, part, index):
+def _implementation(pipe, finding, lookup, guides, role, part, index, activity):
     old, new = lookup.snapshots
     path = finding["path"]
     query = "\n".join(
@@ -70,7 +71,9 @@ def _implementation(pipe, finding, lookup, guides, role, part, index):
     # Bind statements to the exact frozen scope, never the live workspace.
     _, linked = linked_implementation(new, finding, paths, query)
     ordered = list(dict.fromkeys([*paths, *linked]))
+    activity.scope = "候選檔案（不代表已逐檔查閱）　" + path_list(ordered)
     pipe.log(f"補查實作  ·  {role}  ·  第 {part} 批第 {index} 項")
+    before = source_context(old, ordered, query, 12000, compare=new, finding=finding)
     prompt = "\n".join(
         [
             HEADER,
@@ -85,7 +88,7 @@ def _implementation(pipe, finding, lookup, guides, role, part, index):
             dump(finding),
             finding_diff(old, new, finding),
             "改動前",
-            source_context(old, ordered, query, 12000, compare=new, finding=finding),
+            before,
             "待審查版本的相關實作",
         ]
     )
@@ -93,6 +96,9 @@ def _implementation(pipe, finding, lookup, guides, role, part, index):
     if room < 6000:
         return None, "", "本項相關實作超出可查證範圍。"
     body = source_context(new, ordered, query, room, finding=finding)
+    activity.scope += (
+        f"。只核對提供的節錄，改動前 {len(before):,} 字、待審查版本 {len(body):,} 字（含標題）。"
+    )
     ans = pipe.ask(
         prompt + "\n" + body, IMPLEMENTATION_DECISION, f"implementation:{part}:{role}:{index}"
     )
@@ -113,6 +119,10 @@ def _implementation(pipe, finding, lookup, guides, role, part, index):
             return _insufficient(finding, "補查指出具體問題，但無法對應到相關原文。"), "", ""
         return None, "", "補查結論無法在本次原文核對，未判為已驗證。"
     fact = f"{reason}（{target}，{quote}）"
+    source = new.files[target]
+    if source.count(quote) == 1:
+        at = source.count("\n", 0, source.index(quote)) + 1
+        activity.scope += f"\n引文位置　{target} 第 {at} 行。"
     if outcome == "疑慮排除":
         return None, fact, ""
     business = outcome == "業務選擇"
@@ -205,7 +215,7 @@ def _proof(search, excerpts, target, quote, outcome):
     return None
 
 
-def _one(pipe, finding, lookup, guides, role, part, index):
+def _one(pipe, finding, lookup, guides, role, part, index, activity):
     old, new = lookup.snapshots
     path = finding["path"]
     names = finding_names(old, new, finding)
@@ -219,6 +229,17 @@ def _one(pipe, finding, lookup, guides, role, part, index):
     search = lookup.select(names, pipe.control.check)
     excerpts = {}
     report = search.render(24000, main=path, excerpts=excerpts)
+    activity.scope = "\n".join(
+        [
+            activity.scope,
+            *(
+                f"{name}　改動前 {before.summary()}\n待審查版本 {search.results[1][name].summary()}"
+                for name, before in list(search.results[0].items())[:8]
+            ),
+        ]
+    )
+    if len(names) > 8:
+        activity.scope += f"\n另有 {len(names) - 8} 個名稱未列出統計。"
     prompt = "\n".join(
         [
             HEADER,
@@ -300,7 +321,17 @@ issue 和 action 分別用一句白話交代影響和必要行動。question 僅
     ), ""
 
 
-def check_references(pipe, check, paths, lookup, guides, role, part):
+def _finish(activity, updated, proof, limitation, key):
+    if limitation:
+        activity.finish("查證受限", limitation)
+    elif updated:
+        outcome = "需修正" if updated["level"] == "阻擋" else "待確認"
+        activity.finish(outcome, updated["evidence"], key=key)
+    else:
+        activity.finish("已排除", proof)
+
+
+def check_references(pipe, check, paths, lookup, guides, role, part, total):
     """Bound follow-ups to one lookup of each kind, preserving the cached first pass."""
     kept, resolved, limitations = [], [], []
     touched = False
@@ -322,22 +353,51 @@ def check_references(pipe, check, paths, lookup, guides, role, part):
             # Let the standard location and evidence checks handle invalid replies.
             kept.append(finding | {"level": "待確認"})
             continue
-        if code_lookup:
-            updated, proof, limitation = _implementation(
-                pipe, finding, lookup, guides, role, part, index
+        # Only retained findings get positional dispute keys. The source index
+        # may differ from that position when a previous concern was ruled out.
+        rd = pipe.r["rounds"][-1]
+        key = f"{rd['number']}.{len(rd['checks'])}.{len(kept)}"
+        target = dict(
+            title=question(finding),
+            path=path,
+            line=finding["line"],
+            role=role,
+            part=part,
+            total=total,
+            detail=concern(finding),
+        )
+        updated, limitation = finding, ""
+        if not code_lookup:
+            pipe.control.boundary()
+            old, new = lookup.snapshots
+            activity = Activity(
+                pipe,
+                "補查引用",
+                focus=lookup_focus(finding),
+                scope=f"可查範圍含未改動檔案，改動前 {len(old.files)} 檔、待審查版本 {len(new.files)} 檔。原文僅節錄部分位置。",
+                **target,
             )
-        else:
-            updated, proof = _one(pipe, finding, lookup, guides, role, part, index)
-            limitation = ""
-            if (
+            updated, proof = _one(pipe, finding, lookup, guides, role, part, index, activity)
+            code_lookup = (
                 updated
                 and implementation_question(updated)
                 and updated["action"]
                 and _CODE.search(updated["action"])
-            ):
-                updated, proof, limitation = _implementation(
-                    pipe, updated, lookup, guides, role, part, index
-                )
+            )
+            _finish(activity, updated, proof, "", "" if code_lookup else key)
+            target.update(goal=activity.goal)
+        if code_lookup:
+            pipe.control.boundary()
+            activity = Activity(
+                pipe,
+                "補查實作",
+                focus=lookup_focus(updated, implementation=True),
+                **target,
+            )
+            updated, proof, limitation = _implementation(
+                pipe, updated, lookup, guides, role, part, index, activity
+            )
+            _finish(activity, updated, proof, limitation, key)
         if limitation:
             limitations.append(f"{path}:{finding['line']}　{limitation}")
             continue

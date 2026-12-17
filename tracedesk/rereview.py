@@ -1,6 +1,6 @@
 """Carry review questions, never old verdicts or file bodies, into a fresh review."""
 
-from .baseline import effective_index
+from .baseline import effective_index, project_ref
 from .disputes import CONFIRM, FIX, RECHECK, items
 from .files import Problem
 
@@ -10,10 +10,18 @@ def prepare(project, run, dispute=None):
     scope = result.get("scope", {})
     if run["project"] != project["id"] or scope.get("kind") != "workspace":
         raise Problem("請選擇同一個專案的工作區審查。")
-    if project["ref"] != scope["branch"]:
-        raise Problem(f"請先切回原比較基準「{scope['branch']}」，再重新審查。")
+    if project["ref"] != project_ref(scope):
+        raise Problem(f"請先切回原比較基準「{project_ref(scope)}」，再重新審查。")
     prior = dict(id=run["id"], branch=scope["branch"], base=scope["base"], questions=[])
     initial = {"prior_review": prior}
+    if scope.get("pinned"):
+        # Recheck the latest work on the same branch against the original fixed commit.
+        choice = dict(branch=scope["branch"], base=scope["base"], pinned=True, head=scope["head"])
+        if scope.get("uncommitted"):
+            choice.update(uncommitted=True, tip=scope["tip"])
+        elif scope["head"] == "分離 HEAD":
+            choice["tip"] = scope["tip"]
+        initial["workspace_selection"] = choice
     if result.get("imported"):
         initial["imported"] = result["imported"]
     rd = (result.get("rounds") or [{}])[-1]

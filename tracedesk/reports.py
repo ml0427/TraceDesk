@@ -29,7 +29,14 @@ def report(store, rid):
         "",
     ]
     if scope.get("title"):
-        out += ["基準  " + scope["title"]]
+        caption = (
+            "工作區 HEAD"
+            if scope.get("uncommitted")
+            else "固定基準"
+            if scope.get("pinned")
+            else "基準"
+        )
+        out += [caption + "  " + scope["title"]]
     if prior := r.get("prior_review"):
         out += [f"重新審查  #{prior['id']}  ·  重新讀取工作區，未沿用原裁決"]
         for q in prior["questions"]:
@@ -37,8 +44,12 @@ def report(store, rid):
             out.extend("反證  " + note for note in q["notes"])
     if scope.get("head"):
         out += ["工作分支  " + scope["head"]]
-    if scope.get("kind") == "range" and r.get("interval_branch"):
-        out += ["比較分支  " + r["interval_branch"]]
+    if scope.get("kind") == "range":
+        source = scope.get("branch") or r.get("interval_branch")
+        target = scope.get("target_branch")
+        if source:
+            pair = f"{source}  →  {target}" if target and target != source else source
+            out += ["比較分支  " + pair]
     if scope.get("base"):
         out += ["起點提交  " + scope["base"]]
     if scope.get("end"):

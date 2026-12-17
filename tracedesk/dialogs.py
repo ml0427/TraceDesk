@@ -654,7 +654,7 @@ class IntervalDialog(QDialog):
             label(
                 "只比較兩次提交之間的淨差異，不含未提交的修改。遠端分支使用本機已下載的紀錄。"
                 if not pending
-                else "沿用原來的起點和終點。要選擇其他範圍，請從「審查提交」重新開啟。",
+                else "沿用原來的起點和終點。要選擇其他範圍，請回工作台調整比較基準與審查目標。",
                 "muted",
                 True,
             ),
@@ -671,7 +671,10 @@ class IntervalDialog(QDialog):
         if pending:
             self.interval_branch = pending.get("branch", "")
             origin = "歷史盤點" if pending.get("custom") else "待核對提交"
-            self.branch.addItem(origin + "  ·  " + self.interval_branch)
+            direction = self.interval_branch
+            if pending.get("target_branch") and pending["target_branch"] != direction:
+                direction += "  →  " + pending["target_branch"]
+            self.branch.addItem(origin + "  ·  " + direction)
             for pick, pos, title, key in [
                 (self.first, "start", "left", "old"),
                 (self.last, "end", "right", "new"),

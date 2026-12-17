@@ -2,6 +2,7 @@
 
 from pathlib import PurePosixPath
 
+from .activity import path_list
 from .files import Problem, digest
 from .knowledge import HEADER, STR, enum, guidance, obj, related
 from .method_context import method_names
@@ -134,7 +135,7 @@ def named_paths(snap, text):
     ]
 
 
-def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
+def adjudicate(pipe, old, candidate, check, finding, note, key, facts, *, activity=None):
     previous = [describe(r) for r in pipe.r.get("rulings", []) if r["key"] == key]
     history = "\n".join(previous)[-4500:]
     notes = [r["note"] for r in pipe.r.get("rulings", []) if r["key"] == key]
@@ -176,6 +177,7 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts):
     guides += shared
     rd = pipe.r["rounds"][-1]
     test = rd.get("test")
+    before = source_context(old, list(dict.fromkeys(paths + refs)), query, 12000, finding=finding)
     parts = [
         HEADER,
         """你是全新的第三方複核者。只裁決下列一項爭議，不改程式，不延續前一輪結論。
@@ -202,13 +204,19 @@ reason 先用白話交代對使用者的影響及實際依據。若只是缺少�
         finding_diff(old, candidate, finding),
         "原審查快照的索引搜尋（僅代表當時兩版的核准範圍）\n" + search if search else "",
         "比較基準原文",
-        source_context(old, list(dict.fromkeys(paths + refs)), query, 12000, finding=finding),
+        before,
         "本次待審查版本原文",
     ]
     room = min(42000, 114000 - len("\n".join(parts)))
     if room < 6000:
         raise Problem("複核資料過長，請縮短反證或規範以保留原始程式。")
-    parts.append(source_context(candidate, ordered, query, room, finding=finding))
+    after = source_context(candidate, ordered, query, room, finding=finding)
+    parts.append(after)
+    if activity:
+        activity.scope = (
+            f"原審查快照節錄（含標題）　比較基準 {len(before):,} 字、待審查版本 {len(after):,} 字。"
+            f"候選檔案（不代表已逐檔查閱）　{path_list(ordered)}"
+        )
     evidence = pipe.ask(
         "\n".join(parts), VERDICT, f"resolve:{key}:{len(pipe.r.get('rulings', []))}"
     )
@@ -228,7 +236,7 @@ reason 先用白話交代對使用者的影響及實際依據。若只是缺少�
     return evidence
 
 
-def record(pipe, old, candidate, pending, *, fix_result=None, scope=None):
+def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=None):
     rd = pipe.r["rounds"][-1]
     key = pending["key"]
     pair = unresolved(rd).get(key)
@@ -249,7 +257,9 @@ def record(pipe, old, candidate, pending, *, fix_result=None, scope=None):
         excluded = pipe.r.get("ignored_changes", [])
         original, current = review_view(old, excluded), review_view(candidate, excluded)
         facts = evidence(pipe.p, scope, [path] if path else original.delta(current))
-        decision = adjudicate(pipe, original, current, check, finding, note, key, facts)
+        decision = adjudicate(
+            pipe, original, current, check, finding, note, key, facts, activity=activity
+        )
         decision["git_evidence"] = facts
     # check_one has already crossed its last pause point and reread the live files.
     if action != FIX:
@@ -296,6 +306,7 @@ def record(pipe, old, candidate, pending, *, fix_result=None, scope=None):
         check.setdefault("resolved", []).append(key)
         check["cleared"] = not any(c is check for c, _ in unresolved(rd).values())
     pending["recorded"] = True
+    activity.finish(outcome, decision["reason"])
     pipe.persist()
     pipe.log(outcome + "  ·  " + decision["reason"][:300])
     pipe.emit("checks", dict(rd))
