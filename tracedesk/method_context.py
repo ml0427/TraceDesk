@@ -10,17 +10,20 @@ _WORD = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _CALL = re.compile(r"\s*\(")
 _ENTITY = re.compile(r"&#(?:[xX][A-Fa-f0-9]{1,6}|[0-9]{1,7});")
 _CONTROL = {"if", "while", "do", "for", "try", "catch", "switch", "return", "throw", "new"}
+_VISIBILITY = re.compile(r"\s*\(\s*(?:super|self|crate|in\b[^()]*)\s*\)")
 
 
 def method_names(query: str) -> list[str]:
-    """Find lowerCamelCase names even next to Chinese text, plus explicit calls."""
+    """Find lowerCamelCase and snake_case names next to Chinese text, plus explicit calls."""
     query = _ENTITY.sub(lambda m: html.unescape(m[0]), query)
     found = {}
     for match in _WORD.finditer(query):
         name = match.group()
-        if name in _CONTROL:
+        if name in _CONTROL or (name == "pub" and _VISIBILITY.match(query, match.end())):
             continue
-        if (name[0].islower() and not name.islower()) or _CALL.match(query, match.end()):
+        if (name[0].islower() and (not name.islower() or "_" in name)) or _CALL.match(
+            query, match.end()
+        ):
             found[name] = None
     return list(found)
 

@@ -5,10 +5,84 @@ from html import escape
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QPlainTextEdit, QTextBrowser
 
+from .baseline import check_mainline, fix_tip
+from .changes import project_root
 from .disputes import FIX, item_level
 from .engine import check_request
-from .files import Problem
-from .ui_kit import BLUE, DIM, GOLD, MINT, btn, col, info, label, put, row
+from .files import Problem, commit_page
+from .ui_kit import BLUE, DIM, GOLD, MINT, Job, btn, col, combo, info, label, put, row
+
+
+class CommitFixDialog(QDialog):
+    def __init__(self, parent, project, scope):
+        super().__init__(parent)
+        self.setWindowTitle("複核已提交修正")
+        self.resize(620, 230)
+        self.project = project
+        self.scope = scope
+        self.next_oid = ""
+        self.pick = combo([])
+        self.pick.setAccessibleName("修正提交")
+        self.pick.setSizeAdjustPolicy(
+            self.pick.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.status = label("", "muted", True)
+        self.more = btn("載入更早的提交", self.load)
+        self.start = btn("開始單項複核", self.accept, "primary")
+        branch = scope.get("target_branch") or scope["branch"]
+        put(
+            col(self, 10, 18),
+            label(f"原審查終點  ·  {branch}  ·  {scope['end'][:10]}", "section"),
+            label("選擇修正提交。只核對這一項，保留其他進度，不含未提交的修改。", "muted", True),
+            self.pick,
+            self.status,
+            put(row(), self.more, None, btn("取消", self.reject, "plain"), self.start),
+        )
+        self.load()
+
+    def load(self):
+        self.working = True
+        self.more.hide()
+        self.start.setEnabled(False)
+        self.status.setText("正在讀取提交紀錄…")
+
+        def fetch(_):
+            root = project_root(self.project)
+            tip = self.next_oid or fix_tip(root, self.scope)
+            if not self.next_oid:
+                check_mainline(root, self.scope["end"], tip)
+            return commit_page(root, tip)
+
+        Job(self, fetch, self.loaded, self.failed)
+
+    def loaded(self, page):
+        rows, self.next_oid = page
+        for title, oid in rows:
+            if oid == self.scope["end"]:
+                self.next_oid = ""
+                break
+            self.pick.addItem(title, oid)
+            self.pick.setItemData(
+                self.pick.count() - 1, title + "\n" + oid, Qt.ItemDataRole.ToolTipRole
+            )
+        if self.next_oid == self.scope["end"]:
+            self.next_oid = ""
+        self.working = False
+        self.more.setVisible(bool(self.next_oid))
+        self.start.setEnabled(bool(self.pick.count()))
+        self.status.setText(
+            "最新提交在前。遠端分支使用本機已下載的紀錄。"
+            if self.pick.count()
+            else "目前沒有比原審查終點更新的提交。若尚未提交，請改用工作區複核。"
+        )
+
+    def failed(self, error):
+        self.working = False
+        self.status.setText(str(error))
+
+    def reject(self):
+        if not self.working:
+            super().reject()
 
 
 def location(check, finding):
@@ -54,6 +128,8 @@ class FindingDetail(QTextBrowser):
             self.technical.append(("批次摘要", "複核會依原批次和提及的方法查找相關檔案。"))
         for i, rule in enumerate(history):
             source = "複核當時工作區" if rule["action"] == FIX else "原審查版本"
+            if rule.get("fix_target", "workspace") != "workspace":
+                source = "提交 " + rule["fix_target"][:10]
             if i == 0:
                 outcome = "尚未確認原判" if rule["outcome"] == "證據不足" else rule["outcome"]
                 self.summary.append((f"最近判斷（{source}）", outcome + "。 " + rule["reason"]))

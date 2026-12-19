@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 
 from .declarations import code_only, declarations
 from .display_order import path_key
+from .method_context import method_names
 
 _TOKEN = re.compile(r"[\w$]+")
 _CALL = re.compile(r"\s*(?:\?\.\s*)?\(")
+_RUST_CALL = re.compile(r"\s*(?:::\s*<[^;{}()]{1,512}>\s*)?\(")
 _METHOD_REF = re.compile(r"::\s*(?:<[^;{}()]*>\s*)?$")
 _CTOR_REF = re.compile(r"\s*::\s*new\b")
 _SIMPLE_ARGS = re.compile(r"\s*\(([\w$.\s,\[\]]*)\)")
@@ -39,14 +41,20 @@ def changed_names(old, new, paths):
     return list(names)
 
 
-def finding_names(old, new, finding):
+def finding_names(old, new, finding, query=""):
     """Keep both spellings even when a replacement moved away from the reported line."""
     path = finding["path"]
     if not path:
         return []
     line = finding["line"]
-    text = " ".join(finding.get(k, "") for k in ("evidence", "fix", "issue", "question"))
-    words = set(_TOKEN.findall(text))
+    text = (
+        " ".join(finding.get(k, "") for k in ("evidence", "fix", "issue", "question", "action"))
+        + " "
+        + query
+    )
+    # Prefer the cited function over a neighbouring declaration at a stale line.
+    words = dict.fromkeys(re.findall(r"[a-zA-Z_$][a-zA-Z0-9_$]*", text))
+    words.update(dict.fromkeys(_TOKEN.findall(text)))
     versions = []
     focus = {}
     for snap in (new, old):
@@ -68,13 +76,22 @@ def finding_names(old, new, finding):
             point = sum(map(len, src.splitlines(True)[: max(0, line - 1)]))
             closest = min(missing, key=lambda d: abs(d.name_start - point))
             focus[closest.name] = None
-    return list(focus)
+    helpers = set(method_names(text))
+    if path.lower().endswith(".rs"):
+        helpers.difference_update(("pub", "fn"))
+    present = set()
+    if helpers:
+        for snap in (old, new):
+            present.update(helpers.intersection(_TOKEN.findall(snap.files.get(path, ""))))
+    cited = [n for n in words if n in focus or n in present]
+    return list(dict.fromkeys([*cited, *focus]))
 
 
 @dataclass
 class Tally:
     counts: Counter = field(default_factory=Counter)
     examples: dict = field(default_factory=dict)
+    repeats: list = field(default_factory=list)
     files: set = field(default_factory=set)
     arities: dict = field(default_factory=lambda: defaultdict(set))
 
@@ -89,6 +106,8 @@ class Tally:
                 self.arities[kind].add(1 + params[1].count(",") if params[1].strip() else 0)
         # Bound retained locations, not counts. Prefer different files over repeats.
         paths = self.examples.setdefault(kind, {})
+        if kind == CALL and path in paths and len(self.repeats) < _MAX_PATHS:
+            self.repeats.append((path, match.start()))
         if len(paths) < _MAX_PATHS:
             paths.setdefault(path, match.start())
 
@@ -96,11 +115,17 @@ class Tally:
         return "、".join(f"{self.counts[k]} 個{label}" for k, label in enumerate(_KINDS))
 
 
-def _kind(code, pos, end, declared):
+def _kind(code, pos, end, declared, rust=False):
     if pos in declared:
         return DECLARATION
     if code[pos].isspace():
         return TEXT
+    if rust:
+        if _RUST_CALL.match(code, end):
+            return CALL
+        if _METHOD_REF.search(code, max(0, pos - 200), pos):
+            return METHOD_REFERENCE
+        return IDENTIFIER
     if _METHOD_REF.search(code, max(0, pos - 200), pos) or _CTOR_REF.match(code, end):
         return METHOD_REFERENCE
     return CALL if _CALL.match(code, end) else IDENTIFIER
@@ -115,6 +140,7 @@ def _scan(snap, names, check):
             continue
         code = None
         is_code = path.rsplit(".", 1)[-1].lower() in _CODE
+        rust = path.lower().endswith(".rs")
         for m in _TOKEN.finditer(text):
             if (tally := result.get(m[0])) is None:
                 continue
@@ -124,14 +150,21 @@ def _scan(snap, names, check):
                 if code is None:
                     code = code_only(path, text)
                     declared = {d.name_start for d in declarations(path, text, masked=code)}
-                kind = _kind(code, m.start(), m.end(), declared)
+                kind = _kind(code, m.start(), m.end(), declared, rust)
             tally.add(kind, path, m, text)
     return result
 
 
-def _example(src, pos):
+def _example(src, pos, rust=False):
     left = max(src.rfind("\n", 0, pos) + 1, pos - 115)
     right = src.find("\n", pos, pos + 170)
+    if rust and right >= 0 and src.count("(", pos, right) > src.count(")", pos, right):
+        # Keep multiline parameter lists and calls visible without copying the whole body.
+        right = src.find("\n", right + 1, pos + 390)
+        while right >= 0 and src.count("(", pos, right) > src.count(")", pos, right):
+            right = src.find("\n", right + 1, pos + 390)
+        if right < 0:
+            right = pos + 390
     return src[left : right if right >= 0 else pos + 170].strip()
 
 
@@ -171,6 +204,10 @@ class ReferenceSearch:
                     locations = self.results[side][name].examples.get(kind, {})
                     for path, offset in locations.items():
                         yield side, name, kind, path, offset
+        for side in (1, 0):
+            for name in names:
+                for path, offset in self.results[side][name].repeats:
+                    yield side, name, CALL, path, offset
 
     def paths(self, main):
         found = {}
@@ -220,7 +257,7 @@ class ReferenceSearch:
             src = self.snapshots[side].files[path]
             label = self.labels[side]
             line = src.count("\n", 0, pos) + 1
-            example = _example(src, pos)
+            example = _example(src, pos, path.lower().endswith(".rs"))
             row = f"{label} · {name} · {_KINDS[kind]}　{path}:{line}\n{example}\n"
             if used + len(row) > limit:
                 break
@@ -232,11 +269,22 @@ class ReferenceSearch:
 
 
 def finding_references(
-    old, new, finding, *, limit=7000, labels=("改動前", "待審查版本"), extra_names=()
+    old,
+    new,
+    finding,
+    *,
+    limit=7000,
+    labels=("改動前", "待審查版本"),
+    extra_names=(),
+    query="",
+    check=lambda: None,
+    excerpts=None,
 ):
-    names = [*finding_names(old, new, finding), *extra_names]
-    search = ReferenceSearch.collect(old, new, names, labels=labels)
-    return search.render(limit, main=finding["path"]), search.paths(finding["path"])
+    names = [*finding_names(old, new, finding, query), *extra_names]
+    search = ReferenceSearch.collect(old, new, names, labels=labels, check=check)
+    return search.render(limit, main=finding["path"], excerpts=excerpts), search.paths(
+        finding["path"]
+    )
 
 
 def batch_references(old, new, chunks, check=lambda: None, *, index=None):

@@ -80,6 +80,96 @@ def test_only_refresh_contacts_origin(window, opened, qtbot, monkeypatch):
     remote.assert_called_once()
 
 
+def test_auto_review_waits_for_person_and_updates_once(window, opened, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from test_branches import Pass
+
+    from tracedesk.engine import RANGE
+    from tracedesk.knowledge import MEMORY, REVIEW
+
+    root, _, remote = opened
+    w, db, pid = window, window.db, window.pid
+    fake = Pass()
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
+    db.configure(pid, {"auto_memory": True})
+    original = db.project(pid)["current"]
+    put(root, "a.py", "a=2\n")
+    put(root, "unapproved.py", "not_approved=True\n")
+    commit(root, "only approved paths")
+    put(root, "a.py", "local_changes=True\n")
+    w.dash.prompt.setPlainText("未送出")
+    w.watch(force=True)
+    idle(qtbot, w)
+    assert not fake.calls and w.rid is None
+    w.dash.prompt.clear()
+    qtbot.waitUntil(lambda: w.notice.action.isVisible(), timeout=20000)
+    idle(qtbot, w)
+    rid = w.rid
+    run = db.run(rid)
+    assert run["mode"] == RANGE and run["state"] == "待結案", run["result"].get("error")
+    assert run["result"]["file_scope"]["unindexed"] == ["unapproved.py"]
+    assert run["request"] == "" and "imported" not in run["result"]
+    assert db.branch(pid, "main")["memory"] == original
+    assert "等你確認" in w.notice.heading.text()
+    w.refresh(pid)
+    idle(qtbot, w)
+    w.start_pending_memory()
+    assert w.rid == rid and [schema for _, schema in fake.calls] == [REVIEW, REVIEW]
+
+    def approve(dialog):
+        buttons = dialog.findChildren(QPushButton)
+        next(b for b in buttons if b.text() == "確認結案並更新記憶").click()
+        return 1
+
+    monkeypatch.setattr(ui.ResultDialog, "exec", approve)
+    w.notice.action.click()
+    qtbot.waitUntil(lambda: w.rid != rid, timeout=20000)
+    idle(qtbot, w)
+    assert db.run(rid)["state"] == "已結案"
+    assert db.run(w.rid)["state"] == "完成"
+    assert [schema for _, schema in fake.calls] == [REVIEW, REVIEW, MEMORY]
+    assert all("not_approved" not in p and "local_changes" not in p for p, _ in fake.calls)
+    assert db.branch(pid, "main")["memory"] == db.project(pid)["current"]
+    assert "已同步" in w.dash.footer.text() and not w.notice.isVisible()
+    remote.assert_not_called()
+
+
+def test_manual_memory_picker_keeps_review_pending(window, opened, qtbot, monkeypatch):
+    from test_branches import Pass
+
+    root, initial, _ = opened
+    w, db, pid = window, window.db, window.pid
+    fake = Pass()
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
+    monkeypatch.setattr("tracedesk.memory_ui.confirm", lambda *args: True)
+    put(root, "a.py", "a=2\n")
+    chosen = commit(root, "second")
+    put(root, "a.py", "a=3\n")
+    latest = commit(root, "third")
+    w.watch(force=True)
+    idle(qtbot, w)
+    assert not fake.calls
+    w.navigate(1)
+    idle(qtbot, w)
+    options = w.memory.options
+    assert options.mode.currentIndex() == 1 and options.pick.isVisible()
+    choose(options.pick, chosen)
+    options.build.click()
+    idle(qtbot, w)
+    branch = db.branch(pid, "main")
+    assert db.manifest(branch["memory"])["rev"] == chosen
+    assert db.manifest(branch["anchor"])["rev"] == initial
+    assert db.manifest(branch["tip"])["rev"] == latest
+    assert len(fake.calls) == 1 and "a=2" in fake.calls[0][0] and "a=3" not in fake.calls[0][0]
+    assert git(root, "rev-parse", "HEAD").decode().strip() == latest
+    w.navigate(1)
+    assert w.memory.snap.rev == chosen
+    options.mode.setCurrentIndex(0)
+    options.mode.activated.emit(0)
+    assert db.project(pid)["settings"]["auto_memory"] and options.pick.isHidden()
+    assert len(fake.calls) == 1
+
+
 def test_refresh_respects_remote_setting_and_uncommitted_mode(window, opened, qtbot):
     _, _, remote = opened
     window.db.configure(window.pid, {"remote": False})

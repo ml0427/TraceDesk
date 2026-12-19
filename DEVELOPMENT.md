@@ -81,7 +81,7 @@ conversation_summary 依時間順序將可用內容交給獨立的 Codex 請求�
 
 ## 實作補查
 
-reference_check 在初審區分待查引用、待查實作與業務問題。implementation_context 只在允許的 Java 快照內尋找巢狀型別、參數驗證與兩層呼叫。單項複核先用原快照決定相關路徑，再以同一組檔案核對版本。已確認的錯誤、鎖定原文或業務選擇不可由查證限制自動解除。
+reference_check 在初審區分待查引用、待查實作與業務問題。implementation_context 只在允許的 Java 快照內尋找巢狀型別、參數驗證與兩層呼叫。單項複核先核對原快照，再針對所選提交或有引用疑問的工作區搜尋核准索引，納入新出現的呼叫端。引用疑問最多追加一次模型複核，只保存最終裁決與選取的相關檔案。已確認的錯誤、鎖定原文或業務選擇不可由查證限制自動解除。
 
 ## 隔離測試
 
@@ -96,7 +96,7 @@ reference_check 在初審區分待查引用、待查實作與業務問題。impl
 - tracedesk/activity.py 記錄當下已知的目標與查證結果。Pipeline 將事件送到工作台，並隨任務結果存入 activity。重跑初審時以 attempt 區分重用的意見編號，補查引用及實作以 goal 串接，裁決依原意見 key 對應。activity_view.py 負責工作台與小窗，activity_history.py 從保存的事件、審查及裁決產生結束畫面，兩者共用 activity_format.py。顯示執行紀錄不另呼叫模型。
 - app.py 負責 GUI、單一執行個體與成品自測入口。
 - tracedesk/files.py 與 baseline.py 讀取 Git 物件和工作區文字，追蹤分支、共同祖先及 origin 狀態。
-- tracedesk/store.py 管理 SQLite 快照、分支進度、審查歷史及判定。projects.current 指向基準，branches.anchor 是待核對範圍的起點。工作區結案不改變基準。
+- tracedesk/store.py 管理 SQLite 快照、分支進度、審查歷史及判定。projects.current 指向所選分支的比較基準，branches.anchor 是待核對範圍的起點，branches.memory 指向採用的記憶。舊資料庫以 anchor 初始化記憶指標，保留歷史快照。工作區結案不移動分支進度，手選記憶也不改動 anchor。
 - tracedesk/bridge.py 處理 Codex CLI 登入、模型清單、app-server、獨立審查和中止。threads.py 讀取本機對話，requirements.py 驗證及編排需求摘要與原文。
 - tracedesk/knowledge.py 處理規範、資料擷取、差異分批、引文驗證與審查格式。
 - tracedesk/rule_editor.py 與 rule_draft.py 負責產生、檢查、編輯和確認七欄草稿。套用範圍由使用者指定，模型無法寫入。rule_library.py 提供版本瀏覽、專案勾選與封存。

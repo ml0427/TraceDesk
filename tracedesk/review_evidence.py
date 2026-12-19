@@ -129,16 +129,33 @@ def reference_hits(
     include_methods=True,
     labels=("改動前", "待審查版本"),
     extra_names=(),
+    query="",
+    limit=7000,
+    check=lambda: None,
+    excerpts=None,
 ):
     """Prefer both versions of a changed method, retaining type and non-method matches."""
     path = finding["path"]
     if not path:
         return "", []
     methods, callers = (
-        finding_references(old, snap, finding, labels=labels, extra_names=extra_names)
+        finding_references(
+            old,
+            snap,
+            finding,
+            labels=labels,
+            extra_names=extra_names,
+            query=query,
+            limit=limit,
+            check=check,
+            excerpts=excerpts,
+        )
         if include_methods
         else ("", [])
     )
+    if methods and path.lower().endswith(".rs"):
+        # A Rust file stem is commonly a module, not a class or constructor.
+        return methods, callers
     names = list(dict.fromkeys(focus_names(snap, finding) + focus_names(old, finding)))
     if methods:
         # Retain class/constructor uses (including ::new) without quoting method hits twice.
@@ -162,6 +179,7 @@ def reference_hits(
         call = re.compile(word + r"\s*(?:\(|::\s*new\b)")
         count = test_count = calls = 0
         for p in others:
+            check()
             text = snap.files[p]
             if name not in text or not (match := token.search(text)):
                 continue

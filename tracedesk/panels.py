@@ -29,7 +29,7 @@ from .activity_view import ShortLine
 from .baseline import candidates
 from .brief import business_report, selected_comparison, summarize_legacy
 from .display_order import excluded_text, path_key
-from .dispute_ui import BatchReviewDialog, FindingDetail, caption, location
+from .dispute_ui import BatchReviewDialog, CommitFixDialog, FindingDetail, caption, location
 from .disputes import (
     ACTION_STATES,
     CONFIRM,
@@ -52,6 +52,7 @@ from .files import Problem, reason, toggle_exclusion
 from .index_dialog import IndexDialog
 from .knowledge import delta_text, index_details, overview, units
 from .memory_tree import KINDS, SORTS, MemoryEntry, MemoryTree, ordered
+from .memory_ui import MemoryOptions
 from .reports import report
 from .rule_editor import RuleEditor
 from .rule_library import RuleLibrary
@@ -150,6 +151,7 @@ class DisputePanel(QWidget):
         self.numbers = item_numbers(rd)
         self.rulings = result.get("rulings", [])
         scope = result.get("scope", {})
+        self.scope = scope
         self.workspace = scope.get("kind") == "workspace"
         self.git_workspace = self.workspace and bool(scope.get("base") and scope.get("tip"))
         self.confirm_requirement = btn(CONFIRM, lambda: self.send(CONFIRM))
@@ -183,6 +185,21 @@ class DisputePanel(QWidget):
         self.pick.currentIndexChanged.connect(self.select)
         self.select()
         selection = put(row(), (self.pick, 1))
+        if scope.get("kind") == "range" and scope.get("end"):
+            put(
+                selection,
+                btn(
+                    "複核工作區修正",
+                    lambda: self.send(FIX, "workspace"),
+                    tip="核對原審查分支目前的工作區，包含未提交的修改。",
+                ),
+                btn(
+                    "複核已提交修正",
+                    self.choose_commit,
+                    "primary",
+                    "從原審查終點之後選擇修正提交，只複核這一項。",
+                ),
+            )
         if self.workspace:
             put(
                 selection,
@@ -270,8 +287,16 @@ class DisputePanel(QWidget):
             "改送本次選擇",
         )
 
-    def send(self, action):
-        if action == FIX and not self.workspace:
+    def choose_commit(self):
+        db = self.dialog.db
+        project = db.project(db.run(self.dialog.rid)["project"])
+        dialog = CommitFixDialog(self, project, self.scope)
+        if dialog.exec() and dialog.pick.currentData():
+            self.send(FIX, dialog.pick.currentData())
+        dialog.deleteLater()
+
+    def send(self, action, target=None):
+        if action == FIX and not self.workspace and not target:
             return
         note = self.note.toPlainText().strip()
         if not note and action not in (SKIP, REMEMBER, FIX, RECHECK):
@@ -304,6 +329,8 @@ class DisputePanel(QWidget):
         if not self.replace_queue():
             return
         self.dialog.dispute = (self.current, action, note)
+        if target:
+            self.dialog.dispute += (target,)
         self.dialog.finish("dispute")
 
 
@@ -459,10 +486,23 @@ class ResultDialog(QDialog):
             elif state == "完成" and mode == LOCAL and scope.get("kind") == "range":
                 put(actions, btn("準備審查提交", lambda: self.finish("review_range"), "primary"))
             elif state == "待結案":
+                project = db.project(run["project"])
+                self.update_memory = (
+                    branch
+                    and branch["anchor"] == run["parent"]
+                    and branch["tip"] == run["target"]
+                    and project["ref"] == branch["ref"]
+                    and project["settings"]["auto_memory"]
+                )
                 put(
                     actions,
                     btn("捨棄結果", lambda: self.finish("dismiss"), "danger"),
-                    btn("確認結案", lambda: self.finish("accept"), "primary"),
+                    btn(
+                        "確認結案並更新記憶" if self.update_memory else "確認結案",
+                        lambda: self.finish("accept"),
+                        "primary",
+                        "只更新循跡的記憶，不會提交程式碼。" if self.update_memory else None,
+                    ),
                 )
             elif (
                 mode in MODES
@@ -702,6 +742,8 @@ class Memory(QWidget):
         self.owner = owner
         self.db = owner.db
         self.version = combo(["目前基準", "加入時的版本"])
+        self.options = MemoryOptions(owner)
+        self.selection = None
         self.kind = combo(KINDS)
         self.sort = combo(SORTS)
         self.sort.setAccessibleName("AI 記憶排序")
@@ -735,6 +777,7 @@ class Memory(QWidget):
         self.pin.hide()
         put(
             col(self, 10),
+            self.options,
             put(row(), self.version, self.kind, self.sort, (self.search, 1)),
             put(row(), (self.hint, 1), self.shared, self.toggle),
             (split, 1),
@@ -763,19 +806,46 @@ class Memory(QWidget):
         if not self.owner.pid:
             return
         p = self.db.project(self.owner.pid)
-        vid = p["base"] if self.version.currentIndex() == 1 else p["current"]
+        memory = self.db.memory_version(p)
+        self.options.load(p, memory)
+        key = p["id"], p["ref"], p["current"], memory
+        if key != self.selection:
+            self.selection = key
+            self.version.blockSignals(True)
+            if self.version.count() > 2:
+                self.version.removeItem(2)
+            if memory != p["current"]:
+                self.version.addItem("目前記憶")
+            self.version.setCurrentIndex(2 if memory != p["current"] else 0)
+            self.version.blockSignals(False)
+        vid = (p["current"], p["base"], memory)[self.version.currentIndex()]
         self.loaded_project = p["id"], vid
         self.snap = s = self.db.snapshot(vid)
         cards = self.db.cards(vid)
         covered = len(self.db.done(vid))
         total = sum(1 for _ in units(s))
-        self.sync.setEnabled(vid == p["current"] and not self.owner.busy and covered < total)
-        self.sync.setText("已分析完畢" if covered >= total else "補齊記憶")
+        branch = self.db.branch(p["id"], p["ref"])
+        auto = not branch or p["settings"]["auto_memory"]
+        waiting = branch and branch["anchor"] != branch["tip"]
+        self.sync.setVisible(auto and not waiting)
+        self.sync.setEnabled(
+            not self.owner.busy
+            and self.version.currentIndex() != 1
+            and (covered < total or memory != p["current"])
+        )
+        self.sync.setText(
+            "補齊最新記憶"
+            if memory != p["current"]
+            else "已分析完畢"
+            if covered >= total
+            else "補齊記憶"
+        )
         self.rules.setEnabled(not self.owner.busy)
         self.shared.setEnabled(not self.owner.busy)
         self.pin.setEnabled(not self.owner.busy)
         self.pins = p["settings"]["pins"]
-        self.summary = f"{p['ref'] if vid == p['current'] else '加入時'}   ·   {len(s.files):,} 檔   ·   AI 已讀 {covered:,} / {total:,} 區段   ·   {len(cards):,} 筆引文   ·   {len(s.skipped):,} 項排除"
+        origin = "加入時的版本" if self.version.currentIndex() == 1 else p["ref"]
+        self.summary = f"{origin}   ·   {len(s.files):,} 檔   ·   AI 已讀 {covered:,} / {total:,} 區段   ·   {len(cards):,} 筆引文   ·   {len(s.skipped):,} 項排除"
         self.records = [
             MemoryEntry(
                 0,
@@ -784,7 +854,7 @@ class Memory(QWidget):
                 + "\n\n專案位置\n"
                 + p["root"]
                 + "\n\n基準版本\n"
-                + (p["ref"] if vid == p["current"] else "加入時的版本")
+                + origin
                 + "\n"
                 + (s.rev or s.signature())
                 + "\n\nAI 記憶附有可核對的原文。引文的存在不代表解讀一定正確，可在手動規範補充或更正。",

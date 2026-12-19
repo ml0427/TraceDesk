@@ -83,6 +83,22 @@ def branches(root):
     return names
 
 
+def fix_tip(root, scope):
+    branch = scope.get("target_branch") or scope["branch"]
+    return resolve_ref(root, "HEAD" if branch == "分離 HEAD" else branch_ref(branch))
+
+
+def check_mainline(root, original, tip):
+    """Reject other branches, earlier commits and second parents of merges."""
+    if original == tip:
+        return
+    if resolve_ref(root, original) != original:
+        raise Problem("找不到原審查提交。")
+    steps = int(git(root, "rev-list", "--first-parent", "--count", original + ".." + tip))
+    if not steps or resolve_ref(root, f"{tip}~{steps}") != original:
+        raise Problem("請選擇同一分支主線上、原審查終點之後的提交。")
+
+
 def head(root):
     if not git_root(root):
         return "", ""
@@ -305,7 +321,7 @@ def sync(db, pid, name=None, check=lambda: None):
     if changed:
         ref, snap = current_base(db, p, check, ref)
         oid = snap.rev
-        origin = branch["tip"] if branch else p["current"]
+        origin = branch["memory"] if branch else db.memory_version(p)
         cards, covered = inherited(db, origin, snap)
         anchor = branch["anchor"] if branch else None
         if not branch and ref == p["ref"].removeprefix("refs/heads/"):

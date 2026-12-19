@@ -58,6 +58,7 @@ from .engine import (
 )
 from .files import Problem, git_root
 from .index_dialog import IndexDialog
+from .memory_ui import MemoryNotice
 from .panels import History, Memory, ResultDialog, color
 from .reports import usage_text
 from .requirements import compose_summary
@@ -332,7 +333,7 @@ class Dashboard(QWidget):
 
     def update_progress_layout(self):
         # Keep the current status and task controls visible even on short displays.
-        detail = not self.expand.isChecked() or self.height() >= 510
+        detail = self.height() >= (510 if self.expand.isChecked() else 365)
         self.flow.setVisible(detail)
         self.footer.setVisible(detail)
         self.more.setVisible(detail)
@@ -553,6 +554,7 @@ class Main(QMainWindow):
         self.pages = QStackedWidget()
         self.dash = Dashboard(self)
         self.memory = Memory(self)
+        self.notice = MemoryNotice(self)
         self.history = History(self)
         for page in [self.dash, self.memory, self.history]:
             self.pages.addWidget(page)
@@ -568,6 +570,7 @@ class Main(QMainWindow):
                 self.config,
             ),
             self.compare,
+            self.notice,
             (self.pages, 1),
         )
         self.nav[0].setChecked(True)
@@ -729,6 +732,7 @@ class Main(QMainWindow):
         self.baseline = None
         self.clear_remote()
         self.compare.reset(p["ref"])
+        self.notice.clear()
         self.pending_btn.hide()
         d = self.dash
         d.prompt.clear()
@@ -773,17 +777,32 @@ class Main(QMainWindow):
     def footer(self):
         p = self.db.project(self.pid)
         opts = p["settings"]
-        cards = self.db.cards(p["current"])
-        text = f"{len(cards)} 筆 AI 記憶" + ("   /   記憶自動同步" if opts["auto_memory"] else "")
-        self.dash.footer.setText(text)
-        self.dash.footer.setToolTip(text)
-        covered = bool(self.db.done(p["current"]))
+        memory = self.db.memory_version(p)
+        cards = self.db.cards(memory)
+        covered = bool(self.db.done(memory))
         last = self.db.last_memory(p["id"], p["current"])
         interrupted = last and last["state"] in ("已停止", "中斷", "失敗")
         self.memory_complete = bool(
-            covered and last and last["state"] == "完成" and last["remaining"] == 0
+            memory == p["current"]
+            and covered
+            and last
+            and last["state"] == "完成"
+            and last["remaining"] == 0
         )
+        branch = self.db.branch(self.pid, p["ref"])
+        manual = branch and not opts["auto_memory"]
+        text = f"{len(cards)} 筆 AI 記憶"
         if self.memory_complete:
+            text += "   /   記憶已同步"
+        elif manual:
+            text += "   /   手動選版"
+        elif branch and branch["anchor"] != branch["tip"]:
+            text += "   /   待核對提交"
+        self.dash.footer.setText(text)
+        self.dash.footer.setToolTip(text)
+        if manual:
+            action = "選擇版本"
+        elif self.memory_complete or (branch and branch["anchor"] != branch["tip"]):
             action = "查看記憶"
         elif covered:
             action = "繼續建立記憶"
@@ -853,20 +872,27 @@ class Main(QMainWindow):
     def learn(self):
         if self.busy or not self.pid:
             return
-        if self.pages.currentIndex() == 0 and self.memory_complete:
+        p = self.db.project(self.pid)
+        branch = self.db.branch(self.pid, p["ref"])
+        if branch and self.watching:
+            return
+        if (self.pages.currentIndex() == 0 and self.memory_complete) or (
+            branch and (not p["settings"]["auto_memory"] or branch["anchor"] != branch["tip"])
+        ):
             self.navigate(1)
             return
-        p = self.db.project(self.pid)
         if confirm(
             self,
             "建立 AI 記憶？",
             f"使用 ChatGPT 訂閱分析目前基準尚未讀過的文字區段，這次最多 {p['settings']['batch']} 批。不會改動程式碼。",
             "開始分析",
         ):
-            self.begin(LEARN, "")
+            self.begin(LEARN, "", initial={"approved_only": True})
 
     def set_busy(self, on):
         self.busy = on
+        if on:
+            self.notice.clear()
         self.home_button.setEnabled(not on)
         self.home_button.setToolTip(
             "請等任務完成或先停止任務" if on else "回到專案首頁  Alt + Home"
@@ -887,6 +913,7 @@ class Main(QMainWindow):
             self.memory.new_files,
             self.memory.pin,
             self.memory.sync,
+            self.memory.options,
         ):
             w.setEnabled(not on)
         d.update_prompt_access()
@@ -912,6 +939,8 @@ class Main(QMainWindow):
 
     def update_actions(self):
         enabled = not self.busy and not self.watching
+        self.memory.options.setEnabled(enabled and self.baseline is not None)
+        self.notice.action.setEnabled(enabled)
         self.compare.setEnabled(enabled)
         self.refresh_btn.setEnabled(enabled)
         self.dash.go.setEnabled(enabled and self.baseline is not None)
@@ -1060,6 +1089,7 @@ class Main(QMainWindow):
             mode in (RANGE, REVIEW_ONLY)
             and not rid
             and self.dash.imported
+            and not params.get("memory_review")
             and not params.get("prior_review")
         ):
             params["imported"] = self.dash.imported | {
@@ -1070,6 +1100,8 @@ class Main(QMainWindow):
         self.navigate(0)
         self.set_busy(True)
         d = self.dash
+        if params.get("memory_review"):
+            self.notice.running(params["interval_branch"])
         d.console.clear()
         d.record.begin(self.db.run(self.rid), mode, self.db.project(self.pid)["label"])
         d.elapsed.setText("00:00")
@@ -1147,7 +1179,7 @@ class Main(QMainWindow):
         if kind == "usage":
             d.usage.setText(f"{msg.get('input_tokens', 0) + msg.get('output_tokens', 0):,} tokens")
 
-    def done(self, state):
+    def done(self, state, *, update_memory=False):
         d = self.dash
         self.timer()
         self.set_busy(False)
@@ -1171,6 +1203,17 @@ class Main(QMainWindow):
         self.restore_draft()
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
+        if update_memory:
+            project = self.db.project(self.pid)
+            scope = r["scope"]
+            if (
+                project["settings"]["auto_memory"]
+                and project["ref"] == scope["branch"]
+                and project["current"] == run["target"]
+                and (previous := self.db.claim_memory(project))
+            ):
+                self.begin(LEARN, "", initial={"incremental": previous})
+                return
         self.watch()
         if self.tray and not self.isActiveWindow():
             self.tray.showMessage(
@@ -1319,7 +1362,9 @@ class Main(QMainWindow):
                 self.dash.set_state("已捨棄")
                 self.dash.record.finish(self.db.run(rid))
             self.history.load()
+            self.schedule_memory()
         if action == "accept":
+            update_memory = getattr(dlg, "update_memory", False)
             self.navigate(0)
             if self.rid != rid:
                 self.dash.console.clear()
@@ -1349,10 +1394,12 @@ class Main(QMainWindow):
                     self.dash.record.finish(run | {"state": "已過期"})
                     self.dash.result.setEnabled(True)
                     self.stale_prompt(run, msg)
+                    if run["result"].get("memory_review"):
+                        self.watch(force=True)
                     return
                 self.db.event(rid, msg)
                 self.dash.append(msg, ink=MINT)
-                self.done(self.db.run(rid)["state"])
+                self.done(self.db.run(rid)["state"], update_memory=update_memory)
 
             Job(self, try_accept, accepted, self.failure)
         if action == "dispute":
@@ -1514,6 +1561,7 @@ class Main(QMainWindow):
             if not release():
                 return
             self.baseline = None
+            self.notice.clear()
             self.clear_remote()
             self.compare.reset(
                 "請選分支", "無法同步  ·  " + msg, target_message="讀取失敗，請重新整理"
@@ -1564,8 +1612,13 @@ class Main(QMainWindow):
 
     def schedule_memory(self):
         # Reconsider pending work when the baseline, page or draft changes.
-        if self.pid and self.baseline and not self.dash.prompt.toPlainText().strip():
+        if self.pages.currentIndex() != 0 or not self.pid or not self.baseline:
+            self.notice.clear()
+            return
+        if not self.dash.prompt.toPlainText().strip():
             QTimer.singleShot(0, self.start_pending_memory)
+        elif not self.busy:
+            self.notice.clear()
 
     def start_pending_memory(self):
         if (
@@ -1582,17 +1635,49 @@ class Main(QMainWindow):
             return
         p = self.db.project(self.pid)
         if (
-            p["settings"]["auto_memory"]
-            and self.compare.workspace
+            self.compare.workspace
             and not self.compare.uncommitted
             and self.compare.base.currentIndex() == 0
             and self.pages.currentIndex() == 0
-            and not self.dash.prompt.toPlainText().strip()
             and (record := self.db.branch(self.pid, p["ref"]))
-            and record["learn"]
-            and (previous := self.db.claim_memory(p))
+            and record["tip"] == p["current"]
         ):
-            self.begin(LEARN, "", initial={"incremental": previous})
+            if not p["settings"]["auto_memory"]:
+                if record["memory"] != record["tip"]:
+                    rev = self.db.manifest(record["memory"])["rev"]
+                    self.notice.display(
+                        "手動選擇記憶版本",
+                        f"目前採用 {rev[:9]} 的記憶。"
+                        if self.db.done(record["memory"])
+                        else "尚未建立記憶。",
+                        "選擇版本",
+                    )
+                else:
+                    self.notice.clear()
+                return
+            if record["anchor"] != record["tip"]:
+                if run := self.db.tracked_review(record):
+                    self.notice.review(p, record, run)
+                elif not self.dash.prompt.toPlainText().strip():
+                    self.begin(
+                        RANGE,
+                        "",
+                        initial={
+                            "interval": [record["anchor"], record["tip"]],
+                            "interval_branch": p["ref"],
+                            "memory_review": True,
+                        },
+                    )
+                return
+            self.notice.clear()
+            if (
+                not self.dash.prompt.toPlainText().strip()
+                and record["learn"]
+                and (previous := self.db.claim_memory(p))
+            ):
+                self.begin(LEARN, "", initial={"incremental": previous})
+        else:
+            self.notice.clear()
 
     def compact(self):
         if not self.pid:

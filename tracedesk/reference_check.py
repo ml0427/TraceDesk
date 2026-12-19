@@ -166,11 +166,33 @@ def _asks_for_callers(finding):
     return any(_CALLERS.search(finding.get(k, "")) for k in ("action", "question"))
 
 
+def references_requested(text):
+    return bool(
+        _CALLERS.search(text)
+        or re.search(
+            r"引用|呼叫|匯入|函式參照|方法參照|可見範圍|使用位置|使用處|使用點|識別字|跨檔|call sites?|usages?|references?",
+            text,
+            re.I,
+        )
+    )
+
+
+def missing_references(answer):
+    return answer["outcome"] in ("證據不足", "查證受限") and references_requested(answer["reason"])
+
+
 def _reference_question(finding):
     if finding["level"] == "待查引用":
         return True
-    if finding["level"] != "待確認" or not _asks_for_callers(finding):
+    if finding["level"] != "待確認":
         return False
+    if not _asks_for_callers(finding):
+        # Older reports may put the missing call-site evidence only in the diagnosis.
+        return bool(
+            not finding.get("question")
+            and references_requested(finding["evidence"])
+            and re.search(r"未列出|未提供|無法確認|缺少|尚未確認|證據不足", finding["evidence"])
+        )
     # A business question about a usage list is not necessarily about source code.
     technical = finding["evidence"] + "\n" + finding["fix"]
     return bool(re.search(r"呼叫端|呼叫點|函式|方法|識別字|原始碼|[\w$]+\s*\(", technical))
@@ -219,10 +241,6 @@ def _one(pipe, finding, lookup, guides, role, part, index, activity):
     old, new = lookup.snapshots
     path = finding["path"]
     names = finding_names(old, new, finding)
-    # Also allow an unchanged helper explicitly cited at a changed call site.
-    for name in method_names(finding["evidence"] + "\n" + finding["fix"]):
-        if any(name in s.files.get(path, "") for s in (old, new)) and name not in names:
-            names.append(name)
     if not names:
         return _insufficient(finding, "無法在問題位置辨識要查的識別字。"), ""
     pipe.log(f"補查引用  ·  {role}  ·  第 {part} 批第 {index} 項")

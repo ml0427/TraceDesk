@@ -98,7 +98,9 @@ def report(store, rid):
         if any(rule.get("action") == FIX for rule in r.get("rulings", [])):
             out += [
                 f"整份審查使用快照 #{run['target']}。",
-                "單項複核只核對選取的問題，未重新審查整份工作區。各次快照見爭議處理紀錄。",
+                "單項複核只核對選取的問題，未重新審查完整提交範圍。各次快照見爭議處理紀錄。"
+                if run["mode"] == "審查提交"
+                else "單項複核只核對選取的問題，未重新審查整份工作區。各次快照見爭議處理紀錄。",
                 "",
             ]
         out += [

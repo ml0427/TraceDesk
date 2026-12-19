@@ -6,6 +6,7 @@ from .activity import path_list
 from .files import Problem, digest
 from .knowledge import HEADER, STR, enum, guidance, obj, related
 from .method_context import method_names
+from .reference_check import implementation_question, missing_references
 from .review_evidence import (
     batch_paths,
     defining_paths,
@@ -135,7 +136,9 @@ def named_paths(snap, text):
     ]
 
 
-def adjudicate(pipe, old, candidate, check, finding, note, key, facts, *, activity=None):
+def adjudicate(
+    pipe, old, candidate, check, finding, note, key, facts, *, activity=None, lookup_reason=""
+):
     previous = [describe(r) for r in pipe.r.get("rulings", []) if r["key"] == key]
     history = "\n".join(previous)[-4500:]
     notes = [r["note"] for r in pipe.r.get("rulings", []) if r["key"] == key]
@@ -168,7 +171,14 @@ def adjudicate(pipe, old, candidate, check, finding, note, key, facts, *, activi
     )
     # Workspace rechecks have already searched the eligible frozen snapshots.
     # Commit ranges still carry both full snapshots here.
-    search, hits = prepared or reference_hits(old, candidate, finding)
+    search, hits = prepared or reference_hits(
+        old,
+        candidate,
+        finding,
+        query=note + "\n" + lookup_reason,
+        limit=20000 if lookup_reason else 7000,
+        check=pipe.control.check if hasattr(pipe, "control") else lambda: None,
+    )
     extra = related(candidate, paths, query)[:10] if path else []
     ordered = list(dict.fromkeys([*paths[:1], *refs, *paths, *hits, *extra]))
     if not path:
@@ -202,6 +212,9 @@ reason 先用白話交代對使用者的影響及實際依據。若只是缺少�
         facts,
         *([f"原任務的測試紀錄\n結束碼 {test['code']}\n" + test["output"][-3500:]] if test else []),
         finding_diff(old, candidate, finding),
+        "上次待查原因（只供定位，請依本次統計及逐字原文重新核對）\n" + lookup_reason
+        if lookup_reason
+        else "",
         "原審查快照的索引搜尋（僅代表當時兩版的核准範圍）\n" + search if search else "",
         "比較基準原文",
         before,
@@ -244,6 +257,7 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
         raise Problem("這項意見已處理或已過期。")
     check, finding = pair
     action = pending["action"]
+    verification = pending
     note = pending["note"]
     decision = dict(outcome=action, reason=note, path="", quote="")
     if action == FIX:
@@ -260,20 +274,41 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
         decision = adjudicate(
             pipe, original, current, check, finding, note, key, facts, activity=activity
         )
+        if path and missing_references(decision):
+            pipe.log("補查引用  ·  原審查快照")
+            reason = decision["reason"][:1800]
+            verification = pending | {"lookup_reason": reason}
+            paths, verified = pipe.verify_item(verification)
+            if verified != scope:
+                raise Problem("複核期間工作分支已變動，請重試這一項。")
+            if paths is not None:
+                old = pipe.db.snapshot(pipe.run["parent"], paths=paths)
+                candidate = pipe.db.snapshot(pipe.run["target"], paths=paths)
+                original, current = review_view(old, excluded), review_view(candidate, excluded)
+            decision = adjudicate(
+                pipe,
+                original,
+                current,
+                check,
+                finding,
+                note,
+                key,
+                facts,
+                activity=activity,
+                lookup_reason=reason,
+            )
         decision["git_evidence"] = facts
     # check_one has already crossed its last pause point and reread the live files.
     if action != FIX:
         # Pause can last longer than the model call. Verify after resuming.
         pipe.control.boundary()
-        if pipe.verify_item(pending)[1] != scope:
+        if pipe.verify_item(verification)[1] != scope:
             raise Problem("複核期間工作分支已變動，請重試這一項。")
     pipe.control.check()
     outcome = decision["outcome"]
     if outcome == LIMITED:
         # A coverage note can retire a source lookup, never a concrete
         # regression, a missing lock, or a decision about business policy.
-        from .reference_check import implementation_question
-
         if not implementation_question(finding) or not finding.get("path"):
             decision["outcome"] = outcome = "證據不足"
     refs = set(
@@ -322,7 +357,9 @@ def describe(rule):
     location = f"{rule['file']}:{rule['line']}" if rule["file"] else "批次摘要"
     text = f"{rule['role']} · {rule['outcome']}  {location}\n{rule['issue']}\n"
     if rule["action"] == FIX:
-        text += f"單項複核  ·  工作區快照 #{rule['reviewed_version']}\n"
+        target = rule.get("fix_target", "workspace")
+        source = "工作區" if target == "workspace" else "提交 " + target + " "
+        text += f"單項複核  ·  {source}快照 #{rule['reviewed_version']}\n"
         if rule["note"]:
             text += "修正說明或反證\n" + rule["note"] + "\n"
     elif rule["action"] == RECHECK:

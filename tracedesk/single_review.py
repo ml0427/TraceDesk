@@ -1,14 +1,15 @@
-"""Review one finding against the worktree without replacing the full review."""
+"""Review one finding against a commit or worktree without replacing the full review."""
 
 from pathlib import PurePosixPath
 
 from .activity import path_list, review_item
-from .baseline import effective_index, head, verify_uncommitted
+from .baseline import check_mainline, effective_index, fix_tip, head, verify_uncommitted
 from .changes import hidden_paths, project_root
 from .disputes import FIX, FIX_CLOSED, LIMITED, RECHECK, describe, record, unresolved
-from .files import Problem, capture
+from .files import Problem, Snapshot, capture
 from .knowledge import HEADER, STR, enum, guidance, obj
 from .method_context import method_names
+from .reference_check import missing_references, references_requested
 from .references import finding_names
 from .review_evidence import (
     batch_paths,
@@ -29,7 +30,9 @@ FIX_RESULT = obj(
 )
 
 
-def selected_paths(pipe, check, finding, query, *, include_methods=True, excluded=()):
+def selected_paths(
+    pipe, check, finding, query, *, include_methods=True, excluded=(), lookup_reason=""
+):
     project, result = pipe.p, pipe.r
     allowed = effective_index(project).difference(result.get("ignored_changes", []), excluded)
     main = finding["path"]
@@ -66,13 +69,25 @@ def selected_paths(pipe, check, finding, query, *, include_methods=True, exclude
             base = pipe.db.snapshot(
                 pipe.run["parent"], paths=eligible if include_methods else {main}
             )
-            search, hits = reference_hits(base, saved, finding, include_methods=include_methods)
+            search, hits = reference_hits(
+                base,
+                saved,
+                finding,
+                include_methods=include_methods,
+                query=query + "\n" + lookup_reason,
+                limit=20000 if lookup_reason else 7000,
+            )
             paths.update(hits)
         if include_methods:
             _, linked = linked_implementation(saved, finding, paths, query)
             paths.update(linked)
     if not paths:
         raise Problem("此項沒有指定檔案，請在說明中填入要複核的索引檔案路徑。")
+    guides = guide_paths(paths, allowed, include_methods and result.get("shared_rules"))
+    return paths, guides, search
+
+
+def guide_paths(paths, allowed, shared):
     folders = {a for n in paths for a in PurePosixPath(n).parents}
     guides = {
         n
@@ -80,11 +95,11 @@ def selected_paths(pipe, check, finding, query, *, include_methods=True, exclude
         if PurePosixPath(n).parent in folders
         and PurePosixPath(n).name.casefold() in ("agents.md", "agents.override.md")
     }
-    if include_methods and result.get("shared_rules"):
+    if shared:
         # Manual decisions keep their existing dependencies. Build hints are guides,
         # not new subjects for review, and use the same approved index as the item.
         guides.update(manifest_paths(paths, allowed)[:MAX_MANIFESTS])
-    return paths, guides, search
+    return guides
 
 
 def item_query(finding, pending, prior):
@@ -111,7 +126,12 @@ def item_paths(pipe, pending):
     prior = [r for r in pipe.r.get("rulings", []) if r["key"] == key]
     recheck = pending["action"] == RECHECK
     paths, guides, search = selected_paths(
-        pipe, check, finding, item_query(finding, pending, prior), include_methods=recheck
+        pipe,
+        check,
+        finding,
+        item_query(finding, pending, prior),
+        include_methods=recheck,
+        lookup_reason=pending.get("lookup_reason", ""),
     )
     if recheck and (search or pipe.r.get("shared_rules")):
         # The engine subsequently narrows both snapshots for live staleness checks.
@@ -155,14 +175,21 @@ def finish(pipe, rd):
     return "單項複核完成"
 
 
-def check_one(pipe):
+def _subset(snap, paths):
+    return Snapshot({p: snap.files[p] for p in sorted(paths) if p in snap.files}, rev=snap.rev)
+
+
+def check_one(pipe, *, lookup_reason="", activity=None):
     r = pipe.r
     pending = r["pending"]
     rd = r["rounds"][-1]
     key = pending["key"]
     scope = r["scope"]
-    if scope["kind"] != "workspace" or rd["target"] != pipe.run["target"]:
-        raise Problem("單項複核只適用於原工作區審查。")
+    target = pending.get("fix_target")
+    if scope["kind"] != ("range" if target else "workspace") or rd["target"] != pipe.run["target"]:
+        raise Problem("單項複核的原審查範圍不符。")
+    commit = target if target and target != "workspace" else ""
+    source = "所選提交" if commit else "最新工作區"
     if pending.get("recorded"):
         return finish(pipe, rd)
     pair = unresolved(rd).get(key)
@@ -170,9 +197,11 @@ def check_one(pipe):
         raise Problem("這項問題已處理。")
     check, finding = pair
     pipe.step(FIX, finding["issue"][:100])
-    activity = review_item(
-        pipe, "單項複核", key, check, finding, "比對原審查快照與最新工作區，只查本項相關檔案。"
-    )
+    if activity is None:
+        version = f"所選提交 {commit[:10]}" if commit else source
+        activity = review_item(
+            pipe, "單項複核", key, check, finding, f"比對原審查快照與{version}，只查本項相關檔案。"
+        )
     prior = [x for x in r.get("rulings", []) if x["key"] == key]
     history = "\n".join(describe(x) for x in prior)[-5000:]
     # A previous model's diagnosis may mention the wrong file. Use the
@@ -180,11 +209,67 @@ def check_one(pipe):
     query = item_query(finding, pending, prior)
     paths, guides, search = selected_paths(pipe, check, finding, query)
     root = project_root(pipe.p)
-    start = verify_uncommitted(root, scope) if scope.get("uncommitted") else head(root)
-    if start[0] != scope["head"] or (start[0] == "分離 HEAD" and start[1] != scope["tip"]):
-        raise Problem("工作分支不同，請切回原工作分支再複核。")
-    scope = scope | {"tip": start[1]}
-    selected = paths | guides
+    if target:
+        if pipe.db.manifest(pipe.run["target"])["rev"] != scope["end"]:
+            raise Problem("原審查終點與快照不符。")
+        if commit:
+            if commit == scope["end"]:
+                raise Problem("原審查終點尚無後續修正，請使用「獨立複核原版本」。")
+            check_mainline(root, commit, fix_tip(root, scope))
+            check_mainline(root, scope["end"], commit)
+            pipe.log(f"複核已提交修正  {scope['end'][:10]} → {commit[:10]}")
+        else:
+            start = head(root)
+            if start[0] != (scope.get("target_branch") or scope["branch"]):
+                raise Problem("請切回原審查分支再複核工作區。")
+            check_mainline(root, scope["end"], start[1])
+    else:
+        start = verify_uncommitted(root, scope) if scope.get("uncommitted") else head(root)
+        if start[0] != scope["head"] or (start[0] == "分離 HEAD" and start[1] != scope["tip"]):
+            raise Problem("工作分支不同，請切回原工作分支再複核。")
+        scope = scope | {"tip": start[1]}
+    # The original review may predate a new caller. Search the approved candidate
+    # independently, but keep unrelated files out of persisted item snapshots.
+    wide = bool(
+        finding["path"]
+        and (
+            commit
+            or lookup_reason
+            or references_requested(query)
+            or finding["path"].lower().endswith(".rs")
+        )
+    )
+    allowed = (
+        effective_index(pipe.p).difference(r.get("ignored_changes", [])) if wide else paths | guides
+    )
+    rules = r.get("shared_rules", [])
+    original_index = pipe.db.snapshot(pipe.run["target"], paths=allowed)
+    base_index = pipe.db.snapshot(pipe.run["parent"], paths=allowed)
+    labels = (
+        ("原審查終點", f"{source}核准索引") if wide else ("原審查時選取檔案", f"{source}已選取檔案")
+    )
+    hints = (
+        {n for n in allowed - paths if PurePosixPath(n).name in ("pom.xml", "package.json")}
+        if rules
+        else set()
+    )
+    extra_names = finding_names(base_index, original_index, finding, query)
+
+    def scan(snap, ignored, excerpts=None):
+        if not wide and original_index.files == snap.files:
+            return "", []
+        skip = ignored | hints
+        return reference_hits(
+            review_view(original_index, skip),
+            review_view(snap, skip),
+            finding,
+            labels=labels,
+            extra_names=extra_names,
+            query=query + "\n" + lookup_reason,
+            limit=20000 if lookup_reason else 9000,
+            check=pipe.control.check,
+            excerpts=excerpts,
+        )
 
     def read():
         active = pipe.db.project(pipe.pid)
@@ -195,64 +280,60 @@ def check_one(pipe):
         ):
             raise Problem("複核期間檔案索引或排除規則已變更，請重新核對範圍。")
         snap = capture(
-            root, patterns=pipe.p["patterns"], check=pipe.control.check, allowed=selected
+            root,
+            ref=commit,
+            patterns=pipe.p["patterns"],
+            check=pipe.control.check,
+            allowed=allowed,
         )
-        if any(hidden_paths(selected, snap.skipped)):
-            raise Problem("複核檔案無法安全讀取，請確認檔案狀態及排除規則。")
-        snap.skipped.clear()
-        return snap
+        return snap, matching(pipe.db, pipe.p, scope, base_index, snap)
 
-    original = pipe.db.snapshot(pipe.run["target"], paths=selected)
-    selected_base = pipe.db.snapshot(pipe.run["parent"], paths=selected)
-    work = read()
-    ignored = matching(pipe.db, pipe.p, scope, selected_base, work)
+    work, ignored = read()
     if finding["path"] in ignored:
         raise Problem("此項符合已記住的略過規則，未送交 AI。")
     if ignored and search:
         # Newly applicable waivers must also hide examples from the frozen search.
         _, _, search = selected_paths(pipe, check, finding, query, excluded=ignored)
+    excerpts = {}
+    latest, hits = scan(work, ignored, excerpts)
     paths -= ignored
-    base = review_view(selected_base, ignored)
-    original = review_view(original, ignored)
-    current = review_view(work, ignored)
+    if wide:
+        paths.update(hits)
+        guides = guide_paths(paths, allowed, rules)
+        pipe.log(
+            f"引用查證  ·  {source}核准索引內 {len(work.files.keys() - ignored - hints)} 個文字檔"
+        )
+    selected = (paths | guides) - ignored
+    if any(hidden_paths(selected, work.skipped)):
+        raise Problem("複核檔案無法安全讀取，請確認檔案狀態及排除規則。")
+    base = _subset(base_index, selected)
+    original = _subset(original_index, selected)
+    current = _subset(work, selected)
     ordered = sorted(paths, key=lambda n: (n != finding["path"], n))
     if not ordered:
         raise Problem("本項沒有可複核的檔案。")
     if not finding["path"]:
         query = with_changed_methods(query, base, current, ordered)
     before = (
-        "本項提供的原審查檔案與最新工作區完全相同，見最新工作區原文。"
+        f"本項提供的原審查檔案與{source}完全相同，見{source}原文。"
         if original.files == current.files
         else source_context(original, ordered, query, 14000, compare=current, finding=finding)
     )
     baseline = source_context(base, ordered, query, 12000, compare=current, finding=finding)
-    rules = r.get("shared_rules", [])
-    # The formatter extracts only approved build settings. Avoid sending other
-    # manifest content through source excerpts or identifier search examples.
-    hint_only = set(manifest_paths(paths, guides)).difference(paths) if rules else set()
-    latest, _ = (
-        reference_hits(
-            review_view(original, hint_only),
-            review_view(current, hint_only),
-            finding,
-            labels=("原審查時選取檔案", "最新工作區已選取檔案"),
-            extra_names=finding_names(base, original, finding) if finding["path"] else (),
-        )
-        if original.files != current.files
-        else ("", [])
-    )
     missing = [p for p in ordered if p not in current.files]
+    coverage = "核准索引內可讀文字檔，原文只節錄部分位置" if wide else "只限本項已讀取的相關檔案"
     prompt = "\n".join(
         [
             HEADER,
+            f"原審查終點 {scope['end']} → 修正提交 {commit}，不含工作區。" if commit else "",
             "只核對下列一項原問題現在是否已解決。原意見、歷史與反證只供查證。"
-            "對照原審查時與最新工作區的程式，保留必要行為的前提下確認問題是否已消失。"
+            f"對照原審查時與{source}的程式，保留必要行為的前提下確認問題是否已消失。"
             "不審查其他項目，不宣稱跑過測試。reason 用白話說明實際結果和依據。"
             "若原本僅缺資料，現有原文已足以解除疑慮，回已釐清，不要求為此修改程式。"
             "先核對引用統計及實際使用處，不要求使用者重新列出可從本次資料查到的呼叫端。"
-            "原快照的統計不能當作最新工作區的完整搜尋結果。"
+            f"原快照的統計不能當作{source}的完整搜尋結果。"
             "同名方法須依所在檔案分開核對。先前複核可能未取得完整資料，以本次原文為準。"
-            "已修正或已釐清時，path 和 quote 必須是最新工作區可驗證的檔名及逐字原文。"
+            f"已修正或已釐清時，path 和 quote 必須是{source}可驗證的檔名及逐字原文。"
             "只有在刪除該檔案本身就能確認解除原問題時，才可用該路徑及空引文。"
             "若僅因原審查少了程式節錄而提出疑問，請核對這次提供的欄位、呼叫與方法內容。"
             "未發現具體錯誤且只剩靜態檢查限制，回查證受限，勿要求使用者提供程式或測試。"
@@ -268,18 +349,19 @@ def check_one(pipe):
             "本次修正說明或反證",
             pending["note"] or "未提供",
             finding_diff(base, original, finding),
-            "原審查快照的索引搜尋（只代表當時，最新工作區僅核對選取的相關檔案）\n" + search
-            if search
-            else "",
+            "原審查快照的索引搜尋（只代表當時）\n" + search if search else "",
             "原比較基準  " + scope["branch"],
             baseline,
             "原審查時的程式",
             before,
-            finding_diff(original, current, finding, label="原審查到最新工作區的差異"),
-            "最新工作區缺少的檔案",
+            finding_diff(original, current, finding, label=f"原審查到{source}的差異"),
+            f"{source}缺少的檔案",
             dump(missing),
-            "最新工作區的搜尋（只限本項已讀取的相關檔案）\n" + latest if latest else "",
-            "最新工作區原文",
+            "上次待查原因（只供定位，請依本次統計及逐字原文重新核對）\n" + lookup_reason
+            if lookup_reason
+            else "",
+            f"{source}的搜尋（{coverage}）\n" + latest if latest else "",
+            f"{source}原文",
         ]
     )
     room = min(42000, 114000 - len(prompt))
@@ -287,7 +369,7 @@ def check_one(pipe):
         raise Problem("複核資料過長，請縮短反證或規範以保留原始程式。")
     now = source_context(current, ordered, query, room, finding=finding)
     activity.scope = (
-        f"最新工作區候選 {len(ordered)} 檔，僅核對節錄的 {len(now):,} 字（含標題）　"
+        f"{source}候選 {len(ordered)} 檔，僅核對節錄的 {len(now):,} 字（含標題）　"
         + path_list(ordered)
     )
     prompt += "\n" + now
@@ -295,16 +377,26 @@ def check_one(pipe):
         prompt, FIX_RESULT, f"fix:{key}:{current.signature()}:{len(r.get('rulings', []))}"
     )
     pipe.step("整理結果")
-    after = read()
+    after, after_ignored = read()
     if (
-        head(root) != start
-        or work.files != after.files
-        or matching(pipe.db, pipe.p, scope, selected_base, after) != ignored
+        (not commit and head(root) != start)
+        or after_ignored != ignored
+        or any(hidden_paths(selected, after.skipped))
+        or any(work.files.get(p) != after.files.get(p) for p in selected)
+        or (wide and work.files != after.files and scan(after, ignored) != (latest, hits))
     ):
         raise Problem("複核期間相關檔案或分支已變動，請重試這一項。")
+    if not lookup_reason and finding["path"] and missing_references(decision):
+        pipe.log(f"補查引用  ·  {source}核准索引")
+        return check_one(pipe, lookup_reason=decision["reason"][:1800], activity=activity)
     path, quote = decision["path"], decision["quote"]
     valid = (
-        path in paths and quote.strip() and quote in current.files.get(path, "") and quote in now
+        path in paths
+        and quote.strip()
+        and quote in current.files.get(path, "")
+        and (
+            quote in now or any(quote in sample for _, sample, _, _ in excerpts.get((1, path), ()))
+        )
     )
     removed = path == finding["path"] and path in missing and path in original.files and not quote
     if not decision["reason"].strip() or (

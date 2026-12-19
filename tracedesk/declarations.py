@@ -105,6 +105,8 @@ def _expressions(text, pattern, render):
 def code_only(path: str, source: str) -> str:
     """Mask comments and strings without moving line endings or character offsets."""
     ext = path.rsplit(".", 1)[-1].lower()
+    if ext == "rs":
+        return _rust_code(source)
     if ext in _PY:
         return _python_code(source)
     if ext == "vue":
@@ -293,11 +295,79 @@ def _script(source, ext, code):
         yield Declaration(name, match.start("start"), match.start("name"), end)
 
 
+# Rust lifetimes are not character literals. Raw strings may contain quotes and
+# braces, and nested block comments may contain apparent function definitions.
+_RUST_TOKEN = re.compile(
+    r'//[^\n]*|/\*|(?:br|cr|r)(#{0,255})"|"(?:\\.|[^"\\])*+(?:"|\Z)'
+    r"|'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'",
+    re.DOTALL,
+)
+_RUST_COMMENT = re.compile(r"/\*|\*/")
+_RUST_FN = re.compile(
+    r"\b(?:pub(?:\s*\([^()]*\))?\s+)?(?:const\s+)?(?:async\s+)?"
+    r"(?:unsafe\s+)?(?:extern\s+)?fn\s+(?:r#)?([^\W\d]\w*)\s*(?=[<(])"
+)
+_RUST_BOUNDARY = re.compile(r"[(){}\[\];<>]")
+
+
+def _rust_code(source):
+    pieces, pos = [], 0
+    while token := _RUST_TOKEN.search(source, pos):
+        start, end = token.span()
+        if token[0] == "/*":
+            depth = 1
+            for marker in _RUST_COMMENT.finditer(source, end):
+                depth += 1 if marker[0] == "/*" else -1
+                if not depth:
+                    end = marker.end()
+                    break
+            else:
+                end = len(source)
+        elif token[1] is not None:
+            closing = '"' + token[1]
+            offset = source.find(closing, end)
+            end = len(source) if offset < 0 else offset + len(closing)
+        pieces.extend((source[pos:start], _mask(source[start:end])))
+        pos = end
+    return "".join(pieces) + source[pos:]
+
+
+def _rust(code):
+    pairs = _pairs(code)
+    for match in _RUST_FN.finditer(code):
+        # Skip generic constraints, nested argument lists and array lengths.
+        pos, depth, params = match.end(), 0, False
+        while token := _RUST_BOUNDARY.search(code, pos):
+            at = token.start()
+            pos = token.end()
+            if token[0] == "<":
+                depth += 1
+            elif token[0] == ">":
+                if code[at - 1] != "-":
+                    depth = max(0, depth - 1)
+            elif token[0] in "([{":
+                if at not in pairs:
+                    break
+                pos = pairs[at] + 1
+                if not depth and token[0] == "(":
+                    params = True
+                if not depth and token[0] == "{":
+                    if params:
+                        yield Declaration(match[1], match.start(), match.start(1), pos)
+                    break
+            else:
+                if token[0] == ";" and params and not depth:
+                    yield Declaration(match[1], match.start(), match.start(1), pos)
+                break
+
+
 def declarations(path: str, source: str, *, masked: str | None = None):
     """Yield complete declarations in source order using half-open character offsets."""
     ext = path.rsplit(".", 1)[-1].lower()
     if ext == "java":
         yield from java_declarations(source, masked=masked)
+    elif ext == "rs":
+        yield from _rust(code_only(path, source) if masked is None else masked)
     elif ext in _PY:
         yield from _python(source)
     elif ext in _JS or ext in ("kt", "kts"):

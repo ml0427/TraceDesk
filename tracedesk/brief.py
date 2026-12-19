@@ -170,6 +170,8 @@ def headline(run, rd):
     if mode == "盤點差異":
         return f"共有 {len(r.get('changes', []))} 個檔案不同。本次只比較內容，尚未檢查功能。"
     if state == "單項複核完成":
+        if mode == "審查提交":
+            return "原審查意見已處理完畢。各項結果只適用於各自複核的版本，未重新審查完整提交範圍。"
         return "原審查意見已處理完畢。各項結果只適用於複核當時的版本，未重新審查整份工作區。"
     if state == WAITING:
         return "尚有待確認事項，未判定為程式錯誤。"

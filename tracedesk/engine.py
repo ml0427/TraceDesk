@@ -12,10 +12,12 @@ from .baseline import (
     effective_index,
     freeze_workspace,
     index_paths,
+    inherited,
     item_scope,
     project_ref,
     sync,
     verify_branch,
+    verify_commit,
     verify_interval,
     verify_uncommitted,
 )
@@ -207,7 +209,7 @@ def proposals(key, action, note):
     return [dict(key=key, action=action, note=note)]
 
 
-def submit_dispute(store, rid, key, action, note):
+def submit_dispute(store, rid, key, action, note, fix_target=None):
     pipe = Pipeline(store, rid)
     run, r, p = pipe.run, pipe.r, pipe.p
     pending, *queue = proposals(key, action, note)
@@ -234,8 +236,15 @@ def submit_dispute(store, rid, key, action, note):
     r.pop("fix_queue", None)
     r.pop("fix_total", None)
     if action == FIX:
-        if run["mode"] != REVIEW_ONLY or r.get("scope", {}).get("kind") != "workspace":
-            raise Problem("只有工作區審查可以用最新程式複核單一問題。")
+        scope = r.get("scope", {})
+        if run["mode"] == RANGE and scope.get("kind") == "range":
+            if not isinstance(fix_target, str) or not fix_target or isinstance(key, list):
+                raise Problem("請選擇一項問題和要複核的修正版本。")
+            pending["fix_target"] = fix_target
+        elif (
+            run["mode"] != REVIEW_ONLY or scope.get("kind") != "workspace" or fix_target is not None
+        ):
+            raise Problem("請核對原審查範圍與修正版本。")
         r["pending"] = pending
         if queue:
             r["fix_queue"] = queue
@@ -277,6 +286,8 @@ def accept(store, rid):
     if run["state"] != "待結案" or not run["target"]:
         raise Problem("任務已過期或尚未通過審查，請重新檢查。")
     verify_scope(store, run, p)
+    if r.get("memory_review"):
+        verify_memory_review(store, p, r)
     target = store.snapshot(run["target"])
     if pin_violations(p["settings"], target):
         raise Problem("有鎖定的原文缺失，不能結案。")
@@ -295,6 +306,25 @@ def accept(store, rid):
         raise Problem("審查結果與快照不符，未結案。")
     store.conclude(rid)
     return "已記錄審查結果，基準與工作區維持原狀。"
+
+
+def verify_memory_review(db, project, result):
+    """An automatic request must still describe the exact tracked interval."""
+    ref = result["interval_branch"]
+    tracked = db.branch(project["id"], ref)
+    if (
+        not tracked
+        or project["ref"] != ref
+        or [tracked["anchor"], tracked["tip"]] != result["interval"]
+        or tracked["anchor"] == tracked["tip"]
+    ):
+        raise StaleReview("待核對提交已變動，請重新整理。")
+    try:
+        verify_branch(
+            project, dict(kind="memory", branch=ref, base=db.manifest(tracked["tip"])["rev"])
+        )
+    except Problem as exc:
+        raise StaleReview(str(exc)) from exc
 
 
 class Pipeline:
@@ -364,15 +394,22 @@ class Pipeline:
         return value
 
     def learn(self, snap, vid):
-        cards = self.db.cards(vid)
-        done = set(self.db.done(vid))
         paths = None
-        if self.r.get("incremental", 0) > 0:
-            old = self.db.manifest(self.r["incremental"])
+        previous = self.r.get("incremental", 0)
+        if previous > 0:
+            old = self.db.manifest(previous)
             if old["project"] != self.pid:
                 raise Problem("基準記憶不屬於目前專案。")
             paths = [n for n, t in snap.files.items() if old["files"].get(n) != digest(t)]
             self.log(f"只分析基準更新的 {len(paths)} 個新增或修改檔案。")
+        elif self.r.get("memory_choice"):
+            previous = self.db.memory_version(self.p)
+        # A manual selection can be newer than the tip's last sync. Merge the
+        # selected memory before skipping unchanged files, including on retries.
+        if previous > 0 and previous != vid:
+            self.db.inherit_memory(vid, *inherited(self.db, previous, snap))
+        cards = self.db.cards(vid)
+        done = set(self.db.done(vid))
         todo = list(batches(snap, done, paths))
         limit = self.opts["batch"]
         if len(todo) > limit:
@@ -402,6 +439,7 @@ class Pipeline:
             self.db.remember(vid, cards, done)
             activity.finish("完成", f"已收錄 {len(valid)} 筆有原文的記憶。")
         self.r["remaining"] = sum(1 for _ in batches(snap, done))
+        self.r["pending_batches"] = max(0, len(todo) - limit)
         self.r["card_count"] = len(cards)
         return len(cards)
 
@@ -423,6 +461,9 @@ class Pipeline:
             memory=self.mode == LEARN,
         )
         self.discovered.update(paths)
+        if self.r.get("memory_review"):
+            # Background reviews never expand the approved file index.
+            return
         paths -= set(self.opts.get("index_dismissed", []))
         if not paths:
             return
@@ -469,7 +510,24 @@ class Pipeline:
         if self.run["source"] and not scope:
             raise Problem("舊版任務僅保留紀錄，請以目前的基準重新審查。")
         root = project_root(self.p)
-        if self.mode == RANGE or self.r.get("interval"):
+        if self.mode == LEARN and (choice := self.r.get("memory_choice")):
+            branch, oid = choice["branch"], choice["oid"]
+            if self.opts["auto_memory"] or branch != self.p["ref"]:
+                raise Problem("記憶模式或分支已變更，請重新選擇版本。")
+            verify_commit(root, branch, oid)
+            snap = capture(
+                root, oid, self.p["patterns"], self.control.check, allowed=index_paths(self.p)
+            )
+            parent = target = self.db.save(self.pid, snap)
+            self.r["scope"] = dict(
+                kind="memory",
+                branch=branch,
+                base=oid,
+                left=branch,
+                right="指定版本記憶",
+                title=describe(root, oid),
+            )
+        elif self.mode == RANGE or self.r.get("interval"):
             interval = self.r.get("interval")
             if not interval or len(interval) != 2 or not all(interval):
                 raise Problem("請選擇起點和終點。")
@@ -537,9 +595,9 @@ class Pipeline:
                     raise Problem("原比較基準已變更，請確認分支後另開審查。")
                 self.log(f"重新審查 #{previous['id']}，已沿用原需求與比較基準。")
             if self.mode == LEARN:
-                self.db.claim_memory(self.p)
                 if self.r.get("incremental") and self.run["parent"] != parent:
                     raise Problem("記憶排程的基準已更新，請重新補齊記憶。")
+                self.db.claim_memory(self.p)
                 target = parent
                 self.r["scope"] = dict(
                     kind="memory",
@@ -593,19 +651,42 @@ class Pipeline:
             "核對基準版本與記憶範圍" if self.mode == LEARN else "確認這次要比對哪些變更",
             focus="依檔案索引與排除規則確認可讀取的範圍。",
         )
-        self.confirm_files()
+        if self.r.get("memory_review"):
+            verify_memory_review(self.db, self.p, self.r)
+        if not self.r.get("memory_choice"):
+            self.confirm_files()
         vid, target = self.endpoints()
         check_index(self.db, self.p, vid, target)
         old = self.db.snapshot(vid)
         scope = self.r["scope"]
         if self.mode == LEARN:
-            if self.p["current"] != vid:
-                raise Problem("基準已更新，請對最新基準補齊記憶。")
-            verify_branch(self.p, scope)
+            manual = bool(self.r.get("memory_choice"))
+            tracked = self.db.branch(self.pid, scope["branch"])
+            if manual:
+                if self.opts["auto_memory"] or scope["branch"] != self.p["ref"]:
+                    raise Problem("記憶模式或分支已變更，請重新選擇版本。")
+                verify_commit(project_root(self.p), scope["branch"], scope["base"])
+            else:
+                if self.p["current"] != vid:
+                    raise Problem("基準已更新，請對最新基準補齊記憶。")
+                verify_branch(self.p, scope)
+                if (
+                    tracked
+                    and tracked["anchor"] != vid
+                    and self.opts["auto_memory"]
+                    and (self.r.get("incremental") or self.r.get("approved_only"))
+                ):
+                    raise Problem("仍有待核對提交，請先確認結案。")
             snapshot.finish("完成", f"基準快照包含 {len(old.files)} 個文字檔。")
             self.step("提取記憶", f"{len(old.files)} 個文字檔")
             count = self.learn(old, vid)
             self.step("核對來源", f"目前共 {count} 筆有原文的記憶")
+            if tracked and not self.r["pending_batches"] and (manual or tracked["anchor"] == vid):
+                if manual:
+                    verify_commit(project_root(self.p), scope["branch"], scope["base"])
+                else:
+                    verify_branch(self.p, scope)
+                self.db.use_memory(self.p, vid, manual=manual)
             return "完成"
         source = self.db.snapshot(target)
         if not policy_matches(self.r, self.opts):
@@ -670,7 +751,13 @@ class Pipeline:
                 return "已略過"
         review_old = review_view(old, ignored)
         review_source = review_view(source, ignored)
-        cards = [c for c in self.db.cards(vid) if c["path"] in review_old.files]
+        memory = self.db.memory_version(self.p) if scope["kind"] == "workspace" else vid
+        cards = [
+            c
+            for c in self.db.cards(memory)
+            if c["path"] in review_old.files
+            and (memory == vid or c["hash"] == digest(review_old.files[c["path"]]))
+        ]
         guide_files = {
             n
             for n in old.files.keys() | source.files.keys()
@@ -902,7 +989,14 @@ class Pipeline:
     def finish_review(self, source):
         self.step("整理結果", "保存本次審查紀錄")
         activity = Activity(self, "整理結果", "核對審查版本並保存結果")
-        if self.r["scope"]["kind"] != "range":
+        if self.r.get("memory_review"):
+            try:
+                verify_memory_review(self.db, self.db.project(self.pid), self.r)
+            except StaleReview as exc:
+                self.r["reason"] = str(exc)
+                activity.finish("已過期", self.r["reason"])
+                return "已過期"
+        elif self.r["scope"]["kind"] != "range":
             try:
                 verify_scope(
                     self.db, self.db.run(self.id), self.db.project(self.pid), self.control.check

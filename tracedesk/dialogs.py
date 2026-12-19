@@ -67,7 +67,7 @@ class ProjectDialog(QDialog):
         self.patterns = QPlainTextEdit()
         self.patterns.setFixedHeight(65)
         self.patterns.setPlaceholderText("每行一個規則，例如 docs/private 或 *.csv")
-        self.learn = Tick("使用 ChatGPT 訂閱建立記憶，分支更新時補入新內容")
+        self.learn = Tick("使用訂閱建立記憶並自動審查新提交，確認結案後更新記憶")
         self.learn.setChecked(True)
         self.hint = label("先掃描本機範圍，再決定是否加入。", "muted", True)
         self.showfiles = btn("檢視清單", self.filelist, "link")
@@ -278,7 +278,7 @@ class Settings(QDialog):
         self.rules = QPlainTextEdit()
         self.rules.setPlainText(opts["rules"])
         self.rules.setPlaceholderText("例：標籤一律經由共用解析器處理，禁止另寫第二套解析邏輯。")
-        self.auto_memory = Tick("基準更新時自動用訂閱補齊記憶")
+        self.auto_memory = Tick("使用訂閱自動審查新提交，確認結案後更新記憶")
         self.remote = Tick("按「重新整理」時查詢 origin 的同名分支")
         for key in ("auto_memory", "remote"):
             getattr(self, key).setChecked(opts[key])
