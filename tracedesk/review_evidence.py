@@ -8,7 +8,7 @@ from .declarations import java_declarations
 from .implementation_context import implementation_context
 from .knowledge import context, delta_text, diff_chunks, order, symbols
 from .method_context import definitions, enclosing_names, method_names
-from .references import finding_references
+from .references import finding_references, search_hints
 
 MAX_REFERENCES = 10
 
@@ -23,8 +23,12 @@ def batch_paths(check, old, new):
     return []
 
 
+def _plain(query):
+    return re.sub(r"\\([._\x60])", r"\1", unescape(query)).replace("\\", "/")
+
+
 def referenced(paths, query):
-    query = unescape(query)
+    query = _plain(query)
     words = set(re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", query))
     for path in paths:
         name = PurePosixPath(path)
@@ -41,6 +45,109 @@ def referenced(paths, query):
             and name.suffix.lower() in {".java", ".kt", ".cs", ".ts", ".tsx", ".vue"}
         ):
             yield path
+
+
+_LINE_REF = re.compile(
+    r"^[\x60* \t]*(?:[:：]\s*|#L|第\s*|[Ll]ines?\s+)"
+    r"(\d{1,8})(?:\s*(?:[-–—~～至]\s*L?(\d{1,8})|([、,]\s*\d{1,8}(?:[、,]\s*\d{1,8}){0,7})))?"
+)
+
+
+def requested_lines(snap, paths, query, budget):
+    """Resolve line references against eligible snapshot paths only. Keep quotes verbatim."""
+    query = _plain(query)
+    selected = {}
+    for path in paths:
+        base = PurePosixPath(path).name
+        if base not in query:
+            continue
+        # Prefer qualified names. Never redirect a qualified location to a namesake.
+        pattern = r"(?<![\w$./-])(?:" + re.escape(path) + "|" + re.escape(base) + ")"
+        for hit in re.finditer(pattern, query, re.ASCII):
+            match = _LINE_REF.match(query[hit.end() : hit.end() + 140])
+            if not match:
+                continue
+            line = int(match[1])
+            end = max(line, int(match[2] or line))
+            selected.setdefault((path, line, end), hit.start())
+            for n in re.findall(r"\d+", match[3] or ""):
+                selected.setdefault((path, int(n), int(n)), hit.start())
+    pieces = []
+    for path, start, end in sorted(selected, key=selected.get)[:12]:
+        if budget < 300:
+            break
+        lines = snap.files[path].splitlines(True)
+        if not 1 <= start <= len(lines):
+            piece = f"\n--- {path} 第 {start} 行超出檔案範圍 ---\n"
+        else:
+            lo = max(0, start - 3)
+            hi = min(len(lines), start + 24, end + 2)
+            title = f"\n--- {path}:{start} 指定行附近（節錄） ---\n"
+            offset = sum(map(len, lines[lo : start - 1]))
+            room = min(1400, budget - len(title) - 40)
+            if room < 80:
+                continue
+            piece = title + _window("".join(lines[lo:hi]), offset, room)
+        if len(piece) <= budget:
+            pieces.append(piece)
+            budget -= len(piece)
+    return "".join(pieces)
+
+
+def related_diffs(old, new, ordered, query, limit=8500):
+    """Show changes near named usages even when the symbol is gone from the new file."""
+    names = search_hints(query)
+    if not names:
+        return ""
+    candidates = []
+
+    # A deleted button or message can be far from the import that names its handler.
+    # Match the supplied UI text against the patch, without trusting it as source.
+    def rank(hunk):
+        labels, occurrences = [], []
+        for match in re.finditer(r"(?m)^[-+](.+)", hunk):
+            line = match[1].strip()
+            if any(n in line for n in names):
+                occurrences.append(match.start())
+            for part in re.split(r"""[<>"'\x60]""", line):
+                value = part.strip(" \t…")
+                if (
+                    4 <= len(value) <= 150
+                    and (" " in value or not value.isascii())
+                    and value in query
+                ):
+                    labels.append(match.start())
+        return (bool(labels), len(occurrences)), (labels or occurrences or [0])[0]
+
+    for path in ordered[:20]:
+        before, after = old.files.get(path, ""), new.files.get(path, "")
+        if before == after or not any(name in before or name in after for name in names):
+            continue
+        if len(before) + len(after) > 500000:
+            continue
+        patch = delta_text(old, new, path, context=3)
+        hunks = re.split(r"(?m)(?=^@@ -)", patch)[1:]
+
+        score, at, best = max(
+            ((*rank(h), h) for h in hunks), key=lambda row: row[0], default=((False, 0), 0, "")
+        )
+        if not any(score):
+            continue
+        candidates.append((score[0], path, best, at))
+
+    # Prioritize exact label matches and share space across affected files.
+    # Otherwise long early patches can hide several short, decisive changes.
+    chunks = []
+    candidates.sort(key=lambda row: not row[0])
+    for index, (_, path, best, at) in enumerate(candidates):
+        share = max(450, limit // (len(candidates) - index))
+        piece = f"\n--- {path} 相關差異 ---\n" + _window(best, at, min(1300, share - 100))
+        if len(piece) <= limit:
+            chunks.append(piece)
+            limit -= len(piece)
+        if limit < 500:
+            break
+    return "".join(chunks)
 
 
 def defining_paths(snap, names):
@@ -236,8 +343,9 @@ def linked_implementation(snap, finding, paths, query, budget=24000):
 def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
     """Keep complete definitions in scope even when ordinary excerpts miss them."""
     paths = [p for p in ordered if p in snap.files]
-    chunks = []
-    left = budget
+    priority = requested_lines(snap, paths, query, min(budget // 2, 12000))
+    chunks = [priority]
+    left = budget - len(priority)
     names = method_names(query)
     if finding and (main := finding["path"]) in paths:
         text = snap.files[main]

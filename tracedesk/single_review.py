@@ -18,6 +18,7 @@ from .review_evidence import (
     linked_implementation,
     reference_hits,
     referenced,
+    related_diffs,
     source_context,
     with_changed_methods,
 )
@@ -106,12 +107,13 @@ def item_query(finding, pending, prior):
     notes = "\n".join(x["note"] for x in prior if x.get("note"))[-6000:]
     return "\n".join(
         [
+            pending["note"],
+            finding.get("reference_request", ""),
             finding["evidence"],
             finding["issue"],
             finding["fix"],
             finding.get("question", ""),
             finding.get("action", ""),
-            pending["note"],
             notes,
         ]
     )
@@ -355,6 +357,7 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             "原審查時的程式",
             before,
             finding_diff(original, current, finding, label=f"原審查到{source}的差異"),
+            related_diffs(original, current, ordered[1:], query),
             f"{source}缺少的檔案",
             dump(missing),
             "上次待查原因（只供定位，請依本次統計及逐字原文重新核對）\n" + lookup_reason

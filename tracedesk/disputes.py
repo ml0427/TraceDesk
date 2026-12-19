@@ -6,13 +6,14 @@ from .activity import path_list
 from .files import Problem, digest
 from .knowledge import HEADER, STR, enum, guidance, obj, related
 from .method_context import method_names
-from .reference_check import implementation_question, missing_references
+from .reference_check import missing_references, source_lookup
 from .review_evidence import (
     batch_paths,
     defining_paths,
     finding_diff,
     reference_hits,
     referenced,
+    related_diffs,
     source_context,
     with_changed_methods,
 )
@@ -145,6 +146,8 @@ def adjudicate(
     query = "\n".join(
         [
             note,
+            finding.get("reference_request", ""),
+            lookup_reason,
             finding["issue"],
             finding["evidence"],
             finding["fix"],
@@ -175,7 +178,7 @@ def adjudicate(
         old,
         candidate,
         finding,
-        query=note + "\n" + lookup_reason,
+        query="\n".join([note, lookup_reason, *notes]),
         limit=20000 if lookup_reason else 7000,
         check=pipe.control.check if hasattr(pipe, "control") else lambda: None,
     )
@@ -212,6 +215,7 @@ reason 先用白話交代對使用者的影響及實際依據。若只是缺少�
         facts,
         *([f"原任務的測試紀錄\n結束碼 {test['code']}\n" + test["output"][-3500:]] if test else []),
         finding_diff(old, candidate, finding),
+        related_diffs(old, candidate, ordered[1:], query),
         "上次待查原因（只供定位，請依本次統計及逐字原文重新核對）\n" + lookup_reason
         if lookup_reason
         else "",
@@ -297,7 +301,7 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
                 activity=activity,
                 lookup_reason=reason,
             )
-        decision["git_evidence"] = facts
+        decision = dict(decision, git_evidence=facts)
     # check_one has already crossed its last pause point and reread the live files.
     if action != FIX:
         # Pause can last longer than the model call. Verify after resuming.
@@ -309,7 +313,7 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
     if outcome == LIMITED:
         # A coverage note can retire a source lookup, never a concrete
         # regression, a missing lock, or a decision about business policy.
-        if not implementation_question(finding) or not finding.get("path"):
+        if not source_lookup(finding):
             decision["outcome"] = outcome = "證據不足"
     refs = set(
         named_paths(

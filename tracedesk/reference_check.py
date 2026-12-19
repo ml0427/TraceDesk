@@ -5,7 +5,7 @@ import re
 from .activity import Activity, concern, lookup_focus, path_list, question
 from .knowledge import HEADER, STR, enum, obj
 from .method_context import method_names
-from .references import CALL, DECLARATION, METHOD_REFERENCE, finding_names
+from .references import CALL, COMMAND, DECLARATION, METHOD_REFERENCE, finding_names
 from .review_evidence import (
     defining_paths,
     finding_diff,
@@ -170,7 +170,8 @@ def references_requested(text):
     return bool(
         _CALLERS.search(text)
         or re.search(
-            r"引用|呼叫|匯入|函式參照|方法參照|可見範圍|使用位置|使用處|使用點|識別字|跨檔|call sites?|usages?|references?",
+            r"引用|呼叫|匯入|函式參照|方法參照|可見範圍|使用位置|使用處|使用點|識別字|跨檔|命令字串|"
+            r"索引統計|零命中|call sites?|usages?|references?",
             text,
             re.I,
         )
@@ -198,14 +199,38 @@ def _reference_question(finding):
     return bool(re.search(r"呼叫端|呼叫點|函式|方法|識別字|原始碼|[\w$]+\s*\(", technical))
 
 
-def _insufficient(finding, reason):
+_NO_TARGET = "無法在問題位置辨識要查的識別字。"
+_NO_FIX = "索引內的靜態證據不足以確定影響，未據此要求修改。"
+_NO_ACTION = "目前尚未確認實際影響，未要求修改程式。"
+
+
+def source_lookup(finding):
+    """Only a source-coverage question may close as limited, never a verified defect."""
+    if not finding.get("path") or finding.get("level") == "阻擋":
+        return False
+    if "reference_only" in finding:
+        return finding["level"] == "待確認" and finding["reference_only"] is True
+    # Older tasks discarded the original lookup type. Recognize only the exact
+    # diagnostic emitted before a reference scan could start, not free-form prose.
+    legacy = (
+        finding.get("level") == "待確認"
+        and not finding.get("question")
+        and finding.get("evidence") == _NO_TARGET
+        and finding.get("fix") == _NO_FIX
+        and finding.get("action") == _NO_ACTION
+    )
+    return legacy or implementation_question(finding)
+
+
+def _insufficient(finding, reason, *, reference_only=False):
     """Do not throw away a concern, or bounce the same source search back to the user."""
     return finding | dict(
         level="待確認",
         evidence=reason,
-        fix="索引內的靜態證據不足以確定影響，未據此要求修改。",
+        fix=_NO_FIX,
         question="",
-        action="目前尚未確認實際影響，未要求修改程式。",
+        action=_NO_ACTION,
+        reference_only=reference_only,
     )
 
 
@@ -215,11 +240,16 @@ def _proof(search, excerpts, target, quote, outcome):
     if not quote or re.fullmatch(r"[\w$]+", quote):
         return None
     for line, text, name, kind in excerpts.get((1, target), ()):
-        if quote not in text or name not in re.findall(r"[\w$]+", quote):
+        if quote not in text or (name not in re.findall(r"[\w$]+", quote) and kind != COMMAND):
+            continue
+        if kind == COMMAND and not re.search(
+            r"""\(\s*(['"\x60])""" + re.escape(name) + r"\1", quote
+        ):
             continue
         if kind == DECLARATION:
             if outcome == "確認問題" or any(
-                v.counts[CALL] or v.counts[METHOD_REFERENCE] for v in after.values()
+                v.counts[CALL] or v.counts[METHOD_REFERENCE] or v.counts[COMMAND]
+                for v in after.values()
             ):
                 continue
         return f"{target}:{line}"
@@ -242,7 +272,7 @@ def _one(pipe, finding, lookup, guides, role, part, index, activity):
     path = finding["path"]
     names = finding_names(old, new, finding)
     if not names:
-        return _insufficient(finding, "無法在問題位置辨識要查的識別字。"), ""
+        return _insufficient(finding, _NO_TARGET, reference_only=True), ""
     pipe.log(f"補查引用  ·  {role}  ·  第 {part} 批第 {index} 項")
     search = lookup.select(names, pipe.control.check)
     excerpts = {}
@@ -263,6 +293,7 @@ def _one(pipe, finding, lookup, guides, role, part, index, activity):
             HEADER,
             """只查證這一項引用疑問，勿重做整批審查。先核對新舊宣告、接收者、參數、呼叫端及方法參照。
 若原呼叫端已同步調整、無殘留用法，不因臆測的索引外使用者或未編譯而保留疑問。不得把同名、註解或字串直接當成實際使用。
+跨語言命令或事件可能透過字串呼叫。核對實際派送位置、註冊與封裝，區分測試、說明文字及正式程式。
 疑慮排除或確認問題都要提供待審查版本查證節錄中的 path 及逐字 quote。引述具體呼叫或方法參照，不能只列名稱。確認問題時在 reason 指出哪一處實際用法會受影響及原因。
 新版無呼叫時可引述新版宣告。若方法整個刪除且新版名稱零命中，可引述改動前的宣告。
 證據不足時回待確認並在 reason 指出具體限制。不得要求使用者找呼叫端、列清單或執行測試。不得假稱已編譯。
@@ -284,19 +315,12 @@ issue 和 action 分別用一句白話交代影響和必要行動。question 僅
     if not reason:
         return _insufficient(finding, "引用補查未提供可核對的理由。"), ""
     outcome = answer["outcome"]
-    if outcome == "待確認":
-        if _asks_for_callers(answer):
-            return _insufficient(finding, reason), ""
-        return finding | dict(
-            level="待確認",
-            issue=answer["issue"].strip() or finding["issue"],
-            evidence=reason,
-            question=answer["question"],
-            action=answer["action"],
-            fix=answer["action"].strip() or "靜態查證仍有限制，尚未確認錯誤。",
-        ), ""
     target, quote = answer["path"], answer["quote"].strip()
-    if outcome == "疑慮排除":
+    coverage_only = outcome == "待確認" and (
+        _asks_for_callers(answer)
+        or (not answer["question"].strip() and not answer["action"].strip())
+    )
+    if outcome == "疑慮排除" or coverage_only:
         # A use survived while all declarations vanished. Do not silently accept
         # an unrelated quote about the replacement in lieu of resolving that use.
         before, after = search.results
@@ -306,10 +330,10 @@ issue 和 action 分別用一句白話交代影響和必要行動。question 僅
             if (
                 previous.counts[DECLARATION]
                 and not counts[DECLARATION]
-                and (counts[CALL] or counts[METHOD_REFERENCE])
+                and (counts[CALL] or counts[METHOD_REFERENCE] or counts[COMMAND])
             ):
                 return _insufficient(
-                    finding, f"{name} 的宣告已移除，仍有呼叫形式或方法參照待釐清。"
+                    finding, f"{name} 的宣告已移除，仍有呼叫形式、命令字串或方法參照待釐清。"
                 ), ""
             if (
                 previous.counts[DECLARATION] == counts[DECLARATION] == 1
@@ -321,6 +345,18 @@ issue 和 action 分別用一句白話交代影響和必要行動。question 僅
                     finding,
                     f"{name} 的參數數量已改變，仍有同名呼叫沿用原參數數量，無法確認相容性。",
                 ), ""
+    if outcome == "待確認":
+        if _asks_for_callers(answer):
+            return _insufficient(finding, reason, reference_only=True), ""
+        return finding | dict(
+            level="待確認",
+            issue=answer["issue"].strip() or finding["issue"],
+            evidence=reason,
+            question=answer["question"],
+            action=answer["action"],
+            fix=answer["action"].strip() or "靜態查證仍有限制，尚未確認錯誤。",
+            reference_only=coverage_only,
+        ), ""
     location = _proof(search, excerpts, target, quote, outcome)
     if not location:
         return _insufficient(finding, "引用補查的引文無法在提供的相關原文中核對。"), ""
@@ -358,6 +394,7 @@ def check_references(pipe, check, paths, lookup, guides, role, part, total):
         if not code_lookup and not _reference_question(finding):
             kept.append(finding)
             continue
+        was_reference = not code_lookup
         touched = True
         path = finding["path"]
         if (
@@ -420,6 +457,15 @@ def check_references(pipe, check, paths, lookup, guides, role, part, total):
             limitations.append(f"{path}:{finding['line']}　{limitation}")
             continue
         if updated:
+            if was_reference:
+                # Keep the original targets separate from the follow-up's diagnosis.
+                updated["reference_request"] = "\n".join(
+                    dict.fromkeys(
+                        finding[k]
+                        for k in ("evidence", "fix", "issue", "question", "action")
+                        if finding.get(k)
+                    )
+                )
             kept.append(updated)
         else:
             resolved.append(proof)

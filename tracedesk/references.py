@@ -3,6 +3,7 @@
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from html import unescape
 
 from .declarations import code_only, declarations
 from .display_order import path_key
@@ -14,8 +15,22 @@ _RUST_CALL = re.compile(r"\s*(?:::\s*<[^;{}()]{1,512}>\s*)?\(")
 _METHOD_REF = re.compile(r"::\s*(?:<[^;{}()]*>\s*)?$")
 _CTOR_REF = re.compile(r"\s*::\s*new\b")
 _SIMPLE_ARGS = re.compile(r"\s*\(([\w$.\s,\[\]]*)\)")
-DECLARATION, CALL, METHOD_REFERENCE, IDENTIFIER, TEXT = range(5)
-_KINDS = ("宣告", "呼叫形式", "方法參照", "其他識別字", "文字命中（含註解或字串）")
+DECLARATION, CALL, METHOD_REFERENCE, IDENTIFIER, TEXT, COMMAND = range(6)
+_KINDS = (
+    "宣告",
+    "呼叫形式",
+    "方法參照",
+    "其他識別字",
+    "文字命中（含註解或字串）",
+    "命令或事件字串形式",
+)
+_COMMAND_CALL = re.compile(
+    r"\b(?:invoke|invokeMethod|send|sendSync|emit|dispatch|request|call)\s*"
+    r"(?:<[^;{}()]{1,256}>\s*)?\(\s*$"
+)
+_CHANNEL = re.compile(r"[\w$]+(?:[-:./][\w$]+){1,8}")
+_QUOTED = re.compile(r"""([\x60'"])([\w$.:/-]{2,128})\1""")
+_SOURCE_NAME = re.compile(r"\b([A-Z][a-zA-Z0-9_$]+)\.(?:vue|tsx?|jsx?|java|kt|cs|py)\b")
 _CODE = frozenset(
     "java kt kts py pyi pyw js jsx mjs cjs ts tsx mts cts vue cs go rs c cc cpp h hpp".split()
 )
@@ -41,16 +56,35 @@ def changed_names(old, new, paths):
     return list(names)
 
 
+def search_hints(text):
+    """Only interpret explicit identifiers, never arbitrary prose as a query or a path."""
+    text = unescape(text).replace("\\.", ".").replace("\\_", "_")
+    names = method_names(text)
+    for match in _QUOTED.finditer(text):
+        word = match[2]
+        if _TOKEN.fullmatch(word) or (
+            _CHANNEL.fullmatch(word) and word.rsplit(".", 1)[-1].lower() not in _CODE
+        ):
+            names.append(word)
+    names.extend(_SOURCE_NAME.findall(text))
+    names.extend(re.findall(r"::([A-Za-z_$][A-Za-z0-9_$]*)", text))
+    return list(dict.fromkeys(n for n in names if 2 <= len(n) <= 128))[:16]
+
+
 def finding_names(old, new, finding, query=""):
     """Keep both spellings even when a replacement moved away from the reported line."""
     path = finding["path"]
     if not path:
         return []
     line = finding["line"]
-    text = (
-        " ".join(finding.get(k, "") for k in ("evidence", "fix", "issue", "question", "action"))
-        + " "
-        + query
+    text = "\n".join(
+        [
+            query,
+            *(
+                finding.get(k, "")
+                for k in ("reference_request", "evidence", "fix", "issue", "question", "action")
+            ),
+        ]
     )
     # Prefer the cited function over a neighbouring declaration at a stale line.
     words = dict.fromkeys(re.findall(r"[a-zA-Z_$][a-zA-Z0-9_$]*", text))
@@ -76,15 +110,11 @@ def finding_names(old, new, finding, query=""):
             point = sum(map(len, src.splitlines(True)[: max(0, line - 1)]))
             closest = min(missing, key=lambda d: abs(d.name_start - point))
             focus[closest.name] = None
-    helpers = set(method_names(text))
-    if path.lower().endswith(".rs"):
-        helpers.difference_update(("pub", "fn"))
-    present = set()
-    if helpers:
-        for snap in (old, new):
-            present.update(helpers.intersection(_TOKEN.findall(snap.files.get(path, ""))))
-    cited = [n for n in words if n in focus or n in present]
-    return list(dict.fromkeys([*cited, *focus]))
+    # A router, barrel file or module export may contain no declarations at all.
+    # Search both snapshots even if the cited implementation lives in a different language.
+    hints = search_hints(text)
+    cited = [n for n in words if n in focus]
+    return list(dict.fromkeys([*hints, *cited, *focus]))
 
 
 @dataclass
@@ -131,8 +161,23 @@ def _kind(code, pos, end, declared, rust=False):
     return CALL if _CALL.match(code, end) else IDENTIFIER
 
 
+def _command(text, code, start, end):
+    # Check the callee in masked code: quoted examples and comments are not dispatches.
+    return (
+        start > 0
+        and end < len(text)
+        and text[start - 1] in "'\"\x60"
+        and text[end] == text[start - 1]
+        and _COMMAND_CALL.search(code, max(0, start - 350), start - 1)
+    )
+
+
 def _scan(snap, names, check):
     result = {name: Tally() for name in names}
+    channels = [name for name in names if _CHANNEL.fullmatch(name)]
+    if channels:
+        alternatives = "|".join(map(re.escape, sorted(channels, key=len, reverse=True)))
+        tokens = re.compile(r"(?<![\w$.:/-])(?:" + alternatives + r")(?![\w$.:/-])")
     for path in sorted(snap.files, key=path_key):
         check()
         text = snap.files[path]
@@ -151,7 +196,15 @@ def _scan(snap, names, check):
                     code = code_only(path, text)
                     declared = {d.name_start for d in declarations(path, text, masked=code)}
                 kind = _kind(code, m.start(), m.end(), declared, rust)
+                if kind == TEXT and _command(text, code, m.start(), m.end()):
+                    kind = COMMAND
             tally.add(kind, path, m, text)
+        if channels:
+            for m in tokens.finditer(text):
+                if is_code and code is None:
+                    code = code_only(path, text)
+                command = is_code and _command(text, code, m.start(), m.end())
+                result[m[0]].add(COMMAND if command else TEXT, path, m, text)
     return result
 
 
@@ -178,7 +231,9 @@ class ReferenceSearch:
 
     @classmethod
     def collect(cls, old, new, names, *, labels=("改動前", "待審查版本"), check=lambda: None):
-        names = list(dict.fromkeys(n for n in names if n and _TOKEN.fullmatch(n)))
+        names = list(
+            dict.fromkeys(n for n in names if n and (_TOKEN.fullmatch(n) or _CHANNEL.fullmatch(n)))
+        )
         sides = (old, new)
         stats = tuple(_scan(s, names, check) if names else {} for s in sides)
         return cls(sides, stats, labels)
@@ -198,7 +253,7 @@ class ReferenceSearch:
 
     def locations(self, names):
         # Show possible residual uses first, including unchanged callers and same-file uses.
-        for kind in (CALL, METHOD_REFERENCE, DECLARATION, IDENTIFIER, TEXT):
+        for kind in (COMMAND, CALL, METHOD_REFERENCE, DECLARATION, IDENTIFIER, TEXT):
             for side in (1, 0):
                 for name in names:
                     locations = self.results[side][name].examples.get(kind, {})
@@ -263,7 +318,7 @@ class ReferenceSearch:
                 break
             rows.append(row)
             used += len(row)
-            if excerpts is not None and kind in (DECLARATION, CALL, METHOD_REFERENCE):
+            if excerpts is not None and kind in (DECLARATION, CALL, METHOD_REFERENCE, COMMAND):
                 excerpts.setdefault((side, path), []).append((line, example, name, kind))
         return "".join(rows)
 
@@ -282,9 +337,24 @@ def finding_references(
 ):
     names = [*finding_names(old, new, finding, query), *extra_names]
     search = ReferenceSearch.collect(old, new, names, labels=labels, check=check)
-    return search.render(limit, main=finding["path"], excerpts=excerpts), search.paths(
-        finding["path"]
-    )
+    # A reference in documentation can coexist with zero matches in the named client tree.
+    # Count only files actually searched, never infer coverage from a number in the note.
+    detail = ""
+    if names and query:
+        roots = sorted({p.split("/", 1)[0] + "/" for p in new.files if "/" in p})
+        for root in [r for r in roots if r in query][:3]:
+            files = {p for p in new.files if p.startswith(root)}
+            counts = "、".join(
+                f"{name} {len(files & tally.files)}"
+                for name, tally in list(search.results[1].items())[:12]
+            )
+            line = (
+                f"{labels[1]} {root} 範圍內 {len(files)} 個已讀檔案，命中檔數（含文字）　{counts}\n"
+            )
+            if len(detail) + len(line) <= min(1200, limit // 4):
+                detail += line
+    report = search.render(limit - len(detail), main=finding["path"], excerpts=excerpts)
+    return report + detail, search.paths(finding["path"])
 
 
 def batch_references(old, new, chunks, check=lambda: None, *, index=None):

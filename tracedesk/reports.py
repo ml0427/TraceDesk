@@ -171,6 +171,7 @@ def report(store, rid):
                             ("現在", "after"),
                             ("需要確認", "question"),
                             ("處理方式", "action"),
+                            ("初審查證目標", "reference_request"),
                         )
                         if f.get(key)
                     ),

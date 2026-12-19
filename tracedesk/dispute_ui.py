@@ -120,6 +120,8 @@ class FindingDetail(QTextBrowser):
             if value := finding.get(key):
                 self.summary.append((name, value))
         self.technical = []
+        if finding.get("reference_request"):
+            self.technical.append(("初審查證目標", finding["reference_request"]))
         if finding["evidence"]:
             self.technical.append(("技術依據", finding["evidence"]))
         if finding["fix"]:
