@@ -370,19 +370,15 @@ def sync(db, pid, name=None, check=lambda: None):
     if changed:
         ref, snap = current_base(db, p, check, ref)
         oid = snap.rev
-        origin = branch["memory"] if branch else db.memory_version(p)
-        forward = can_inherit(root, db.manifest(origin)["rev"], oid)
-        cards, covered = inherited(db, origin, snap) if forward else ([], set())
         anchor = branch["anchor"] if branch else None
         resolved_head = name is None and p["ref"] == "HEAD" and ref != p["ref"]
         if not branch and (ref == p["ref"].removeprefix("refs/heads/") or resolved_head):
             original = db.manifest(p["base"])
             if original["rev"]:
                 anchor = p["settings"].get("scoped_base", original["id"])
-            if origin != p["base"] and can_inherit(root, original["rev"], oid):
-                previous, done = inherited(db, p["settings"].get("scoped_base", p["base"]), snap)
-                cards.extend(previous)
-                covered.update(done)
+        origin = branch["memory"] if branch else anchor
+        forward = not origin or can_inherit(root, db.manifest(origin)["rev"], oid)
+        cards, covered = inherited(db, origin, snap) if origin and forward else ([], set())
         check()
         if resolve_ref(root, branch_ref(ref)) != oid:
             raise Problem("同步期間分支有新提交，請重新整理。")
@@ -390,26 +386,7 @@ def sync(db, pid, name=None, check=lambda: None):
             base = db.manifest(p["base"])["rev"]
             if head(root) != (ref, oid) or (base and not can_inherit(root, base, oid)):
                 raise Problem("同步期間 HEAD 或提交歷史已變更，請重新整理。")
-        prior = (
-            branch["tip"]
-            if branch
-            else (anchor or (origin if db.manifest(origin)["rev"] else None))
-        )
-        learn = 0
-        if prior and db.manifest(prior)["rev"] != snap.rev:
-            prior_files = db.manifest(prior)["files"]
-            if any(prior_files.get(n) != digest(t) for n, t in snap.files.items()):
-                learn = prior
-        elif (
-            not branch
-            and not covered
-            and not (ref == p["ref"] and p["settings"].get("exclusion_revision"))
-        ):
-            learn = -1
-        if not forward:
-            # Keep the outstanding review anchor, never the later memory pointer.
-            learn = -1 if not covered else 0
-        vid = db.follow(p, ref, snap, anchor, cards, covered, learn, keep_memory=forward)
+        vid = db.follow(p, ref, snap, anchor, cards, covered, keep_memory=forward)
         branch = db.branch(pid, ref)
     title = describe(root, oid)
     pending = None

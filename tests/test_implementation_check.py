@@ -125,6 +125,26 @@ def test_partial_evidence_is_a_visible_scope_limitation_and_not_a_blocker(indexe
     assert "查證範圍" in rendered and reason in rendered and "請提供輸入欄位" not in rendered
 
 
+@pytest.mark.parametrize("quote", [FIELD, "fabricated()"])
+def test_implementation_decision_can_mention_callers(indexed, quote):
+    question = "是否要讓其他系統呼叫這個寫入功能？"
+    answer = decision(
+        outcome="業務選擇",
+        quote=quote,
+        question=question,
+        issue="寫入功能的開放範圍待確認。",
+        action="請核對呼叫端。",
+    )
+    state, rd, check, _, _ = review(indexed, answer)
+    assert state == "待確認" and unresolved(rd)
+    assert check["findings"][0]["question"] == question
+    assert check["findings"][0]["reference_only"] is False
+    if quote != FIELD:
+        assert "證據不足" in check["findings"][0]["evidence"]
+        assert quote not in check["findings"][0]["evidence"]
+    assert not check["limitations"]
+
+
 @pytest.mark.parametrize(
     "business,state,verdict,level",
     [(True, "待確認", "UNCERTAIN", "待確認"), (False, "需處理", "BLOCK", "阻擋")],

@@ -258,6 +258,7 @@ def test_incomplete_memory_retries_only_missing_work(ctx):
     c.pid = c.db.add(c.root, "larger", "new", "", capture(c.root), {"batch": 1})
     run = task(c, LEARN, Fake({"cards": []}))
     assert run["state"] == "完成" and run["result"]["remaining"] > 0
+    assert run["result"]["remaining_files"] > 0
     f = Fake(*[{"cards": []} for _ in range(4)])
     c.db.configure(c.pid, {"batch": 6})
     r = task(c, LEARN, f)
@@ -272,7 +273,11 @@ def test_stale_memory_dropped_and_current_rules_preserved(ctx):
     task(c, LEARN, Fake({"cards": [card("return price - 1")]}))
     assert len(c.db.cards(c.base)) == 1
     c.file.write_text("x=8\n")
-    run = task(c, REVIEW_ONLY, Fake(review(), review()))
+    client = Fake(review(), review())
+    run = task(c, REVIEW_ONLY, client)
+    assert len(client.calls) == 2 and all(
+        "引文 return price - 1" in prompt for prompt, *_ in client.calls
+    )
     accept(c.db, run["id"])
     assert c.db.cards(run["target"]) == []
     assert c.db.cards(c.base)[0]["quote"] == "return price - 1"

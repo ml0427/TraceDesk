@@ -254,7 +254,7 @@ def adjudicate(
     ordered = list(dict.fromkeys([*paths[:1], *refs, *paths, *hits, *extra]))
     if not path:
         query = with_changed_methods(query, old, candidate, ordered)
-    guides = guidance(old, paths, pipe.opts["rules"], [], pipe.request, [], candidate)
+    guides = guidance(old, paths, pipe.opts["rules"], [], candidate)
     guides += shared
     rd = pipe.r["rounds"][-1]
     test = rd.get("test")

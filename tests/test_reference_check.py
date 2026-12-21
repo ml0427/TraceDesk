@@ -156,6 +156,15 @@ def test_business_intent_is_not_a_request_to_list_callers(project):
     assert run["result"]["rounds"][-1]["checks"][0]["findings"] == [finding]
 
 
+def test_business_question_precedes_a_technical_action_and_evidence(project):
+    workspace(project)
+    item = inquiry(level="待確認", question="是否允許其他部門呼叫此服務？")
+    fake = cases.Fake(cases.review("UNCERTAIN", [item]), cases.review())
+    run = cases.task(project, REVIEW_ONLY, fake)
+    assert run["state"] == "待確認" and len(fake.calls) == 2
+    assert run["result"]["rounds"][-1]["checks"][0]["findings"] == [item]
+
+
 def test_retry_after_stop_only_executes_missing_lookup(project):
     workspace(project)
     first = cases.Fake(cases.review(), cases.review("UNCERTAIN", [inquiry()]), Stopped("停止"))

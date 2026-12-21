@@ -389,7 +389,7 @@ def applicable_guides(snap, paths):
                 break
 
 
-def guidance(snap, paths, rules, cards, request, decisions, working=None):
+def guidance(snap, paths, rules, decisions, working=None):
     guides = []
     # A new or locally edited rule must remain visible without silently replacing
     # the trusted rule. The application decides when the new version is accepted.
@@ -407,12 +407,6 @@ def guidance(snap, paths, rules, cards, request, decisions, working=None):
     )
     if len(text) > 25000:
         raise Problem("適用的規範超過 25,000 字，為免遺漏，請分開處理不同目錄。")
-    if cards:
-        text += "\n基準的 AI 記憶（僅供查證）\n"
-        ordered = sorted(cards, key=lambda c: (c["path"] not in paths, c["title"] not in request))
-        text += "\n".join(f"{c['path']}:{c['line']} {c['title']} — {c['detail']}" for c in ordered)[
-            :5500
-        ]
     if decisions:
         text += "\n過往審查紀錄（歷史背景）\n" + "\n".join(decisions)[:2200]
     return text

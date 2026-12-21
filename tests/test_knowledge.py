@@ -48,7 +48,7 @@ def test_overrides_in_correct_order_and_unrelated_guides_excluded():
             "src/view.py": "val",
         }
     )
-    text = guidance(s, ["src/view.py"], "manual", [], "", [])
+    text = guidance(s, ["src/view.py"], "manual", [])
     assert text.index("manual") < text.index("pinned") < text.index("child")
     assert "other" not in text and "ignored" not in text
 

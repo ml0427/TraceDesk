@@ -136,7 +136,7 @@ def test_add_scan_offline_and_switch(qtbot, tmp_path, window):
     qtbot.addWidget(d)
     d.show()
     qtbot.waitUntil(lambda: not d.working and d.ref.count() > 0, timeout=10000)
-    d.learn.setChecked(False)
+    assert not d.auto_review.isEnabled() and not d.auto_memory.isEnabled()
     qtbot.mouseClick(d.cont, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: d.snap is not None, timeout=10000)
     assert d.snap.files == {"hello.py": "x=1\n"}
@@ -311,9 +311,12 @@ def test_pause_stop_and_retry(qtbot, window, monkeypatch):
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert w.db.run(w.rid)["state"] == "已停止"
     monkeypatch.setattr(Codex, "ask", lambda *a: ({"cards": []}, {}))
-    assert w.dash.more.text() == "重新初始化"
+    assert w.dash.more.text() == "建立專案記憶"
     monkeypatch.setattr("tracedesk.window.confirm", lambda *args: True)
     w.dash.more.click()
+    qtbot.waitUntil(lambda: not w.watching)
+    assert w.memory.sync.isVisible() and w.db.run(w.rid)["state"] == "已停止"
+    w.memory.sync.click()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     assert w.db.run(w.rid)["state"] == "完成"
 
@@ -441,7 +444,7 @@ def test_branch_follows_commit_while_dirty(qtbot, tmp_path, window, monkeypatch)
         "HEAD",
         "",
         capture(root, "HEAD"),
-        {"auto_memory": False, "remote": False},
+        {"auto_review": False, "auto_memory": False, "remote": False},
     )
     w.refresh(pid)
     qtbot.waitUntil(lambda: not w.watching, timeout=15000)
@@ -481,7 +484,12 @@ def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_pat
     tip = commit(root, "第三次修改")
     put(root, "a.py", "a=4\n")
     pid = w.db.add(
-        root, root.name, "main", "", capture(root, "main"), {"auto_memory": False, "remote": False}
+        root,
+        root.name,
+        "main",
+        "",
+        capture(root, "main"),
+        {"auto_review": False, "auto_memory": False, "remote": False},
     )
     c = w.compare
 
@@ -1233,7 +1241,12 @@ def test_branch_picker_changes_only_comparison_target(qtbot, window, tmp_path):
     git(root, "branch", "Feature2")
     git(root, "update-ref", "refs/remotes/origin/a", "HEAD")
     pid = w.db.add(
-        root, "example", "main", "", capture(root, "main"), dict(auto_memory=False, remote=False)
+        root,
+        "example",
+        "main",
+        "",
+        capture(root, "main"),
+        dict(auto_review=False, auto_memory=False, remote=False),
     )
     w.refresh(pid)
     qtbot.waitUntil(lambda: not w.watching, timeout=15000)
@@ -1378,6 +1391,8 @@ def test_resume_partial_memory_after_reopen(qtbot, window, monkeypatch):
 
     monkeypatch.setattr(Codex, "ask", ask)
     w.dash.more.click()
+    assert w.memory.sync.text() == "補齊記憶" and not prompts
+    w.memory.sync.click()
     qtbot.waitUntil(lambda: not w.busy, timeout=20000)
     files = w.db.snapshot(vid).files
     assert len(prompts) == 1

@@ -111,7 +111,8 @@ def test_project_dialog_applies_scope_before_registration(tmp_path, qtbot):
     qtbot.addWidget(project)
     project.show()
     qtbot.waitUntil(lambda: not project.working and project.ref.count() > 0)
-    project.learn.setChecked(False)
+    project.auto_review.setChecked(False)
+    project.auto_memory.setChecked(False)
     project.cont.click()
     qtbot.waitUntil(lambda: project.snap is not None)
 

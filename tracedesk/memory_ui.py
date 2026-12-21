@@ -1,10 +1,14 @@
 """One branch update notice on the dashboard, baseline coverage on the memory page."""
 
+from pathlib import Path
+
 from PySide6.QtWidgets import QFrame, QSizePolicy, QWidget
 
+from .comparison import CommitChoice
 from .disputes import ITEMS_DONE
 from .engine import LEARN, relevant_settings
-from .ui_kit import BLUE, GOLD, MINT, btn, col, combo, confirm, info, label, put, row
+from .files import commit_page
+from .ui_kit import BLUE, GOLD, MINT, Job, btn, col, confirm, info, label, put, row
 
 
 class MemoryNotice(QFrame):
@@ -16,7 +20,7 @@ class MemoryNotice(QFrame):
         self.detail = label("", "muted")
         self.detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.action = btn("", self.activate, "primary")
-        self.later = btn("暫不更新", self.defer, "plain")
+        self.later = btn("暫不審查", self.defer, "plain")
         self.deferred = set()
         self.dismiss_key = None
         self.offer_key = None
@@ -38,7 +42,7 @@ class MemoryNotice(QFrame):
         self.dismiss_key = key if caption else None
         self.offer_key = offer
         self.later.setVisible(bool(caption))
-        self.later.setText("暫不更新" if offer is not None else "先收起")
+        self.later.setText("暫不審查" if offer is not None else "先收起")
         self.later.setToolTip("保留目前記憶與任務紀錄，顯示需求輸入區。")
         self.rid = rid
         self.heading.setText(title)
@@ -81,14 +85,6 @@ class MemoryNotice(QFrame):
         else:
             self.owner.navigate(1)
 
-    def offer_memory(self, key, *, initial):
-        self.display(
-            "要建立專案記憶嗎？" if initial else "要更新專案記憶嗎？",
-            "使用 ChatGPT 訂閱分析索引內尚未讀取的內容。",
-            "建立記憶" if initial else "更新記憶",
-            offer=key,
-        )
-
     def review(self, project, branch, run):
         state = run["state"]
         rid = run["id"]
@@ -98,6 +94,9 @@ class MemoryNotice(QFrame):
             )
         elif run["policy"] and run["policy"] != relevant_settings(project["settings"]):
             self.display("設定已變更，請重新審查", "目前記憶維持原版本。", "查看紀錄", rid, GOLD)
+        elif state in ("待結案", "無差異") and not self.owner.db.can_update_memory(project, branch):
+            title = "審查通過，等你確認" if state == "待結案" else "索引內沒有文字差異"
+            self.display(title, "確認後只記錄核對結果，不會建立或更新記憶。", "查看結果", rid)
         elif state == "待結案":
             old = self.owner.db.manifest(branch["memory"])["files"]
             new = self.owner.db.manifest(branch["tip"])["files"]
@@ -111,9 +110,7 @@ class MemoryNotice(QFrame):
         elif state == "無差異":
             self.display("索引內沒有文字差異", "確認後沿用原有記憶。", "查看結果", rid)
         elif state in ("需處理", "待確認"):
-            self.display(
-                "有待處理的問題，記憶暫不更新", "請先核對審查意見與原文。", "查看問題", rid, GOLD
-            )
+            self.display("有待處理的問題", "請先核對審查意見與原文。", "查看問題", rid, GOLD)
         else:
             self.display(
                 f"提交審查 · {state}", "保留原有記憶，可從任務紀錄查看詳情。", "查看紀錄", rid, GOLD
@@ -121,80 +118,101 @@ class MemoryNotice(QFrame):
 
     def running(self, branch):
         self.display(
-            "正在審查新提交", f"核對 {branch} 的累積差異，確認結案後才會更新記憶。", color=BLUE
+            "正在審查新提交", f"核對 {branch} 的累積差異，審查完成後由你確認結案。", color=BLUE
         )
 
 
 class MemoryOptions(QWidget):
-    """One project baseline, regardless of the workbench endpoints."""
-
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
         self.key = None
-        self.current = label("", "mint", True)
-        self.status = label("", "muted")
-        self.mode = combo(["更新前先詢問", "手動更新"])
-        self.mode.setAccessibleName("記憶更新方式")
-        self.mode.setToolTip("新提交可先詢問是否審查，也可以在這裡手動更新記憶。")
-        self.mode.activated.connect(self.change)
-        self.build = btn("更新記憶", self.choose, "primary")
+        self.current = label("", "mint")
         self.review = btn("核對提交", owner.pending_review, "link")
-        put(row(self), (self.current, 1), self.status, self.mode, self.review, self.build)
+        self.pick = CommitChoice("建立記憶的提交")
+        self.pick.selected.connect(self.update_button)
+        self.build = btn("建立記憶", self.choose, "primary")
+        self.settings = btn("同步設定", lambda: owner.settings(2), "link")
+        put(
+            row(self),
+            self.current,
+            (self.pick, 1),
+            self.review,
+            self.build,
+            self.settings,
+        )
+        self.hide()
 
-    def change(self, index):
-        w = self.owner
-        if w.busy or w.watching or not w.pid:
-            w.memory.load()
-            return
-        w.db.configure(w.pid, {"auto_memory": index == 0})
-        w.footer()
-        w.memory.load()
-        w.schedule_memory()
+    def update_button(self):
+        if self.partial and self.pick.currentData() == self.partial:
+            self.build.setText("補齊記憶")
+        else:
+            self.build.setText("更新記憶" if self.ready else "建立記憶")
 
     def load(self, project, state):
         w = self.owner
         ref = project["ref"]
         tracked = w.db.branch(project["id"], ref)
-        vid = project["current"]
-        self.key = (project["id"], ref, vid)
-        oid = w.db.manifest(vid)["rev"]
-        self.current.setText(f"專案基準  {ref}  ·  {oid[:9]}" if oid else "專案基準  ·  本機快照")
+        self.setVisible(bool(tracked))
+        if not tracked:
+            self.key = None
+            return
+        self.review.setVisible(tracked["anchor"] != tracked["tip"])
+        memory = state.source
+        oid = w.db.manifest(memory)["rev"]
+        self.ready = bool(tracked["memory_ready"])
+        self.partial = (
+            oid
+            if w.db.done(memory)
+            and (not self.ready or (state.pending and memory == project["current"]))
+            else None
+        )
+        status = (
+            "記憶 " + oid[:9] if self.ready else "記憶尚未完成" if self.partial else "尚未建立記憶"
+        )
+        self.current.setText(f"{ref[:18]}  ·  {status}")
         self.current.setToolTip(
-            f"{ref}  {oid}\n工作台的比較不會改變專案記憶。可在「設定 → 同步設定」更改追蹤分支。"
-            if oid
-            else "一般資料夾以加入時的快照為基準。"
+            f"追蹤分支  {ref}  ·  {state.pending} 個基準檔案待分析。可到「同步設定」變更追蹤分支。"
         )
-        self.status.setText(
-            f"{state.pending} 個檔案待分析"
-            if state.pending
-            else "已分析完畢"
-            if state.total
-            else "尚無可分析的檔案"
-        )
-        self.status.setToolTip("只沿用檔案路徑與內容都符合專案基準的記憶。")
-        manual = bool(tracked and not project["settings"]["auto_memory"])
-        self.mode.setVisible(bool(tracked))
-        self.mode.setCurrentIndex(int(manual))
-        self.review.setVisible(bool(tracked and tracked["anchor"] != tracked["tip"]))
-        self.build.setVisible(manual)
-        self.build.setEnabled(bool(state.pending or (state.total and state.source != vid)))
-        self.setEnabled(not w.busy and not w.watching)
+        self.update_button()
+        self.setEnabled(not w.busy and not w.watching and w.baseline is not None)
+        key = (project["id"], project["ref"], project["current"])
+        if key == self.key:
+            return
+        self.key = key
+        root = Path(project["root"])
+        tip = w.db.manifest(project["current"])["rev"]
+        self.pick.status("正在讀取提交紀錄…")
+        self.build.setEnabled(False)
+
+        def loaded(page):
+            if self.key == key:
+                self.pick.fill(root, page, tip)
+                self.update_button()
+                self.build.setEnabled(True)
+
+        def failed(message):
+            if self.key == key:
+                self.key = None
+                self.pick.status("讀取失敗，請重新整理")
+                self.pick.setToolTip(message)
+
+        Job(self, lambda _: commit_page(root, tip), loaded, failed)
 
     def choose(self):
         w = self.owner
-        if w.busy or w.watching or not w.pid:
+        oid = self.pick.currentData()
+        if w.busy or w.watching or not oid or self.pick.loading or not w.pid:
             return
         p = w.db.project(w.pid)
-        if self.key != (w.pid, p["ref"], p["current"]) or p["settings"]["auto_memory"]:
-            info(self, "專案基準已變更，請重新整理後再試。")
+        if self.key != (w.pid, p["ref"], p["current"]):
+            info(self, "專案或分支已變更，請重新選擇版本。")
             return
-        oid = w.db.manifest(p["current"])["rev"]
-        if oid and confirm(
+        if confirm(
             self,
-            "更新專案記憶？",
-            f"{p['ref']}  ·  {oid[:10]}\n\n使用訂閱分析檔案索引內尚未讀過的區段，沿用未變動的記憶。"
-            "此操作不會將提交標為審查通過。",
-            "更新記憶",
+            f"要{self.build.text()}嗎？",
+            f"{p['ref']}  ·  {oid[:10]}\n\n使用訂閱分析核准索引內尚未讀過的區段，沿用未變動的記憶。"
+            "不切換 Git 分支，也不會將提交標為審查通過。",
+            self.build.text(),
         ):
             w.begin(LEARN, "", initial={"memory_choice": {"branch": p["ref"], "oid": oid}})

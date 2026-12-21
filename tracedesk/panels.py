@@ -500,7 +500,7 @@ class ResultDialog(QDialog):
                     and branch["anchor"] == run["parent"]
                     and branch["tip"] == run["target"]
                     and project["ref"] == branch["ref"]
-                    and project["settings"]["auto_memory"]
+                    and db.can_update_memory(project, branch)
                 )
                 put(
                     actions,
@@ -832,13 +832,11 @@ class Memory(QWidget):
         self.options.load(p, state)
         cards, covered, total = state.cards, state.done, state.total
         branch = self.db.branch(p["id"], p["ref"])
-        auto = not branch or p["settings"]["auto_memory"]
-        waiting = branch and branch["anchor"] != branch["tip"]
-        self.sync.setVisible(auto and not waiting)
+        self.sync.setVisible(not branch)
         update = state.source != vid
         self.sync.setEnabled(not self.owner.busy and (state.pending > 0 or update))
         self.sync.setText(
-            "補齊最新記憶" if update else "補齊記憶" if state.pending else "已分析完畢"
+            "建立記憶" if not covered else "補齊記憶" if state.pending else "已分析完畢"
         )
         self.rules.setEnabled(not self.owner.busy)
         self.shared.setEnabled(not self.owner.busy)

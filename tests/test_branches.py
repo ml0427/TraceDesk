@@ -418,7 +418,6 @@ def test_legacy_workspace_does_not_replace_baseline_or_erase_history(repo):
     assert db.project(pid)["settings"]["rules"] == "保留"
     assert set(c["path"] for c in db.cards(new["vid"])) == {"b.py", ".gitignore"}
     assert len(db.cards(base)) == 4 and len(db.done(new["vid"])) == 2
-    assert db.claim_memory(db.project(pid))
     assert not db.claim_memory(db.project(pid))
     run, client = task(db, pid, LEARN)
     assert run["state"] == "完成" and len(client.calls) == 1
@@ -524,10 +523,16 @@ def test_remote_probe_does_not_fetch_or_mislabel_ahead(repo, tmp_path):
 def test_memory_updates_only_changed_text_even_with_old_coverage_gaps(repo):
     root, db, pid = repo
     before = sync(db, pid)
-    assert db.claim_memory(db.project(pid)) == -1
+    db.configure(pid, {"auto_memory": True})
+    assert not db.claim_memory(db.project(pid))
+    db.remember(before["vid"], [], {next(units(db.snapshot(before["vid"])))[-1]})
+    db.use_memory(db.project(pid), before["vid"])
     put(root, "b.py", "deliberate_new_value = 4007\n")
     commit(root, "單檔更新")
-    sync(db, pid)
+    latest = sync(db, pid)
+    assert not db.claim_memory(db.project(pid))
+    run, _ = task(db, pid, RANGE, interval=[before["vid"], latest["vid"]], interval_branch="main")
+    accept(db, run["id"])
     previous = db.claim_memory(db.project(pid))
     assert previous == before["vid"]
     run, client = task(db, pid, LEARN, incremental=previous)

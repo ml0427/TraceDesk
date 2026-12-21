@@ -16,6 +16,7 @@ from .rule_store import RULE_SCHEMA, active_rules_in
 DEFAULTS = dict(
     model="",
     effort="medium",
+    auto_review=False,
     auto_memory=True,
     remote=True,
     batch=6,
@@ -82,6 +83,7 @@ CREATE TABLE IF NOT EXISTS branches(
  project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE, ref TEXT NOT NULL,
  tip INTEGER NOT NULL REFERENCES versions, anchor INTEGER NOT NULL REFERENCES versions,
  learn INTEGER NOT NULL DEFAULT 0, stamp TEXT NOT NULL, memory INTEGER REFERENCES versions,
+ memory_ready INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(project,ref));
 CREATE TABLE IF NOT EXISTS waivers(
  project INTEGER NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -105,6 +107,18 @@ class Store:
             if "memory" not in {c["name"] for c in db.execute("PRAGMA table_info(branches)")}:
                 db.execute("ALTER TABLE branches ADD COLUMN memory INTEGER REFERENCES versions")
             db.execute("UPDATE branches SET memory=anchor WHERE memory IS NULL")
+            if "memory_ready" not in {c["name"] for c in db.execute("PRAGMA table_info(branches)")}:
+                db.execute(
+                    "ALTER TABLE branches ADD COLUMN memory_ready INTEGER NOT NULL DEFAULT 0"
+                )
+                # Older versions also saved empty rows and queued an initial read (-1).
+                # Only real prior coverage or verified cards establish existing memory.
+                db.execute("""UPDATE branches SET memory_ready=(
+                    EXISTS(SELECT 1 FROM coverage WHERE version=branches.memory AND json_array_length(units)>0)
+                    OR EXISTS(SELECT 1 FROM knowledge WHERE version=branches.memory AND json_array_length(cards)>0)
+                )""")
+            db.execute("""UPDATE branches SET learn=0 WHERE learn<>0 AND
+                       (learn<0 OR memory_ready=0 OR anchor!=tip OR learn!=memory)""")
             # Preserve old receipts and snapshots, but never run queued reviews on startup.
             db.execute(
                 """UPDATE runs SET state='已停止', updated=?, result=json_set(result,'$.error',?)
@@ -228,6 +242,7 @@ class Store:
             raise Problem("沒有可分析的 UTF-8 文字檔。請檢查基準與排除規則。")
         if self.folder.is_relative_to(Path(root).resolve()):
             raise Problem("專案包含循跡的資料目錄，請縮小專案範圍。")
+        settings = dict(settings or {})
         with self.connection(True) as db:
             pid = db.execute(
                 "INSERT INTO projects(root,label,ref,patterns,settings,created) VALUES(?,?,?,?,?,?)",
@@ -236,7 +251,7 @@ class Store:
                     label,
                     ref,
                     patterns,
-                    dump(DEFAULTS | (settings or {}) | {"file_index": sorted(snap.files)}),
+                    dump(DEFAULTS | settings | {"file_index": sorted(snap.files)}),
                     now(),
                 ),
             ).lastrowid
@@ -353,11 +368,8 @@ class Store:
             p = self.project(pid)
             before = p["settings"]
             after = before | opts
-            if after["auto_memory"] and not before["auto_memory"]:
-                db.execute(
-                    "UPDATE branches SET learn=memory WHERE project=? AND anchor=tip AND memory!=tip",
-                    (pid,),
-                )
+            if not after["auto_memory"]:
+                db.execute("UPDATE branches SET learn=0 WHERE project=? AND learn!=0", (pid,))
             if patterns is not None and patterns != p["patterns"]:
                 self._change_patterns(db, p, after, patterns)
             if before["pins"] != after["pins"]:
@@ -605,6 +617,15 @@ class Store:
         branch = self.branch(project["id"], project["ref"])
         return branch["memory"] if branch else project["current"]
 
+    @staticmethod
+    def can_update_memory(project, branch):
+        return bool(
+            branch
+            and branch["memory_ready"]
+            and project["settings"]["auto_memory"]
+            and branch["memory"] != branch["tip"]
+        )
+
     def tracked_review(self, branch):
         """Find the last decision or attempt for exactly this branch interval."""
         rows = self.all(
@@ -638,14 +659,14 @@ class Store:
             if not current or any(current[k] != project[k] for k in ("ref", "current", "patterns")):
                 raise Problem("記憶分析期間基準已變更，請重新選擇。")
             opts = json.loads(current["settings"])
-            if (
-                opts.get("file_index") != project["settings"]["file_index"]
-                or opts.get("auto_memory", project["settings"]["auto_memory"])
+            if opts.get("file_index") != project["settings"]["file_index"] or (
+                not manual
+                and opts.get("auto_memory", project["settings"]["auto_memory"])
                 != project["settings"]["auto_memory"]
             ):
                 raise Problem("檔案索引或記憶模式已變更，請重新建立記憶。")
             if not db.execute(
-                "UPDATE branches SET memory=?,learn=0 WHERE project=? AND ref=? AND tip=? "
+                "UPDATE branches SET memory=?,learn=0,memory_ready=1 WHERE project=? AND ref=? AND tip=? "
                 "AND (? OR anchor=tip) AND EXISTS(SELECT 1 FROM versions WHERE id=? AND project=?)",
                 (
                     vid,
@@ -659,7 +680,7 @@ class Store:
             ).rowcount:
                 raise Problem("待核對範圍已變更，未切換記憶版本。")
 
-    def follow(self, project, ref, snap, anchor, cards, done, learn, *, keep_memory=True):
+    def follow(self, project, ref, snap, anchor, cards, done, *, keep_memory=True):
         """Only a verified branch tip may move the active baseline."""
         pid = project["id"]
         with self.connection(True) as db:
@@ -673,16 +694,16 @@ class Store:
             ):
                 raise Problem("基準已變動，請重新整理分支。")
             previous = db.execute(
-                "SELECT tip,learn,memory FROM branches WHERE project=? AND ref=?", (pid, ref)
+                "SELECT tip,learn,memory,memory_ready FROM branches WHERE project=? AND ref=?",
+                (pid, ref),
             ).fetchone()
             memory = previous["memory"] if previous else anchor or vid
             if not keep_memory:
                 memory = vid
-            elif previous and previous["tip"] == vid:
-                learn = previous["learn"]
+            learn = previous["learn"] if keep_memory and previous and previous["tip"] == vid else 0
             db.execute(
-                """INSERT OR REPLACE INTO branches(project,ref,tip,anchor,learn,stamp,memory)
-                   VALUES(?,?,?,?,?,?,?)""",
+                """INSERT OR REPLACE INTO branches(project,ref,tip,anchor,learn,stamp,memory,memory_ready)
+                   VALUES(?,?,?,?,?,?,?,?)""",
                 (
                     pid,
                     ref,
@@ -691,6 +712,7 @@ class Store:
                     int(learn),
                     now(),
                     memory,
+                    previous["memory_ready"] if keep_memory and previous else 0,
                 ),
             )
             self._merge_memory(db, vid, cards, done)
@@ -703,6 +725,8 @@ class Store:
 
     @staticmethod
     def _merge_memory(db, vid, cards, done):
+        if not cards and not done:
+            return
         current_cards = db.execute("SELECT cards FROM knowledge WHERE version=?", (vid,)).fetchone()
         existing = json.loads(current_cards[0]) if current_cards else []
         merged = {dump(c): c for c in cards + existing}
@@ -714,16 +738,31 @@ class Store:
         db.execute("INSERT OR REPLACE INTO coverage VALUES(?,?)", (vid, dump(sorted(units))))
 
     def claim_memory(self, project):
-        """Return zero if idle, -1 for initial coverage, otherwise the prior tip."""
+        """Consume only a confirmed delta from a branch with established memory."""
         key = project["id"], project["ref"], project["current"]
         with self.connection(True) as db:
             row = db.execute(
-                "SELECT learn FROM branches WHERE project=? AND ref=? AND tip=?", key
+                "SELECT * FROM branches WHERE project=? AND ref=? AND tip=?", key
             ).fetchone()
-            if row and row[0]:
+            if row and row["learn"]:
                 db.execute("UPDATE branches SET learn=0 WHERE project=? AND ref=? AND tip=?", key)
-                return row[0]
+                if (
+                    row["anchor"] == row["tip"]
+                    and row["learn"] == row["memory"]
+                    and self.can_update_memory(project, row)
+                ):
+                    return row["learn"]
         return 0
+
+    def _advance(self, db, run, ref):
+        # Only approval of the exact tracked interval may queue an update.
+        project = self.project(run["project"])
+        return db.execute(
+            """UPDATE branches SET anchor=tip,
+               learn=CASE WHEN ? AND memory_ready AND memory!=tip THEN memory ELSE 0 END
+               WHERE project=? AND ref=? AND anchor=? AND tip=?""",
+            (project["settings"]["auto_memory"], run["project"], ref, run["parent"], run["target"]),
+        ).rowcount
 
     def acknowledge(self, rid):
         """Acknowledge an empty tracked interval without claiming AI review."""
@@ -741,11 +780,7 @@ class Store:
             branch = scope["branch"]
             if scope.get("target_branch", branch) != branch:
                 raise Problem("跨分支比較無法核對單一分支的待核對提交。")
-            changed = db.execute(
-                "UPDATE branches SET anchor=tip,learn=CASE WHEN memory!=tip THEN memory ELSE 0 END "
-                "WHERE project=? AND ref=? AND anchor=? AND tip=?",
-                (row["project"], branch, row["parent"], row["target"]),
-            ).rowcount
+            changed = self._advance(db, row, branch)
             if not changed:
                 raise Problem("待核對範圍已改變，請選擇最新的範圍。")
             db.execute("UPDATE runs SET state='已核對',updated=? WHERE id=?", (now(), rid))
@@ -787,12 +822,7 @@ class Store:
             if scope["kind"] == "range":
                 # A different range must never clear the outstanding interval.
                 if scope.get("target_branch", scope["branch"]) == scope["branch"]:
-                    db.execute(
-                        """UPDATE branches SET anchor=tip,
-                           learn=CASE WHEN memory!=tip THEN memory ELSE 0 END
-                           WHERE project=? AND ref=? AND anchor=? AND tip=?""",
-                        (pid, scope["branch"], row["parent"], row["target"]),
-                    )
+                    self._advance(db, row, scope["branch"])
             elif scope.get("pinned"):
                 if not db.execute(
                     """SELECT p.id FROM projects p JOIN versions v ON p.id=v.project

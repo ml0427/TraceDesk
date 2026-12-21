@@ -63,6 +63,7 @@ from .reference_check import check_references
 from .references import ReferenceSearch, batch_references
 from .requirements import supporting_quotes
 from .rereview import context as previous_questions
+from .review_memory import ReviewMemory
 from .rule_context import format_shared_rules
 from .single_review import check_selected, item_paths
 from .single_review import finish as finish_single
@@ -470,7 +471,9 @@ class Pipeline:
             self.log(f"已核對 {len(valid)} 筆引文")
             self.db.remember(vid, cards, done)
             activity.finish("完成", f"已收錄 {len(valid)} 筆有原文的記憶。")
-        self.r["remaining"] = sum(1 for _ in batches(snap, done))
+        remaining = list(batches(snap, done))
+        self.r["remaining"] = len(remaining)
+        self.r["remaining_files"] = len({name for batch in remaining for name, *_ in batch})
         self.r["pending_batches"] = max(0, len(todo) - limit)
         self.r["card_count"] = len(cards)
         return len(cards)
@@ -565,8 +568,8 @@ class Pipeline:
         root = project_root(self.p)
         if self.mode == LEARN and (choice := self.r.get("memory_choice")):
             branch, oid = choice["branch"], choice["oid"]
-            if self.opts["auto_memory"] or branch != self.p["ref"]:
-                raise Problem("記憶模式或分支已變更，請重新選擇版本。")
+            if branch != self.p["ref"]:
+                raise Problem("分支已變更，請重新選擇版本。")
             verify_commit(root, branch, oid)
             snap = capture(
                 root, oid, self.p["patterns"], self.control.check, allowed=index_paths(self.p)
@@ -650,7 +653,6 @@ class Pipeline:
             if self.mode == LEARN:
                 if self.r.get("incremental") and self.run["parent"] != parent:
                     raise Problem("記憶排程的基準已更新，請重新補齊記憶。")
-                self.db.claim_memory(self.p)
                 target = parent
                 self.r["scope"] = dict(
                     kind="memory",
@@ -764,20 +766,26 @@ class Pipeline:
         if self.mode == LEARN:
             manual = bool(self.r.get("memory_choice"))
             tracked = self.db.branch(self.pid, scope["branch"])
+            if "incremental" in self.r and (
+                manual
+                or scope["branch"] != self.p["ref"]
+                or not self.db.can_update_memory(self.p, tracked)
+                or self.r["incremental"] != tracked["memory"]
+                or tracked["anchor"] != vid
+                or tracked["tip"] != vid
+            ):
+                raise Problem(
+                    "沒有可更新的已建立記憶，或仍有待核對提交。請到「專案記憶」選擇版本。"
+                )
             if manual:
-                if self.opts["auto_memory"] or scope["branch"] != self.p["ref"]:
-                    raise Problem("記憶模式或分支已變更，請重新選擇版本。")
+                if scope["branch"] != self.p["ref"]:
+                    raise Problem("分支已變更，請重新選擇版本。")
                 verify_commit(project_root(self.p), scope["branch"], scope["base"])
             else:
                 if self.p["current"] != vid:
                     raise Problem("基準已更新，請對最新基準補齊記憶。")
                 verify_branch(self.p, scope)
-                if (
-                    tracked
-                    and tracked["anchor"] != vid
-                    and self.opts["auto_memory"]
-                    and (self.r.get("incremental") or self.r.get("approved_only"))
-                ):
+                if tracked and tracked["anchor"] != vid and self.r.get("approved_only"):
                     raise Problem("仍有待核對提交，請先確認結案。")
             snapshot.finish("完成", f"基準快照包含 {len(old.files)} 個文字檔。")
             self.step("提取記憶", f"{len(old.files)} 個文字檔")
@@ -861,6 +869,7 @@ class Pipeline:
         )
         memory = self.db.memory_version(self.p) if current else vid
         cards = matching_cards(self.db, memory, {n: digest(t) for n, t in review_old.files.items()})
+        memories = ReviewMemory(review_old, cards)
         guide_files = {
             n
             for n in old.files.keys() | source.files.keys()
@@ -927,8 +936,6 @@ class Pipeline:
                     review_old,
                     paths,
                     requirements(self.opts),
-                    cards,
-                    self.request,
                     decisions,
                     review_source,
                 )
@@ -936,6 +943,20 @@ class Pipeline:
                 guides += self.scope_notes(scope, paths)
                 questions = previous_questions(self.r.get("prior_review"), role, paths)
                 guides += questions
+                # Leave space for reference statistics and the current implementation.
+                budget = (
+                    110000
+                    - len(guides)
+                    - len(past)
+                    - len(diff)
+                    - len(self.request)
+                    - len(references[i - 1])
+                    - 12000
+                )
+                selected, count = memories.render(role, paths, diff, self.request, budget)
+                guides += selected
+                if memories.entries:
+                    self.log(f"{role}  ·  從 {len(memories.entries)} 筆可核對記憶選用 {count} 筆")
                 prompt = review_prompt(
                     role,
                     self.request,

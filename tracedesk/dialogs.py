@@ -67,8 +67,10 @@ class ProjectDialog(QDialog):
         self.patterns = QPlainTextEdit()
         self.patterns.setFixedHeight(65)
         self.patterns.setPlaceholderText("每行一個規則，例如 docs/private 或 *.csv")
-        self.learn = Tick("在工作台提示是否建立記憶或審查新提交")
-        self.learn.setChecked(True)
+        self.auto_review = Tick("自動審查新提交")
+        self.auto_memory = Tick("結案後自動更新既有記憶")
+        self.auto_review.setChecked(False)
+        self.auto_memory.setChecked(True)
         self.hint = label("先掃描本機範圍，再決定是否加入。", "muted", True)
         self.showfiles = btn("檢視清單", self.filelist, "link")
         self.showfiles.setEnabled(False)
@@ -96,9 +98,9 @@ class ProjectDialog(QDialog):
                 True,
             ),
             self.options,
-            self.learn,
+            put(row(), self.auto_review, self.auto_memory, None),
             label(
-                "本機會保存文字快照。AI 分析會分批傳送納入的程式碼到 Codex，首次最多 6 批。請先確認檔案範圍。",
+                "加入時只保存本機快照。建立記憶須到「專案記憶」手動啟動。審查與記憶分析會使用訂閱，分批傳送核准範圍內的程式碼到 Codex。",
                 "small",
                 True,
             ),
@@ -111,7 +113,8 @@ class ProjectDialog(QDialog):
         self.patterns.textChanged.connect(self.reset)
         if previous:
             self.patterns.setPlainText(previous["patterns"])
-            self.learn.setChecked(False)
+            self.auto_review.setChecked(False)
+            self.auto_memory.setChecked(False)
         if initial:
             QTimer.singleShot(0, lambda: self.load(initial))
 
@@ -128,7 +131,8 @@ class ProjectDialog(QDialog):
         self.options.setEnabled(not on)
         self.cont.setEnabled(not on)
         self.cancel.setEnabled(not on)
-        self.learn.setEnabled(not on)
+        for toggle in (self.auto_review, self.auto_memory):
+            toggle.setEnabled(not on and bool(self.ref.currentData()))
         self.showfiles.setEnabled(not on and self.snap is not None)
 
     def reject(self):
@@ -192,7 +196,10 @@ class ProjectDialog(QDialog):
             self.busy(True)
             self.hint.setText("正在建立本機索引…")
             label_text = self.name.text().strip()
-            settings = dict(auto_memory=self.learn.isChecked())
+            settings = dict(
+                auto_review=self.auto_review.isChecked() and bool(self.snap.rev),
+                auto_memory=self.auto_memory.isChecked() and bool(self.snap.rev),
+            )
 
             def saved(pid):
                 self.busy(False)
@@ -227,7 +234,7 @@ class ProjectDialog(QDialog):
         self.snap = s
         self.busy(False)
         self.hint.setText(
-            f"納入 {len(s.files):,} 個文字檔  ·  {s.size / 1048576:.2f} MiB  ·  排除 {len(s.skipped):,} 個項目\n基準  {self.ref_name}  ·  AI 分析共 {sum(1 for _ in batches(s))} 批"
+            f"納入 {len(s.files):,} 個文字檔  ·  {s.size / 1048576:.2f} MiB  ·  排除 {len(s.skipped):,} 個項目\n基準  {self.ref_name}  ·  若手動建立記憶，預計分析 {sum(1 for _ in batches(s))} 批"
         )
         self.cont.setText("加入專案")
 
@@ -278,11 +285,13 @@ class Settings(QDialog):
         self.rules = QPlainTextEdit()
         self.rules.setPlainText(opts["rules"])
         self.rules.setPlaceholderText("例：標籤一律經由共用解析器處理，禁止另寫第二套解析邏輯。")
-        self.auto_memory = Tick("在工作台提示是否建立記憶或審查新提交")
+        self.auto_review = Tick("自動審查新提交")
+        self.auto_memory = Tick("人工確認結案後，自動更新既有記憶")
         self.remote = Tick("按「重新整理」時查詢 origin 的同名分支")
-        for key in ("auto_memory", "remote"):
+        git_project = bool(git_root(Path(self.p["root"])))
+        for key in ("auto_review", "auto_memory", "remote"):
             getattr(self, key).setChecked(opts[key])
-        self.remote.setEnabled(git_root(Path(self.p["root"])))
+            getattr(self, key).setEnabled(git_project)
         self.saving = False
         model = QWidget()
         form = QFormLayout()
@@ -341,7 +350,18 @@ class Settings(QDialog):
             tracking_label,
             self.tracking,
             tracking_hint,
+            self.auto_review,
+            label(
+                "開啟後，工作台沒有草稿時會使用訂閱審查追蹤分支的新提交。關閉時先詢問。沒有記憶也可審查。",
+                "muted",
+                True,
+            ),
             self.auto_memory,
+            label(
+                "僅更新你已建立記憶的分支，使用訂閱分析新增或修改的檔案。首次建立一律由你在「專案記憶」啟動。",
+                "muted",
+                True,
+            ),
             self.remote,
             label(
                 "閒置時不會定期檢查 Git。開啟專案或切換分支時讀取本機紀錄，審查與盤點前會核對版本。"
@@ -534,6 +554,7 @@ class Settings(QDialog):
                 batch=self.batch.value(),
                 timeout=self.timeout.value(),
                 rules=rules,
+                auto_review=self.auto_review.isChecked(),
                 auto_memory=self.auto_memory.isChecked(),
                 remote=self.remote.isChecked(),
             )

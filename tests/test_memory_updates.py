@@ -154,6 +154,65 @@ def test_older_commit_never_inherits_newer_notes_or_coverage(repo, route):
     assert db.cards(vid) == [card]
 
 
+@pytest.mark.parametrize("built", [False, True])
+def test_old_settings_and_obsolete_initial_schedule(repo, built):
+    _, db, pid = repo
+    version = sync(db, pid)["vid"]
+    if built:
+        setup_memory(db, pid)
+    db.execute("UPDATE projects SET settings=json_remove(settings,'$.auto_review') WHERE id=?", pid)
+    db.execute("ALTER TABLE branches DROP COLUMN memory_ready")
+    db.execute("UPDATE branches SET learn=-1")
+    db = Store(db.folder)
+    p = db.project(pid)
+    assert not p["settings"]["auto_review"]
+    assert bool(db.branch(pid, "main")["memory_ready"]) is built
+    assert not db.branch(pid, "main")["learn"]
+    db.configure(pid, dict(auto_memory=True, auto_review=True))
+    assert not db.claim_memory(db.project(pid))
+    for prior in (-1, 0, version):
+        run, client = branches.task(db, pid, LEARN, incremental=prior)
+        assert run["state"] == "失敗" and not client.calls
+
+
+def test_manual_review_can_update_memory_but_switches_cannot_start_it(repo):
+    root, db, pid = repo
+    original = setup_memory(db, pid)
+    db.configure(pid, {"auto_review": False})
+    branches.put(root, "a.py", "a=41\n")
+    branches.commit(root, "second")
+    target = sync(db, pid)["vid"]
+    result, _ = branches.task(db, pid, RANGE, interval=[original, target], interval_branch="main")
+    accept(db, result["id"])
+    assert db.branch(pid, "main")["learn"] == original
+    db.configure(pid, {"auto_memory": False})
+    db.configure(pid, {"auto_memory": True})
+    assert not db.claim_memory(db.project(pid))
+    assert not db.project(pid)["settings"]["auto_review"]
+    branches.put(root, "a.py", "a=42\n")
+    branches.commit(root, "third")
+    next_tip = sync(db, pid)["vid"]
+    result, _ = branches.task(db, pid, RANGE, interval=[target, next_tip], interval_branch="main")
+    accept(db, result["id"])
+    assert db.claim_memory(db.project(pid)) == original
+    db.configure(pid, {"auto_memory": False})
+    result, client = branches.task(db, pid, LEARN, incremental=original)
+    assert result["state"] == "失敗" and not client.calls
+
+
+def test_new_branch_requires_its_own_manual_start(repo):
+    root, db, pid = repo
+    setup_memory(db, pid)
+    git(root, "switch", "-c", "feature")
+    branches.put(root, "a.py", "a=41\n")
+    branches.commit(root, "side branch")
+    version = sync(db, pid, "feature")["vid"]
+    assert not db.done(version)
+    assert not db.branch(pid, "feature")["memory_ready"]
+    assert not db.claim_memory(db.project(pid))
+    assert db.branch(pid, "main")["memory_ready"]
+
+
 def test_new_commit_before_approval_does_not_advance_memory(repo):
     root, db, pid = repo
     original = setup_memory(db, pid)

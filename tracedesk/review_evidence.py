@@ -1,14 +1,13 @@
 """Resolve the original batch and show full referenced methods before excerpts."""
 
 import re
-from html import unescape
 from pathlib import PurePosixPath
 
 from .declarations import java_declarations
 from .implementation_context import implementation_context
 from .knowledge import context, delta_text, diff_chunks, order, symbols
 from .method_context import definitions, enclosing_names, method_names
-from .references import finding_references, search_hints
+from .references import finding_references, plain_evidence, search_hints
 from .requirements import scope_terms
 
 MAX_REFERENCES = 10
@@ -25,7 +24,7 @@ def batch_paths(check, old, new):
 
 
 def _plain(query):
-    return re.sub(r"\\([._\x60])", r"\1", unescape(query)).replace("\\", "/")
+    return plain_evidence(query).replace("\\", "/")
 
 
 def referenced(paths, query):

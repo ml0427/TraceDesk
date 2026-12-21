@@ -40,7 +40,8 @@ def test_remote_baseline_on_add_sync_and_verify(tmp_path, qtbot):
     qtbot.waitUntil(lambda: not dialog.working and dialog.ref.count() > 0, timeout=15000)
     assert dialog.ref.currentText() == "main"
     dialog.ref.setCurrentText(name)
-    dialog.learn.setChecked(False)
+    dialog.auto_review.setChecked(False)
+    dialog.auto_memory.setChecked(False)
     dialog.scan()
     qtbot.waitUntil(lambda: dialog.snap is not None, timeout=15000)
     assert dialog.snap.rev == first

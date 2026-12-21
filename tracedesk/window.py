@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import DISPLAY_VERSION
-from .activity_view import GoalCard, LiveRecord
+from .activity_view import GoalCard, LiveRecord, memory_remaining
 from .baseline import branch_ref, branches, first_review_size, remote_status, sync
 from .bridge import Codex, Control
 from .changes import StaleItem, StaleReview
@@ -808,7 +808,6 @@ class Main(QMainWindow):
 
     def footer(self):
         p = self.db.project(self.pid)
-        opts = p["settings"]
         memory = self.db.memory_version(p)
         cards = matching_cards(self.db, memory, self.db.manifest(p["current"])["files"])
         covered = bool(self.db.done(memory))
@@ -822,24 +821,24 @@ class Main(QMainWindow):
             and last["remaining"] == 0
         )
         branch = self.db.branch(self.pid, p["ref"])
-        manual = branch and not opts["auto_memory"]
-        text = f"{len(cards)} 筆 AI 記憶"
+        started = branch["memory_ready"] if branch else covered
+        text = f"{len(cards)} 筆 AI 記憶" if started or covered else "尚未建立記憶，仍可審查"
         if self.memory_complete:
             text += "   /   記憶已同步"
-        elif manual:
-            text += "   /   手動更新"
         elif branch and branch["anchor"] != branch["tip"]:
             text += "   /   待核對提交"
+        elif started and memory != p["current"]:
+            text += "   /   記憶版本較舊"
         self.dash.footer.setText(text)
         self.dash.footer.setToolTip(text)
-        if manual:
-            action = "管理記憶"
-        elif self.memory_complete or (branch and branch["anchor"] != branch["tip"]):
+        if self.memory_complete:
             action = "查看記憶"
+        elif started and memory != p["current"]:
+            action = "更新記憶"
         elif covered:
             action = "繼續建立記憶"
         else:
-            action = "重新初始化" if interrupted else "建立 AI 記憶"
+            action = "建立專案記憶"
         self.dash.more.setText(action)
         self.dash.more.setObjectName("primary" if interrupted else "link")
         self.dash.more.style().unpolish(self.dash.more)
@@ -908,15 +907,12 @@ class Main(QMainWindow):
     def learn(self):
         if self.busy or not self.pid:
             return
-        p = self.db.project(self.pid)
-        branch = self.db.branch(self.pid, p["ref"])
-        if branch and self.watching:
-            return
-        if (self.pages.currentIndex() == 0 and self.memory_complete) or (
-            branch and (not p["settings"]["auto_memory"] or branch["anchor"] != branch["tip"])
-        ):
+        if self.pages.currentIndex() != 1:
             self.navigate(1)
             return
+        if self.watching or not self.baseline or self.baseline["oid"]:
+            return
+        p = self.db.project(self.pid)
         if confirm(
             self,
             "建立 AI 記憶？",
@@ -1249,7 +1245,7 @@ class Main(QMainWindow):
         if self.active_mode == LEARN and state == "已停止":
             d.append(f"已停止，可按「{d.more.text()}」處理未讀區段。", ink=GOLD)
         elif self.active_mode == LEARN and r.get("remaining"):
-            d.append(f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。", ink=GOLD)
+            d.append(memory_remaining(r), ink=GOLD)
         self.restore_draft()
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
@@ -1726,7 +1722,7 @@ class Main(QMainWindow):
             self.notice.clear()
 
     def start_pending_memory(self, *, approved=None):
-        """Only the notice button can approve a specific project and version."""
+        """Auto-review is opt-in. A first memory build always starts on the memory page."""
         if self.busy or self.closing or self.watching or self.updates.downloading:
             return
         if (
@@ -1742,35 +1738,24 @@ class Main(QMainWindow):
             self.notice.clear()
             return
         p = self.db.project(self.pid)
-        if not self.baseline["oid"]:
-            if (
-                not p["settings"]["auto_memory"]
-                or self.db.done(p["current"])
-                or self.db.last_memory(self.pid, p["current"])
-            ):
-                self.notice.clear()
-                return
-            key = (self.pid, p["current"])
-            if approved == key:
-                self.begin(LEARN, "", initial={"approved_only": True})
-            else:
-                self.notice.offer_memory(key, initial=True)
+        if (
+            not self.baseline["oid"]
+            or self.compare.paging
+            or QApplication.activePopupWidget()
+            or QApplication.activeModalWidget()
+        ):
+            self.notice.clear()
             return
-
         record = self.db.branch(self.pid, p["ref"])
         if not record or record["tip"] != p["current"]:
             self.notice.clear()
             return
-        if not p["settings"]["auto_memory"]:
-            self.notice.clear()
-            return
-
         key = (self.pid, p["ref"], record["anchor"], record["tip"], record["learn"])
         if record["anchor"] != record["tip"]:
             run = self.db.tracked_review(record)
             if run and run.get("closure") != "items":
                 self.notice.review(p, record, run)
-            elif approved == key:
+            elif approved == key or (not run and p["settings"]["auto_review"]):
                 self.begin(
                     RANGE,
                     "",
@@ -1789,17 +1774,15 @@ class Main(QMainWindow):
                 )
             else:
                 self.notice.display(
-                    "有新提交，要更新專案記憶嗎？",
-                    "先用 ChatGPT 訂閱審查新提交，確認結案後才更新記憶。",
+                    "有新提交，要開始審查嗎？",
+                    "使用 ChatGPT 訂閱審查待核對的提交。沒有記憶也能審查。",
                     "審查新提交",
                     offer=key,
                 )
-        elif not record["learn"]:
+        else:
             self.notice.clear()
-        elif approved != key:
-            self.notice.offer_memory(key, initial=record["learn"] == -1)
-        elif previous := self.db.claim_memory(p):
-            self.begin(LEARN, "", initial={"incremental": previous})
+            if record["learn"] and (previous := self.db.claim_memory(p)):
+                self.begin(LEARN, "", initial={"incremental": previous})
 
     def compact(self):
         if not self.pid:

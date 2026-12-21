@@ -5,7 +5,7 @@ import re
 from .activity import Activity, concern, lookup_focus, path_list, question
 from .knowledge import HEADER, STR, enum, obj
 from .method_context import method_names
-from .references import CALL, COMMAND, DECLARATION, METHOD_REFERENCE, finding_names
+from .references import CALL, COMMAND, DECLARATION, DISPATCHERS, METHOD_REFERENCE, finding_names
 from .review_evidence import (
     defining_paths,
     finding_diff,
@@ -40,6 +40,43 @@ _CODE = re.compile(
     re.I,
 )
 
+# A free-form decision may mention source code or callers. Only an entire
+# technical request can override the question field's business meaning.
+_LOOKUP = re.compile(
+    r"(?:請)?(?:提供|列出|查詢|補查|搜尋|核對|查看|檢視|盤點)"
+    r"(?:完整|相關|所有|其他|目前|原有|現有|該|這個|的|\s)*"
+    r"(?:呼叫端|呼叫點|引用|使用|方法|函式|原始碼|程式碼|實作|欄位定義|資料流|測試結果)"
+    r"(?:位置|處|清單|列表|程式碼|實作|內容)?"
+    r"|(?:請)?(?:核對|檢視|補查|查看)(?:目前|現有|既有)?"
+    r"(?:實作|程式碼|方法內容|欄位定義|驗證規則|資料流)(?:是否|有無)"
+    r"(?:已|仍|包含|處理|檢查|驗證|呼叫|傳遞|回傳|使用|寫入|讀取)[^，,。！？?!；;\n]{1,80}"
+    r"|(?:還有|仍有|有)?哪些(?:其他)?(?:呼叫端|呼叫點|引用處|使用處)"
+    r"|(?:其他|哪些|別的)?(?:功能|模組|檔案|程式)是否(?:仍|還)?(?:在)?(?:使用|呼叫|引用)"
+    r"(?:原本的|原有|舊|這個|該)?(?:方法|函式|命令|介面)"
+    r"|(?:please\s+)?(?:list|find|show|check)\s+(?:all\s+)?(?:callers|call sites|references|usages)",
+    re.I,
+)
+
+
+def _lookup_request(text):
+    return bool(_LOOKUP.fullmatch(text.strip().rstrip("。？.?")))
+
+
+def _decision(finding, answer, evidence):
+    """Keep the human question even if the model left the supporting details incomplete."""
+    action = answer["action"].strip()
+    if not action or _lookup_request(action):
+        action = "請確認預期行為。"
+    return finding | dict(
+        level="待確認",
+        question=answer["question"].strip(),
+        issue=answer["issue"].strip() or finding["issue"],
+        action=action,
+        fix=action,
+        evidence=evidence,
+        reference_only=False,
+    )
+
 
 def implementation_question(finding):
     """Recognise old source lookups too, but keep product decisions actionable."""
@@ -49,10 +86,7 @@ def implementation_question(finding):
         return False
     question = finding.get("question", "").strip()
     if question:
-        return bool(
-            _CODE.search(question)
-            and re.search(r"提供|查詢|補查|列出|核對|查看|確認.*有無|檢視", question)
-        )
+        return _lookup_request(question) and bool(_CODE.search(question))
     return any(_CODE.search(finding.get(k, "")) for k in ("action", "fix", "evidence"))
 
 
@@ -107,6 +141,9 @@ def _implementation(pipe, finding, lookup, guides, role, part, index, activity):
     target, quote = ans["path"], ans["quote"].strip()
     if outcome == "查證受限":
         return None, "", reason or "索引內無法核實完整流程。"
+    business = outcome == "業務選擇"
+    if business and (not ans["question"].strip() or _lookup_request(ans["question"])):
+        return None, "", reason or "補查未提供需要確認的業務問題。"
     if not (
         reason
         and target in ordered
@@ -117,6 +154,8 @@ def _implementation(pipe, finding, lookup, guides, role, part, index, activity):
         # Never silently dismiss a reported regression on malformed output.
         if outcome == "確認問題":
             return _insufficient(finding, "補查指出具體問題，但無法對應到相關原文。"), "", ""
+        if business:
+            return _decision(finding, ans, "證據不足，補查引文或理由無法核對。"), "", ""
         return None, "", "補查結論無法在本次原文核對，未判為已驗證。"
     fact = f"{reason}（{target}，{quote}）"
     source = new.files[target]
@@ -125,24 +164,18 @@ def _implementation(pipe, finding, lookup, guides, role, part, index, activity):
         activity.scope += f"\n引文位置　{target} 第 {at} 行。"
     if outcome == "疑慮排除":
         return None, fact, ""
-    business = outcome == "業務選擇"
-    question = ans["question"].strip() if business else ""
-    if business and (
-        not question
-        or _asks_for_callers(ans)
-        or implementation_question(ans | dict(level="待確認"))
-    ):
-        return None, "", reason
-    action = "請確認預期行為。" if business else ans["action"].strip()
+    if business:
+        return _decision(finding, ans, fact), "", ""
+    action = ans["action"].strip()
     if not ans["issue"].strip() or not action:
         return _insufficient(finding, reason), "", ""
     return (
         finding
         | dict(
-            level="待確認" if business else "阻擋",
+            level="阻擋",
             issue=ans["issue"],
             action=action,
-            question=question,
+            question="",
             fix=action,
             evidence=fact,
         ),
@@ -163,7 +196,10 @@ _CALLERS = re.compile(
 
 
 def _asks_for_callers(finding):
-    return any(_CALLERS.search(finding.get(k, "")) for k in ("action", "question"))
+    fields = [finding.get(k, "").strip() for k in ("question", "action")]
+    return all(not text or _lookup_request(text) for text in fields) and any(
+        _CALLERS.search(text) for text in fields
+    )
 
 
 def references_requested(text):
@@ -206,7 +242,11 @@ _NO_ACTION = "目前尚未確認實際影響，未要求修改程式。"
 
 def source_lookup(finding):
     """Only a source-coverage question may close as limited, never a verified defect."""
-    if not finding.get("path") or finding.get("level") == "阻擋":
+    if (
+        not finding.get("path")
+        or finding.get("level") == "阻擋"
+        or finding.get("question", "").strip()
+    ):
         return False
     if "reference_only" in finding:
         return finding["level"] == "待確認" and finding["reference_only"] is True
@@ -242,9 +282,17 @@ def _proof(search, excerpts, target, quote, outcome):
     for line, text, name, kind in excerpts.get((1, target), ()):
         if quote not in text or (name not in re.findall(r"[\w$]+", quote) and kind != COMMAND):
             continue
-        if kind == COMMAND and not re.search(
-            r"""\(\s*(['"\x60])""" + re.escape(name) + r"\1", quote
+        if kind == COMMAND and not search.command_quote(target, name, quote):
+            continue
+        if (
+            kind == CALL
+            and name in DISPATCHERS
+            and len(after) > 1
+            and not before[name].counts[DECLARATION]
+            and not after[name].counts[DECLARATION]
         ):
+            # The transport itself may have been extracted from invoke('name').
+            # It cannot independently establish which service is dispatched.
             continue
         if kind == DECLARATION:
             if outcome == "確認問題" or any(
@@ -260,10 +308,15 @@ def _proof(search, excerpts, target, quote, outcome):
                 kind == DECLARATION
                 and quote in text
                 and name in re.findall(r"[\w$]+", quote)
-                and not after[name].counts
+                and after[name].counts.total() == after[name].extended_names
                 and before[name].counts[DECLARATION]
             ):
-                return f"改動前 {target}:{line}，待審查版本無此名稱"
+                status = (
+                    "待審查版本只在不同命令的固定前綴出現"
+                    if after[name].extended_names
+                    else "待審查版本無此名稱"
+                )
+                return f"改動前 {target}:{line}，{status}"
     return None
 
 
@@ -295,7 +348,8 @@ def _one(pipe, finding, lookup, guides, role, part, index, activity):
 若原呼叫端已同步調整、無殘留用法，不因臆測的索引外使用者或未編譯而保留疑問。不得把同名、註解或字串直接當成實際使用。
 跨語言命令或事件可能透過字串呼叫。核對實際派送位置、註冊與封裝，區分測試、說明文字及正式程式。
 疑慮排除或確認問題都要提供待審查版本查證節錄中的 path 及逐字 quote。引述具體呼叫或方法參照，不能只列名稱。確認問題時在 reason 指出哪一處實際用法會受影響及原因。
-新版無呼叫時可引述新版宣告。若方法整個刪除且新版名稱零命中，可引述改動前的宣告。
+新版無呼叫時可引述新版宣告。若方法整個刪除且新版名稱零命中，或僅命中確定不同的命令前綴，可引述改動前的宣告。
+不能只憑派送函式名稱或命令的一部分判定仍有呼叫。含變數的拼接若無法確認完整命令，請說明查證限制。
 證據不足時回待確認並在 reason 指出具體限制。不得要求使用者找呼叫端、列清單或執行測試。不得假稱已編譯。
 issue 和 action 分別用一句白話交代影響和必要行動。question 僅用來詢問無法由程式判斷的業務意圖。無須填寫的欄位留空。""",
             "原始需求",
@@ -312,9 +366,15 @@ issue 和 action 分別用一句白話交代影響和必要行動。question 僅
         return _insufficient(finding, "本項所需的規範與查證內容過長，無法安全完整核對。"), ""
     answer = pipe.ask(prompt, REFERENCE_DECISION, f"references:{part}:{role}:{index}")
     reason = answer["reason"].strip()
+    outcome = answer["outcome"]
+    if (
+        outcome == "待確認"
+        and answer["question"].strip()
+        and not _lookup_request(answer["question"])
+    ):
+        return _decision(finding, answer, reason or "證據不足，引用補查未提供可核對的理由。"), ""
     if not reason:
         return _insufficient(finding, "引用補查未提供可核對的理由。"), ""
-    outcome = answer["outcome"]
     target, quote = answer["path"], answer["quote"].strip()
     coverage_only = outcome == "待確認" and (
         _asks_for_callers(answer)

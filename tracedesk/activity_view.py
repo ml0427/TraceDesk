@@ -61,7 +61,7 @@ def conclusion(run):
     elif state == "已捨棄":
         detail = ""
     elif r.get("remaining"):
-        detail = f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。"
+        detail = memory_remaining(r)
     return dict(
         title=title,
         detail=detail,
@@ -69,6 +69,16 @@ def conclusion(run):
         stamp=run["updated"],
         stage=run["mode"],
     )
+
+
+def memory_remaining(result):
+    files = f"{result['remaining_files']} 個檔案中有 " if result.get("remaining_files") else "還有 "
+    scope = (
+        "這次變更已分析完。"
+        if result.get("incremental", 0) > 0 and result.get("pending_batches") == 0
+        else ""
+    )
+    return f"{scope}{files}{result['remaining']} 批程式內容尚未分析，可到「專案記憶」繼續。"
 
 
 def phase(event):

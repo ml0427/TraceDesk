@@ -24,10 +24,14 @@ _KINDS = (
     "文字命中（含註解或字串）",
     "命令或事件字串形式",
 )
+DISPATCHERS = ("invoke", "invokeMethod", "send", "sendSync", "emit", "dispatch", "request", "call")
 _COMMAND_CALL = re.compile(
-    r"\b(?:invoke|invokeMethod|send|sendSync|emit|dispatch|request|call)\s*"
-    r"(?:<[^;{}()]{1,256}>\s*)?\(\s*$"
+    r"\b(?:" + "|".join(DISPATCHERS) + r")\s*"
+    r"(?:<[^;{}()]{1,256}>\s*)?(?P<open>\()\s*$"
 )
+_TRIVIA = re.compile(r"(?:\s|//[^\r\n]*|/\*.*?\*/)*+", re.S)
+_JS = frozenset("js jsx mjs cjs ts tsx mts cts vue".split())
+_LITERAL_SUFFIX = re.compile(r"""\+\s*(['"\x60])[\w$.:/-]+\1\s*[,)]""")
 _CHANNEL = re.compile(r"[\w$]+(?:[-:./][\w$]+){1,8}")
 _QUOTED = re.compile(r"""([\x60'"])([\w$.:/-]{2,128})\1""")
 _SOURCE_NAME = re.compile(r"\b([A-Z][a-zA-Z0-9_$]+)\.(?:vue|tsx?|jsx?|java|kt|cs|py)\b")
@@ -56,9 +60,14 @@ def changed_names(old, new, paths):
     return list(names)
 
 
+def plain_evidence(text):
+    """Undo presentation escapes without turning backslashes into path separators."""
+    return re.sub(r"\\([._\x60])", r"\1", unescape(text))
+
+
 def search_hints(text):
     """Only interpret explicit identifiers, never arbitrary prose as a query or a path."""
-    text = unescape(text).replace("\\.", ".").replace("\\_", "_")
+    text = plain_evidence(text)
     names = method_names(text)
     for match in _QUOTED.finditer(text):
         word = match[2]
@@ -124,8 +133,24 @@ class Tally:
     repeats: list = field(default_factory=list)
     files: set = field(default_factory=set)
     arities: dict = field(default_factory=lambda: defaultdict(set))
+    command_spans: dict = field(default_factory=dict)
+    extended_names: int = 0
 
-    def add(self, kind, path, match, source):
+    def add(self, kind, path, match, source, code=None):
+        if kind == TEXT and code is not None:
+            arg = _command_argument(source, code, match.start(), match.end())
+            if arg:
+                opening, following = arg
+                if source[following] in ",)":
+                    kind = COMMAND
+                    if len(self.command_spans) < _MAX_PATHS:
+                        self.command_spans.setdefault(path, (opening, following + 1))
+                elif path.rsplit(".", 1)[-1].lower() in _JS and _LITERAL_SUFFIX.match(
+                    source, following
+                ):
+                    # A fixed nonempty suffix proves the name is different. A
+                    # variable, empty suffix or other expression remains unknown.
+                    self.extended_names += 1
         self.counts[kind] += 1
         self.files.add(path)
         # A simple argument count can surface a possible mismatch, never prove compatibility.
@@ -142,7 +167,10 @@ class Tally:
             paths.setdefault(path, match.start())
 
     def summary(self):
-        return "、".join(f"{self.counts[k]} 個{label}" for k, label in enumerate(_KINDS))
+        summary = "、".join(f"{self.counts[k]} 個{label}" for k, label in enumerate(_KINDS))
+        if self.extended_names:
+            summary += f"（文字命中有 {self.extended_names} 處為不同命令的固定前綴）"
+        return summary
 
 
 def _kind(code, pos, end, declared, rust=False):
@@ -161,15 +189,23 @@ def _kind(code, pos, end, declared, rust=False):
     return CALL if _CALL.match(code, end) else IDENTIFIER
 
 
-def _command(text, code, start, end):
-    # Check the callee in masked code: quoted examples and comments are not dispatches.
-    return (
-        start > 0
+def _command_argument(text, code, start, end):
+    # Locate the callee in masked code, then check the *raw* argument. Masking
+    # alone would also skip adjacent strings and the contents of comments.
+    if not (
+        0 < start
         and end < len(text)
         and text[start - 1] in "'\"\x60"
         and text[end] == text[start - 1]
-        and _COMMAND_CALL.search(code, max(0, start - 350), start - 1)
-    )
+    ):
+        return None
+    call = _COMMAND_CALL.search(code, max(0, start - 350), start - 1)
+    if not call or not _TRIVIA.fullmatch(text, call.end("open"), start - 1):
+        return None
+    following = _TRIVIA.match(text, end + 1).end()
+    if following >= len(text) or code[following] != text[following]:
+        return None
+    return call.start("open"), following
 
 
 def _scan(snap, names, check):
@@ -196,15 +232,12 @@ def _scan(snap, names, check):
                     code = code_only(path, text)
                     declared = {d.name_start for d in declarations(path, text, masked=code)}
                 kind = _kind(code, m.start(), m.end(), declared, rust)
-                if kind == TEXT and _command(text, code, m.start(), m.end()):
-                    kind = COMMAND
-            tally.add(kind, path, m, text)
+            tally.add(kind, path, m, text, code)
         if channels:
             for m in tokens.finditer(text):
                 if is_code and code is None:
                     code = code_only(path, text)
-                command = is_code and _command(text, code, m.start(), m.end())
-                result[m[0]].add(COMMAND if command else TEXT, path, m, text)
+                result[m[0]].add(TEXT, path, m, text, code)
     return result
 
 
@@ -228,6 +261,16 @@ class ReferenceSearch:
     snapshots: tuple
     results: tuple
     labels: tuple
+
+    def command_quote(self, path, name, quote):
+        """Bind the quote to the specific fixed command shown in this file."""
+        start, end = self.results[1][name].command_spans[path]
+        src = self.snapshots[1].files[path]
+        # Another expression or example may be present on the same line.
+        return any(
+            start >= m.start() and src.startswith(quote, start - m.start())
+            for m in re.finditer(re.escape(src[start:end]), quote)
+        )
 
     @classmethod
     def collect(cls, old, new, names, *, labels=("改動前", "待審查版本"), check=lambda: None):

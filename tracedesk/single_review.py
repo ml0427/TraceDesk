@@ -379,7 +379,7 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             "原始需求",
             pipe.request or "未提供",
             supporting_quotes(r.get("imported"), finding),
-            guidance(original, paths, pipe.opts["rules"], [], pipe.request, [], current)
+            guidance(original, paths, pipe.opts["rules"], [], current)
             + format_shared_rules(rules, original, current, paths, partial=True),
             check["role"],
             dump(finding),
