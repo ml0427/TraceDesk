@@ -3,9 +3,8 @@
 import pytest
 import test_branches as branches
 import test_engine as cases
-from PySide6.QtWidgets import QPushButton
 
-from tracedesk.dispute_ui import CommitFixDialog
+from tracedesk.dispute_ui import BatchReviewDialog
 from tracedesk.disputes import FIX, describe, unresolved
 from tracedesk.engine import RANGE, Pipeline, submit_dispute
 from tracedesk.files import capture
@@ -70,32 +69,70 @@ def test_original_endpoint_cannot_be_submitted_as_fix(history):
     assert not fake.calls
 
 
-def test_commit_picker_and_selected_issue(qtbot, history, monkeypatch):
+def test_commit_picker_and_selected_issue(qtbot, history):
     c = history
     dlg = ResultDialog(None, c.db, c.rid)
     qtbot.addWidget(dlg)
     panel = dlg.disputes
+    dlg.show()
+    assert not panel.targets.started
+    dlg.tabs.setCurrentWidget(panel)
+    targets = panel.targets
+    qtbot.waitUntil(targets.pick.isEnabled, timeout=15000)
+    assert targets.pick.currentIndex() == -1 and not targets.start.isEnabled()
+    values = [targets.pick.itemData(i) for i in range(targets.pick.count())]
+    assert "original" in values and "workspace" in values
+    assert [v for v in values if v not in ("original", "workspace")] == [c.tip, c.fixed]
     panel.pick.setCurrentIndex(1)
     panel.note.setPlainText("核對第二項")
-
-    def choose(dialog):
-        qtbot.waitUntil(lambda: not dialog.working, timeout=15000)
-        assert dialog.pick.currentData() == c.tip
-        assert dialog.pick.count() == 2
-        dialog.pick.setCurrentIndex(1)
-        return 1
-
-    monkeypatch.setattr(CommitFixDialog, "exec", choose)
-    next(b for b in panel.findChildren(QPushButton) if b.text() == "複核已提交修正").click()
+    targets.pick.setCurrentIndex(targets.pick.findData(c.fixed))
+    assert c.fixed[:10] in targets.pick.currentText()
+    assert c.fixed in targets.pick.toolTip() and not dlg.action
+    targets.start.click()
     assert dlg.dispute == (c.keys[1], FIX, "核對第二項", c.fixed)
 
 
-def test_no_later_commit_disables_review(qtbot, history):
+def test_two_range_issues_select_all_on_earlier_commit(qtbot, history, monkeypatch):
     c = history
-    dialog = CommitFixDialog(None, c.db.project(c.pid), dict(branch="main", end=c.tip))
-    qtbot.addWidget(dialog)
-    qtbot.waitUntil(lambda: not dialog.working, timeout=15000)
-    assert not dialog.start.isEnabled() and not dialog.pick.count()
+    dlg = ResultDialog(None, c.db, c.rid)
+    qtbot.addWidget(dlg)
+    panel = dlg.disputes
+    dlg.tabs.setCurrentWidget(panel)
+    dlg.show()
+    qtbot.waitUntil(panel.targets.pick.isEnabled, timeout=15000)
+    assert panel.batch.isVisible() and "全選" in panel.batch.text()
+    panel.targets.pick.setCurrentIndex(panel.targets.pick.findData(c.fixed))
+
+    def choose(batch):
+        batch.show()
+        assert batch.items.count() == 2 and c.fixed[:10] in batch.version.text()
+        batch.select_all.click()
+        assert not dlg.action and batch.checked() == c.keys and batch.start.isEnabled()
+        batch.start.click()
+        return batch.result()
+
+    monkeypatch.setattr(BatchReviewDialog, "exec", choose)
+    panel.batch.click()
+    assert dlg.action == "dispute"
+    assert dlg.dispute == (c.keys, FIX, dict.fromkeys(c.keys, ""), c.fixed)
+
+
+def test_no_later_commit_only_offers_original_and_workspace(qtbot, history):
+    c = history
+    rid = c.db.new_run(c.pid, RANGE, "核對新版", {"interval": [c.end, c.tip]})
+    client = cases.Fake(cases.review("BLOCK", [cases.finding()]), cases.review())
+    assert Pipeline(c.db, rid, client=client).execute() == "需處理"
+    dlg = ResultDialog(None, c.db, rid)
+    qtbot.addWidget(dlg)
+    dlg.tabs.setCurrentWidget(dlg.disputes)
+    dlg.show()
+    targets = dlg.disputes.targets
+    qtbot.waitUntil(targets.pick.isEnabled, timeout=15000)
+    assert {targets.pick.itemData(i) for i in range(targets.pick.count())} == {
+        "original",
+        "workspace",
+    }
+    assert not targets.more.isVisible()
 
 
 def test_other_branch_rejected_before_model_call(history):

@@ -485,6 +485,16 @@ class Store:
             pid,
         )
 
+    def has_review(self, pid):
+        return bool(
+            self.all(
+                """SELECT 1 FROM runs WHERE project=? AND mode IN ('審查變更','審查提交')
+                   AND (json_extract(result,'$.rounds[0].review_complete')=1
+                        OR json_type(result,'$.rounds[0].test') IS NOT NULL) LIMIT 1""",
+                pid,
+            )
+        )
+
     def delete_run(self, pid, rid):
         """Remove one report and its history without changing shared snapshots or waivers."""
         with self.connection(True) as db:
@@ -598,7 +608,8 @@ class Store:
     def tracked_review(self, branch):
         """Find the last decision or attempt for exactly this branch interval."""
         rows = self.all(
-            """SELECT id,state,json_extract(result,'$.policy') AS policy
+            """SELECT id,state,json_extract(result,'$.policy') AS policy,
+                      json_extract(result,'$.closure') AS closure
                FROM runs WHERE project=? AND mode='審查提交' AND
                ((parent=? AND target=? AND json_extract(result,'$.scope.kind')='range'
                  AND json_extract(result,'$.scope.branch')=?
@@ -648,7 +659,7 @@ class Store:
             ).rowcount:
                 raise Problem("待核對範圍已變更，未切換記憶版本。")
 
-    def follow(self, project, ref, snap, anchor, cards, done, learn):
+    def follow(self, project, ref, snap, anchor, cards, done, learn, *, keep_memory=True):
         """Only a verified branch tip may move the active baseline."""
         pid = project["id"]
         with self.connection(True) as db:
@@ -664,7 +675,10 @@ class Store:
             previous = db.execute(
                 "SELECT tip,learn,memory FROM branches WHERE project=? AND ref=?", (pid, ref)
             ).fetchone()
-            if previous and previous["tip"] == vid:
+            memory = previous["memory"] if previous else anchor or vid
+            if not keep_memory:
+                memory = vid
+            elif previous and previous["tip"] == vid:
                 learn = previous["learn"]
             db.execute(
                 """INSERT OR REPLACE INTO branches(project,ref,tip,anchor,learn,stamp,memory)
@@ -676,7 +690,7 @@ class Store:
                     anchor or vid,
                     int(learn),
                     now(),
-                    previous["memory"] if previous else anchor or vid,
+                    memory,
                 ),
             )
             self._merge_memory(db, vid, cards, done)
@@ -736,6 +750,27 @@ class Store:
                 raise Problem("待核對範圍已改變，請選擇最新的範圍。")
             db.execute("UPDATE runs SET state='已核對',updated=? WHERE id=?", (now(), rid))
 
+    def close_items(self, rid):
+        """Close the task only. Never advance branch memory or publish a revision."""
+        from .disputes import can_close_items
+
+        with self.connection(True) as db:
+            row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+            if not row:
+                raise Problem("找不到此任務，請重新整理。")
+            result = json.loads(row["result"])
+            if not can_close_items(dict(row) | {"result": result}):
+                raise Problem("此任務目前無法逐項結案，請重新查看處理結果。")
+            result["closure"] = "items"
+            stamp = now()
+            db.execute(
+                "UPDATE runs SET state='已結案',result=?,updated=? WHERE id=?",
+                (dump(result), stamp, rid),
+            )
+            message = "已依逐項複核結果結案。專案記憶與待核對提交維持原狀。"
+            db.execute("INSERT INTO events(run,stamp,message) VALUES(?,?,?)", (rid, stamp, message))
+            return message
+
     def conclude(self, rid):
         from .baseline import project_ref
 
@@ -767,7 +802,7 @@ class Store:
                     raise Problem("基準分支或指定提交已變動，請重新審查。")
             elif not db.execute(
                 "SELECT id FROM projects WHERE id=? AND current=? AND ref=?",
-                (pid, row["parent"], scope["branch"]),
+                (pid, scope.get("baseline_id", row["parent"]), scope["branch"]),
             ).fetchone():
                 raise Problem("基準已變動，請重新審查。")
             db.execute(

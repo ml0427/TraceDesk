@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import test_engine as cases
+
 from tracedesk.disputes import adjudicate
 from tracedesk.files import Snapshot
 from tracedesk.review_evidence import finding_diff, reference_hits, source_context
@@ -28,7 +30,13 @@ def test_dispute_in_large_index_includes_original_change_and_test_caller():
 
     def ask(prompt, *_):
         prompts.append(prompt)
-        return dict(outcome="原判成立", reason="按原文核對", path="", quote="")
+        return cases.ruling_reply(
+            outcome="原判成立",
+            reason="測試仍呼叫已移除的建構子。",
+            path="src/test/java/RoutingTest.java",
+            quote=caller,
+            counterexample="測試傳入整數 4 建立 Channel，但新版只提供無參數建構子，無法編譯。",
+        )
 
     pipe = SimpleNamespace(
         r={"rounds": [{"test": None}]}, request="調整&#67;hannel()", opts={"rules": ""}, ask=ask

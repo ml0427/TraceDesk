@@ -2,87 +2,126 @@
 
 from html import escape
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QPlainTextEdit, QTextBrowser
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QListWidget,
+    QListWidgetItem,
+    QPlainTextEdit,
+    QTextBrowser,
+    QWidget,
+)
+from shiboken6 import isValid
 
-from .baseline import check_mainline, fix_tip
-from .changes import project_root
-from .disputes import FIX, item_level
+from .activity_view import ShortLine
+from .comparison import HeaderChoice
+from .disputes import FIX, RECHECK, item_level
 from .engine import check_request
-from .files import Problem, commit_page
-from .ui_kit import BLUE, DIM, GOLD, MINT, Job, btn, col, combo, info, label, put, row
+from .files import Problem
+from .reports import OBSERVATION_HEADING, observation_groups, observation_text
+from .review_targets import load_targets
+from .ui_kit import BLUE, DIM, GOLD, MINT, Job, btn, col, info, label, put, row
 
 
-class CommitFixDialog(QDialog):
-    def __init__(self, parent, project, scope):
-        super().__init__(parent)
-        self.setWindowTitle("複核已提交修正")
-        self.resize(620, 230)
-        self.project = project
-        self.scope = scope
-        self.next_oid = ""
-        self.pick = combo([])
-        self.pick.setAccessibleName("修正提交")
-        self.pick.setSizeAdjustPolicy(
-            self.pick.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+class ReviewTargets(QWidget):
+    """Load on first use. Only the start button submits the selected snapshot."""
+
+    chosen = Signal(str)
+
+    def __init__(self, db, run):
+        super().__init__()
+        self.db, self.run = db, run
+        self.cursor = ""
+        self.started = False
+        self.pick = HeaderChoice("複核版本")
+        self.pick.setPlaceholderText("請選擇複核版本")
+        self.pick.setEnabled(False)
+        self.start = btn(
+            "開始複核", self.submit, "primary", "使用 ChatGPT 訂閱，只核對選取的問題和版本。"
         )
-        self.status = label("", "muted", True)
-        self.more = btn("載入更早的提交", self.load)
-        self.start = btn("開始單項複核", self.accept, "primary")
-        branch = scope.get("target_branch") or scope["branch"]
-        put(
-            col(self, 10, 18),
-            label(f"原審查終點  ·  {branch}  ·  {scope['end'][:10]}", "section"),
-            label("選擇修正提交。只核對這一項，保留其他進度，不含未提交的修改。", "muted", True),
-            self.pick,
-            self.status,
-            put(row(), self.more, None, btn("取消", self.reject, "plain"), self.start),
-        )
-        self.load()
-
-    def load(self):
-        self.working = True
-        self.more.hide()
         self.start.setEnabled(False)
-        self.status.setText("正在讀取提交紀錄…")
-
-        def fetch(_):
-            root = project_root(self.project)
-            tip = self.next_oid or fix_tip(root, self.scope)
-            if not self.next_oid:
-                check_mainline(root, self.scope["end"], tip)
-            return commit_page(root, tip)
-
-        Job(self, fetch, self.loaded, self.failed)
-
-    def loaded(self, page):
-        rows, self.next_oid = page
-        for title, oid in rows:
-            if oid == self.scope["end"]:
-                self.next_oid = ""
-                break
-            self.pick.addItem(title, oid)
-            self.pick.setItemData(
-                self.pick.count() - 1, title + "\n" + oid, Qt.ItemDataRole.ToolTipRole
-            )
-        if self.next_oid == self.scope["end"]:
-            self.next_oid = ""
-        self.working = False
-        self.more.setVisible(bool(self.next_oid))
-        self.start.setEnabled(bool(self.pick.count()))
-        self.status.setText(
-            "最新提交在前。遠端分支使用本機已下載的紀錄。"
-            if self.pick.count()
-            else "目前沒有比原審查終點更新的提交。若尚未提交，請改用工作區複核。"
+        self.status = label("", "muted", True)
+        self.more = btn("載入更早的提交", lambda: self.load(self.cursor), "link")
+        self.more.hide()
+        self.refresh = btn("重新整理", self.load, "link", "重新讀取工作區和提交紀錄")
+        self.refresh.setEnabled(False)
+        put(
+            col(self, 3),
+            put(row(), label("複核版本", "section"), (self.pick, 1), self.start),
+            put(row(), (self.status, 1), self.more, self.refresh),
         )
+        self.pick.currentIndexChanged.connect(self.changed)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.started:
+            self.load()
+
+    def load(self, cursor=""):
+        self.started = True
+        self.pick.setEnabled(False)
+        self.start.setEnabled(False)
+        self.refresh.setEnabled(False)
+        self.more.hide()
+        self.status.setText("正在讀取複核版本…")
+        db, run = self.db, self.run
+        # Closing a report must not destroy a running worker. Main waits for its jobs on exit.
+        owner = self.window().parent() or QApplication.instance()
+        Job(
+            owner,
+            lambda _: load_targets(db, run, cursor),
+            lambda page: self.loaded(page, cursor),
+            self.failed,
+        )
+
+    def loaded(self, page, cursor):
+        if not isValid(self):
+            return
+        rows, default, self.cursor, message = page
+        selected = self.pick.currentData() if cursor else default
+        with QSignalBlocker(self.pick):
+            if not cursor:
+                self.pick.clear()
+            for title, value in rows:
+                self.pick.addItem(title, value)
+                tip = title if value in ("original", "workspace") else title + "\n" + value
+                self.pick.setItemData(self.pick.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+            self.pick.setCurrentIndex(self.pick.findData(selected) if selected else -1)
+        self.more.setVisible(bool(self.cursor))
+        self.refresh.setEnabled(True)
+        self.pick.setEnabled(bool(self.pick.count()))
+        self.changed()
+        if not cursor:
+            self.status.setToolTip(message)
+        if message:
+            if selected and selected not in ("original", "workspace"):
+                # Long branch names and subjects can hide the commit ID in the combo.
+                message = f"提交 {selected[:10]}  ·  {message}"
+            self.status.setText(message)
 
     def failed(self, error):
-        self.working = False
+        if not isValid(self):
+            return
         self.status.setText(str(error))
+        self.refresh.setEnabled(True)
 
-    def reject(self):
-        if not self.working:
-            super().reject()
+    def changed(self):
+        self.pick.setToolTip(self.pick.currentData(Qt.ItemDataRole.ToolTipRole) or "")
+        value = self.pick.currentData()
+        self.start.setEnabled(self.pick.isEnabled() and bool(value))
+        if not value:
+            self.status.setText("請選擇要複核的版本。")
+        elif value == "original":
+            self.status.setText("只核對原審查當時的內容，不含後續修改。")
+        elif value == "workspace":
+            self.status.setText("使用目前工作區的檔案，包含尚未提交的修改。")
+        else:
+            self.status.setText(f"只核對提交 {value[:10]} 的內容，不含工作區修改。")
+
+    def submit(self):
+        if self.start.isEnabled() and (value := self.pick.currentData()):
+            self.chosen.emit(value)
 
 
 def location(check, finding):
@@ -95,6 +134,19 @@ def caption(number, check, finding):
     place = location(check, finding).rsplit("/", 1)[-1]
     issue = " ".join(finding["issue"].split())
     return f"{number}   {issue[:60]}   ·   {check['role']}   ·   {place}"
+
+
+def review_source(rule):
+    branch = rule.get("review_branch")
+    head = (rule.get("review_head") or "")[:10]
+    target = rule.get("fix_target")
+    if target and target not in ("original", "workspace"):
+        return "  ·  ".join(filter(None, ("提交 " + target[:10], branch)))
+    workspace = rule["action"] == FIX
+    name = "複核當時工作區" if workspace else "原審查版本"
+    if workspace and head:
+        head = "HEAD " + head
+    return "  ·  ".join(filter(None, (name, branch, head)))
 
 
 class FindingDetail(QTextBrowser):
@@ -129,9 +181,7 @@ class FindingDetail(QTextBrowser):
         if not finding["path"]:
             self.technical.append(("批次摘要", "複核會依原批次和提及的方法查找相關檔案。"))
         for i, rule in enumerate(history):
-            source = "複核當時工作區" if rule["action"] == FIX else "原審查版本"
-            if rule.get("fix_target", "workspace") != "workspace":
-                source = "提交 " + rule["fix_target"][:10]
+            source = review_source(rule)
             if i == 0:
                 outcome = "尚未確認原判" if rule["outcome"] == "證據不足" else rule["outcome"]
                 self.summary.append((f"最近判斷（{source}）", outcome + "。 " + rule["reason"]))
@@ -143,12 +193,20 @@ class FindingDetail(QTextBrowser):
                     )
                 )
             for name, key in [
+                ("維持原判的反例", "counterexample"),
+                ("原需求或規範", "requirement"),
                 ("先前反證", "note"),
                 ("引文", "quote"),
                 ("Git 狀態", "git_evidence"),
             ]:
                 if value := rule.get(key):
                     self.technical.append((name, value))
+        if observations := observation_groups(history[:1]):
+            rows = []
+            for number, (subject, sources) in enumerate(observations.items(), 1):
+                rows.append(f"{number}．" + observation_text(*subject))
+                self.technical.append((f"觀察 {number} 的依據", "\n\n".join(sources)))
+            self.summary.append((OBSERVATION_HEADING, "\n\n".join(rows)))
         self.show_details(False)
 
     def full_text(self):
@@ -173,18 +231,31 @@ class FindingDetail(QTextBrowser):
 
 
 class BatchReviewDialog(QDialog):
-    def __init__(self, parent):
+    def __init__(self, parent, target, title):
         super().__init__(parent)
-        self.setWindowTitle("勾選多項複核  ·  循跡")
-        self.resize(720, min(540, self.screen().availableGeometry().height() - 48))
+        self.setWindowTitle("多項複核  ·  循跡")
+        screen = self.screen().availableGeometry()
+        self.resize(min(720, screen.width() - 48), min(550, screen.height() - 48))
+        self.target = target
+        self.version = ShortLine()
+        self.version.setObjectName("mint")
+        if target not in ("workspace", "original"):
+            # Keep the commit ID visible even when the branch name alone fills the row.
+            title = f"提交 {target[:10]}  ·  " + title.replace("  ·  " + target[:10], "", 1)
+        self.version.show_text(title)
         self.drafts = parent.drafts
         self.options = parent.options
+        self.select_all = btn("全選", lambda: self.set_all(True))
+        self.clear_all = btn("取消全選", lambda: self.set_all(False), "link")
+        self.count = label("", "mint")
         self.items = QListWidget()
         self.items.setAccessibleName("勾選要逐項複核的問題")
         self.items.setTextElideMode(Qt.TextElideMode.ElideRight)
         for key, (check, finding) in self.options.items():
             item = QListWidgetItem(caption(parent.numbers[key], check, finding))
-            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setCheckState(
+                Qt.CheckState.Checked if key in parent.batch_keys else Qt.CheckState.Unchecked
+            )
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(location(check, finding) + "\n" + finding["issue"])
             self.items.addItem(item)
@@ -193,28 +264,29 @@ class BatchReviewDialog(QDialog):
         self.preview.setAccessibleName("目前查看的問題")
         self.preview.setMaximumHeight(78)
         self.note = QPlainTextEdit()
-        self.note.setAccessibleName("本項修正說明")
+        self.note.setAccessibleName("本項複核說明")
         self.note.setMaximumHeight(80)
-        self.note.setPlaceholderText("本項修正說明（選填）。填寫說明不會自動勾選。")
+        self.note.setPlaceholderText("本項複核說明（選填）。填寫說明不會自動勾選。")
         self.start = btn("開始逐項複核", self.submit, "primary")
-        self.start.setEnabled(False)
-        self.count = label("已勾選 0 項", "mint")
         put(
             col(self, 8, 14),
+            put(row(), label("複核版本", "section"), (self.version, 1)),
             label(
-                "請勾選至少兩項。AI 會逐項檢查最新工作區，每項都會使用訂閱額度。其他進度保留。",
+                "請勾選至少兩項。按「開始逐項複核」後，每項都會使用訂閱額度。",
                 "muted",
                 True,
             ),
+            put(row(), self.select_all, self.clear_all, None, self.count),
             (self.items, 1),
             self.preview,
             self.note,
-            put(row(), self.count, None, btn("取消", self.reject, "plain"), self.start),
+            put(row(), None, btn("取消", self.reject, "plain"), self.start),
         )
         self.items.currentItemChanged.connect(self.select)
         self.items.itemChanged.connect(self.update_count)
         self.note.textChanged.connect(self.save_note)
         self.items.setCurrentRow(parent.pick.currentIndex())
+        self.update_count()
 
     def select(self, item, _):
         if not item:
@@ -236,9 +308,18 @@ class BatchReviewDialog(QDialog):
             if (item := self.items.item(i)).checkState() == Qt.CheckState.Checked
         ]
 
+    def set_all(self, checked):
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        with QSignalBlocker(self.items):
+            for i in range(self.items.count()):
+                self.items.item(i).setCheckState(state)
+        self.update_count()
+
     def update_count(self):
         count = len(self.checked())
-        self.count.setText(f"已勾選 {count} 項")
+        self.count.setText(f"已勾選 {count} / {self.items.count()} 項")
+        self.select_all.setEnabled(count < self.items.count())
+        self.clear_all.setEnabled(bool(count))
         self.start.setEnabled(count >= 2)
 
     def submit(self):
@@ -254,5 +335,6 @@ class BatchReviewDialog(QDialog):
                 info(self, exc)
                 self.note.setFocus()
                 return
-        self.dispute = (keys, FIX, notes)
+        action = RECHECK if self.target == "original" else FIX
+        self.dispute = (keys, action, notes, self.target)
         self.accept()

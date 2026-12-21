@@ -126,10 +126,10 @@ def test_replacing_an_interrupted_queue_needs_confirmation_and_restores_notes(
     assert panel.note.toPlainText() == "第二項說明"
     replies = iter([False, True])
     monkeypatch.setattr("tracedesk.panels.confirm", lambda *a: next(replies))
-    panel.send(FIX)
+    panel.send(FIX, "workspace")
     assert not finished
-    panel.send(FIX)
-    assert finished == ["dispute"] and dialog.dispute == (keys[1], FIX, "第二項說明")
+    panel.send(FIX, "workspace")
+    assert finished == ["dispute"] and dialog.dispute == (keys[1], FIX, "第二項說明", "workspace")
 
 
 def test_impossible_location_does_not_count_as_a_confirmed_error(project):

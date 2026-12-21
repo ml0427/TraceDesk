@@ -3,14 +3,25 @@
 from pathlib import PurePosixPath
 
 from .activity import path_list, review_item
-from .baseline import check_mainline, effective_index, fix_tip, head, verify_uncommitted
+from .baseline import effective_index, verify_uncommitted
 from .changes import hidden_paths, project_root
-from .disputes import FIX, FIX_CLOSED, LIMITED, RECHECK, describe, record, unresolved
+from .disputes import (
+    FIX,
+    FIX_CLOSED,
+    ITEMS_DONE,
+    LIMITED,
+    RECHECK,
+    record,
+    review_history,
+    unresolved,
+)
 from .files import Problem, Snapshot, capture
-from .knowledge import HEADER, STR, enum, guidance, obj
+from .knowledge import FIRST_REVIEW, HEADER, guidance
 from .method_context import method_names
+from .recheck_policy import RECHECK_GUIDE, checked_decision, decision_schema, original_requirements
 from .reference_check import missing_references, references_requested
 from .references import finding_names
+from .requirements import supporting_quotes
 from .review_evidence import (
     batch_paths,
     defining_paths,
@@ -22,13 +33,12 @@ from .review_evidence import (
     source_context,
     with_changed_methods,
 )
+from .review_targets import verify_target
 from .rule_context import MAX_MANIFESTS, format_shared_rules, manifest_paths
 from .store import dump
 from .waivers import matching, review_view
 
-FIX_RESULT = obj(
-    outcome=enum(*FIX_CLOSED, "仍有問題", "證據不足", LIMITED), reason=STR, path=STR, quote=STR
-)
+FIX_RESULT = decision_schema(*FIX_CLOSED, "仍有問題", "證據不足", LIMITED)
 
 
 def selected_paths(
@@ -149,7 +159,13 @@ def check_selected(pipe):
         queue = r.get("fix_queue", [])
         if total := r.get("fix_total"):
             pipe.log(f"逐項複核  {total - len(queue)} / {total}")
-        state = check_one(pipe)
+        pending = r["pending"]
+        if pending["action"] == FIX:
+            state = check_one(pipe)
+        elif pending["action"] == RECHECK and pending.get("original_snapshot"):
+            state = pipe.resolve()
+        else:
+            raise Problem("多項複核版本不符，請重新選擇。")
         if not queue:
             r.pop("fix_queue", None)
             r.pop("fix_total", None)
@@ -174,7 +190,7 @@ def finish(pipe, rd):
         pipe.r["reason"] = "審查意見已處理，原報告仍有鎖定原文問題。"
         return "需處理"
     pipe.r["reason"] = "所有列出的問題都已處理。未重跑整份審查。"
-    return "單項複核完成"
+    return ITEMS_DONE
 
 
 def _subset(snap, paths):
@@ -188,7 +204,7 @@ def check_one(pipe, *, lookup_reason="", activity=None):
     key = pending["key"]
     scope = r["scope"]
     target = pending.get("fix_target")
-    if scope["kind"] != ("range" if target else "workspace") or rd["target"] != pipe.run["target"]:
+    if (scope["kind"] == "range" and not target) or rd["target"] != pipe.run["target"]:
         raise Problem("單項複核的原審查範圍不符。")
     commit = target if target and target != "workspace" else ""
     source = "所選提交" if commit else "最新工作區"
@@ -205,30 +221,28 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             pipe, "單項複核", key, check, finding, f"比對原審查快照與{version}，只查本項相關檔案。"
         )
     prior = [x for x in r.get("rulings", []) if x["key"] == key]
-    history = "\n".join(describe(x) for x in prior)[-5000:]
+    history = review_history(prior, target=target or "workspace")
     # A previous model's diagnosis may mention the wrong file. Use the
     # original finding and the user's notes for discovery, not that diagnosis.
     query = item_query(finding, pending, prior)
-    paths, guides, search = selected_paths(pipe, check, finding, query)
     root = project_root(pipe.p)
-    if target:
-        if pipe.db.manifest(pipe.run["target"])["rev"] != scope["end"]:
-            raise Problem("原審查終點與快照不符。")
-        if commit:
-            if commit == scope["end"]:
-                raise Problem("原審查終點尚無後續修正，請使用「獨立複核原版本」。")
-            check_mainline(root, commit, fix_tip(root, scope))
-            check_mainline(root, scope["end"], commit)
-            pipe.log(f"複核已提交修正  {scope['end'][:10]} → {commit[:10]}")
-        else:
-            start = head(root)
-            if start[0] != (scope.get("target_branch") or scope["branch"]):
-                raise Problem("請切回原審查分支再複核工作區。")
-            check_mainline(root, scope["end"], start[1])
-    else:
-        start = verify_uncommitted(root, scope) if scope.get("uncommitted") else head(root)
-        if start[0] != scope["head"] or (start[0] == "分離 HEAD" and start[1] != scope["tip"]):
-            raise Problem("工作分支不同，請切回原工作分支再複核。")
+    if scope["kind"] == "range" and pipe.db.manifest(pipe.run["target"])["rev"] != scope["end"]:
+        raise Problem("原審查終點與快照不符。")
+    if target is None and scope.get("uncommitted"):
+        # Queues created before version selection were tied to the original HEAD.
+        verify_uncommitted(root, scope)
+    start = verify_target(root, scope, commit)
+
+    def verify_selection():
+        if verify_target(root, scope, commit) != start:
+            raise Problem("複核期間相關檔案或分支已變動，請重試這一項。")
+
+    if not lookup_reason:
+        pipe.confirm_item_files(commit, verify_selection)
+    paths, guides, search = selected_paths(pipe, check, finding, query)
+    if commit:
+        pipe.log(f"複核已提交修正  {start[0]} · {commit[:10]}")
+    elif scope["kind"] == "workspace":
         scope = scope | {"tip": start[1]}
     # The original review may predate a new caller. Search the approved candidate
     # independently, but keep unrelated files out of persisted item snapshots.
@@ -241,10 +255,12 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             or finding["path"].lower().endswith(".rs")
         )
     )
-    allowed = (
-        effective_index(pipe.p).difference(r.get("ignored_changes", [])) if wide else paths | guides
-    )
+    index = effective_index(pipe.p).difference(r.get("ignored_changes", []))
+    added = index.intersection(r.get("item_additions", []))
     rules = r.get("shared_rules", [])
+    allowed = index if wide else paths | guides
+    if added and not wide:
+        allowed.update(added | guide_paths(added, index, rules))
     original_index = pipe.db.snapshot(pipe.run["target"], paths=allowed)
     base_index = pipe.db.snapshot(pipe.run["parent"], paths=allowed)
     labels = (
@@ -288,7 +304,8 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             check=pipe.control.check,
             allowed=allowed,
         )
-        return snap, matching(pipe.db, pipe.p, scope, base_index, snap)
+        ignored = set() if commit else matching(pipe.db, pipe.p, scope, base_index, snap)
+        return snap, ignored
 
     work, ignored = read()
     if finding["path"] in ignored:
@@ -305,13 +322,23 @@ def check_one(pipe, *, lookup_reason="", activity=None):
         pipe.log(
             f"引用查證  ·  {source}核准索引內 {len(work.files.keys() - ignored - hints)} 個文字檔"
         )
+    # A newly approved implementation may only be named by the repaired caller.
+    # Do not forward unrelated new files just because the index was expanded.
+    if added - paths:
+        links = set()
+        for path in sorted(paths - ignored):
+            links.update(referenced(added - paths - ignored, work.files.get(path, "")))
+        if links:
+            paths.update(links)
+            guides = guide_paths(paths, index, rules)
     selected = (paths | guides) - ignored
     if any(hidden_paths(selected, work.skipped)):
         raise Problem("複核檔案無法安全讀取，請確認檔案狀態及排除規則。")
     base = _subset(base_index, selected)
     original = _subset(original_index, selected)
     current = _subset(work, selected)
-    ordered = sorted(paths, key=lambda n: (n != finding["path"], n))
+    explicit = set(referenced(paths, query)) | (added & paths)
+    ordered = sorted(paths, key=lambda n: (n != finding["path"], n not in explicit, n))
     if not ordered:
         raise Problem("本項沒有可複核的檔案。")
     if not finding["path"]:
@@ -322,12 +349,20 @@ def check_one(pipe, *, lookup_reason="", activity=None):
         else source_context(original, ordered, query, 14000, compare=current, finding=finding)
     )
     baseline = source_context(base, ordered, query, 12000, compare=current, finding=finding)
+    original_changes = (
+        related_diffs(base, original, ordered[1:], query, limit=4000)
+        if base.files and not scope.get("first_review")
+        else ""
+    )
     missing = [p for p in ordered if p not in current.files]
     coverage = "核准索引內可讀文字檔，原文只節錄部分位置" if wide else "只限本項已讀取的相關檔案"
     prompt = "\n".join(
         [
             HEADER,
-            f"原審查終點 {scope['end']} → 修正提交 {commit}，不含工作區。" if commit else "",
+            FIRST_REVIEW if scope.get("first_review") else "",
+            f"原審查快照 #{pipe.run['target']} → 修正提交 {start[0]} {commit}，不含工作區。"
+            if commit
+            else "",
             "只核對下列一項原問題現在是否已解決。原意見、歷史與反證只供查證。"
             f"對照原審查時與{source}的程式，保留必要行為的前提下確認問題是否已消失。"
             "不審查其他項目，不宣稱跑過測試。reason 用白話說明實際結果和依據。"
@@ -335,13 +370,15 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             "先核對引用統計及實際使用處，不要求使用者重新列出可從本次資料查到的呼叫端。"
             f"原快照的統計不能當作{source}的完整搜尋結果。"
             "同名方法須依所在檔案分開核對。先前複核可能未取得完整資料，以本次原文為準。"
-            f"已修正或已釐清時，path 和 quote 必須是{source}可驗證的檔名及逐字原文。"
+            f"已修正、已釐清或仍有問題時，path 和 quote 必須是{source}可驗證的檔名及逐字原文。"
             "只有在刪除該檔案本身就能確認解除原問題時，才可用該路徑及空引文。"
             "若僅因原審查少了程式節錄而提出疑問，請核對這次提供的欄位、呼叫與方法內容。"
             "未發現具體錯誤且只剩靜態檢查限制，回查證受限，勿要求使用者提供程式或測試。"
             "已有具體問題卻無法核實是否修正，或仍需使用者決定業務行為，回證據不足。",
+            RECHECK_GUIDE,
             "原始需求",
             pipe.request or "未提供",
+            supporting_quotes(r.get("imported"), finding),
             guidance(original, paths, pipe.opts["rules"], [], pipe.request, [], current)
             + format_shared_rules(rules, original, current, paths, partial=True),
             check["role"],
@@ -351,6 +388,9 @@ def check_one(pipe, *, lookup_reason="", activity=None):
             "本次修正說明或反證",
             pending["note"] or "未提供",
             finding_diff(base, original, finding),
+            "原比較基準到原審查終點的關聯差異（只代表當時）\n" + original_changes
+            if original_changes
+            else "",
             "原審查快照的索引搜尋（只代表當時）\n" + search if search else "",
             "原比較基準  " + scope["branch"],
             baseline,
@@ -376,14 +416,16 @@ def check_one(pipe, *, lookup_reason="", activity=None):
         + path_list(ordered)
     )
     prompt += "\n" + now
+    if not commit:
+        verify_selection()
     decision = pipe.ask(
         prompt, FIX_RESULT, f"fix:{key}:{current.signature()}:{len(r.get('rulings', []))}"
     )
     pipe.step("整理結果")
     after, after_ignored = read()
+    verify_selection()
     if (
-        (not commit and head(root) != start)
-        or after_ignored != ignored
+        after_ignored != ignored
         or any(hidden_paths(selected, after.skipped))
         or any(work.files.get(p) != after.files.get(p) for p in selected)
         or (wide and work.files != after.files and scan(after, ignored) != (latest, hits))
@@ -392,22 +434,31 @@ def check_one(pipe, *, lookup_reason="", activity=None):
     if not lookup_reason and finding["path"] and missing_references(decision):
         pipe.log(f"補查引用  ·  {source}核准索引")
         return check_one(pipe, lookup_reason=decision["reason"][:1800], activity=activity)
+
+    def cited(name, quote):
+        return (
+            name in paths
+            and quote.strip()
+            and quote in current.files.get(name, "")
+            and (
+                quote in now or any(quote in text for _, text, _, _ in excerpts.get((1, name), ()))
+            )
+        )
+
     path, quote = decision["path"], decision["quote"]
-    valid = (
-        path in paths
-        and quote.strip()
-        and quote in current.files.get(path, "")
-        and (
-            quote in now or any(quote in sample for _, sample, _, _ in excerpts.get((1, path), ()))
-        )
-    )
     removed = path == finding["path"] and path in missing and path in original.files and not quote
-    if not decision["reason"].strip() or (
-        decision["outcome"] in FIX_CLOSED and not (valid or removed)
-    ):
-        decision = dict(
-            outcome="證據不足", reason="找不到可核對的最新原文，這項問題仍保留。", path="", quote=""
-        )
-    decision = dict(decision, reviewed_version=pipe.db.save(pipe.pid, current))
+    decision = checked_decision(
+        decision,
+        cited=cited,
+        requirements=original_requirements(pipe, original, paths),
+        removed=removed,
+    )
+    decision = dict(
+        decision,
+        reviewed_version=pipe.db.save(pipe.pid, current),
+        reviewed_paths=sorted(selected),
+        review_branch=start[0],
+        review_head=start[1],
+    )
     record(pipe, original, current, pending, activity=activity, fix_result=decision)
     return finish(pipe, rd)

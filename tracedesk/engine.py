@@ -6,10 +6,12 @@ from pathlib import PurePosixPath
 
 from .activity import Activity, batch_result, review_batch, review_item
 from .baseline import (
+    can_inherit,
     candidates,
     check_index,
     describe,
     effective_index,
+    first_version,
     freeze_workspace,
     index_paths,
     inherited,
@@ -22,7 +24,7 @@ from .baseline import (
     verify_uncommitted,
 )
 from .bridge import Codex, Control, validate
-from .changes import StaleReview, project_root, verify
+from .changes import StaleItem, StaleReview, project_root, verify
 from .disputes import (
     ACTION_STATES,
     CONFIRM,
@@ -44,8 +46,9 @@ from .disputes import (
     review_complete,
     unresolved,
 )
-from .files import SECRET, Problem, Stopped, capture, digest, resolve_ref
+from .files import SECRET, Problem, Snapshot, Stopped, capture, digest, resolve_ref
 from .knowledge import (
+    FIRST_REVIEW,
     MEMORY,
     REVIEW,
     batches,
@@ -55,8 +58,10 @@ from .knowledge import (
     memory_prompt,
     review_prompt,
 )
+from .memory_state import matching_cards
 from .reference_check import check_references
 from .references import ReferenceSearch, batch_references
+from .requirements import supporting_quotes
 from .rereview import context as previous_questions
 from .rule_context import format_shared_rules
 from .single_review import check_selected, item_paths
@@ -127,13 +132,14 @@ def requirements(settings):
     return text
 
 
-def verify_scope(store, run, p, check=lambda: None, *, paths=None):
+def verify_scope(store, run, p, check=lambda: None, *, paths=None, item_version=None):
     r = run["result"]
     scope = r.get("scope")
     if run["mode"] not in REVIEW_MODES or not scope:
         raise Problem("舊版任務僅保留紀錄，請重新審查目前工作區。")
     settings = p["settings"]
-    legacy = not policy_matches(r, settings)
+    item_extension = paths is not None and r.get("item_policy") == relevant_settings(settings)
+    legacy = not (policy_matches(r, settings) or item_extension)
     if legacy:
         # Only a completed pre-index review can use the old settings fingerprint.
         # Require the exact original scope, then run all normal acceptance checks.
@@ -154,15 +160,21 @@ def verify_scope(store, run, p, check=lambda: None, *, paths=None):
     if scope["kind"] != "range":
         if p["ref"] != project_ref(scope):
             raise Problem("基準分支已變更，請重新審查。")
-        if scope.get("pinned"):
-            if store.manifest(run["parent"])["rev"] != scope["base"]:
-                raise Problem("指定的基準提交與審查快照不符。")
-        elif p["current"] != run["parent"]:
-            raise Problem("基準分支已變更，請重新審查。")
         if paths is not None:
             scope = item_scope(p, scope)
+        baseline = scope.get("baseline_id", run["parent"])
+        if scope.get("pinned"):
+            saved = store.manifest(baseline)
+            if saved["project"] != p["id"] or saved["rev"] != scope["base"]:
+                raise Problem("指定的基準提交與審查快照不符。")
+        elif p["current"] != baseline and not (
+            item_extension
+            and scope.get("base")
+            and store.manifest(p["current"])["rev"] == scope["base"]
+        ):
+            raise Problem("基準版本已更新，原報告無法代表最新版本。")
         verify_branch(p, scope)
-        frozen = store.snapshot(run["target"], paths=paths)
+        frozen = store.snapshot(item_version or run["target"], paths=paths)
         pending = set() if legacy else None
         current = capture(
             project_root(p),
@@ -173,7 +185,12 @@ def verify_scope(store, run, p, check=lambda: None, *, paths=None):
         )
         if pending:
             raise StaleReview("舊版審查後出現未納入索引的檔案，請確認範圍後重新審查。")
-        verify(frozen, current, effective_index(p) if paths is None else paths)
+        try:
+            verify(frozen, current, effective_index(p) if paths is None else paths)
+        except StaleReview as exc:
+            if paths is not None:
+                raise StaleItem("此項相關檔案已變動，上次核對的內容已過期。") from exc
+            raise
         ignored = set(r.get("ignored_changes", []))
         if paths is not None:
             ignored.intersection_update(paths)
@@ -187,7 +204,7 @@ def verify_scope(store, run, p, check=lambda: None, *, paths=None):
 def proposals(key, action, note):
     if isinstance(key, list):
         if (
-            action != FIX
+            action not in (FIX, RECHECK)
             or len(key) < 2
             or not all(isinstance(k, str) for k in key)
             or len(set(key)) != len(key)
@@ -235,16 +252,23 @@ def submit_dispute(store, rid, key, action, note, fix_target=None):
             raise Problem("只有待確認的問題可以確認符合需求。")
     r.pop("fix_queue", None)
     r.pop("fix_total", None)
-    if action == FIX:
+    if action == FIX or queue:
         scope = r.get("scope", {})
-        if run["mode"] == RANGE and scope.get("kind") == "range":
-            if not isinstance(fix_target, str) or not fix_target or isinstance(key, list):
-                raise Problem("請選擇一項問題和要複核的修正版本。")
-            pending["fix_target"] = fix_target
-        elif (
-            run["mode"] != REVIEW_ONLY or scope.get("kind") != "workspace" or fix_target is not None
-        ):
+        if (run["mode"], scope.get("kind")) not in ((RANGE, "range"), (REVIEW_ONLY, "workspace")):
             raise Problem("請核對原審查範圍與修正版本。")
+        # Every queued item keeps the same explicit target, including on retry.
+        if action == RECHECK:
+            if fix_target != "original":
+                raise Problem("請選擇原審查版本。")
+            for item in (pending, *queue):
+                item["original_snapshot"] = True
+        elif run["mode"] == RANGE and not fix_target:
+            raise Problem("請選擇要複核的修正版本。")
+        elif fix_target is not None:
+            if not isinstance(fix_target, str) or not fix_target or fix_target == "original":
+                raise Problem("請確認複核版本。")
+            for item in (pending, *queue):
+                item["fix_target"] = fix_target
         r["pending"] = pending
         if queue:
             r["fix_queue"] = queue
@@ -266,6 +290,10 @@ def submit_dispute(store, rid, key, action, note, fix_target=None):
         verify(store.snapshot(run["target"]), workspace, effective_index(p))
         r["scope"] = scope
         r["policy"] = relevant_settings(p["settings"])
+    if fix_target is not None:
+        if action != RECHECK or fix_target != "original":
+            raise Problem("請確認複核版本。")
+        pending["original_snapshot"] = True
     paths, scope = pipe.verify_item(pending)
     if action == REMEMBER:
         validate_rule(
@@ -404,10 +432,14 @@ class Pipeline:
             self.log(f"只分析基準更新的 {len(paths)} 個新增或修改檔案。")
         elif self.r.get("memory_choice"):
             previous = self.db.memory_version(self.p)
-        # A manual selection can be newer than the tip's last sync. Merge the
-        # selected memory before skipping unchanged files, including on retries.
         if previous > 0 and previous != vid:
-            self.db.inherit_memory(vid, *inherited(self.db, previous, snap))
+            previous_rev = self.db.manifest(previous)["rev"]
+            if can_inherit(project_root(self.p), previous_rev, snap.rev):
+                self.db.inherit_memory(vid, *inherited(self.db, previous, snap))
+            else:
+                # Legacy manual retries can point backwards, even on the same branch.
+                paths = None
+                self.log("歷史版本僅使用該版已讀區段，重新分析其餘檔案。")
         cards = self.db.cards(vid)
         done = set(self.db.done(vid))
         todo = list(batches(snap, done, paths))
@@ -464,7 +496,10 @@ class Pipeline:
         if self.r.get("memory_review"):
             # Background reviews never expand the approved file index.
             return
-        paths -= set(self.opts.get("index_dismissed", []))
+        self.offer_files(paths, choice=self.r.get("workspace_selection"))
+
+    def offer_files(self, paths, *, choice=None, verify=None):
+        paths = paths.difference(self.opts.get("index_dismissed", []))
         if not paths:
             return
         answer = self.choose(frozenset(paths))
@@ -474,14 +509,32 @@ class Pipeline:
         selected, dismissed = answer
         if not (selected | dismissed) <= paths or selected & dismissed:
             raise Problem("請重新確認新增檔案。")
+        if verify:
+            verify()
         if selected or dismissed:
-            choice = self.r.get("workspace_selection")
             if choice and choice.get("uncommitted"):
                 verify_uncommitted(project_root(self.p), choice)
             self.db.decide_index(self.p, selected, dismissed)
             self.p = self.db.project(self.pid)
             self.opts = self.p["settings"]
         self.log(f"新增檔案 {len(paths)} 個，納入 {len(selected)} 個，其餘未讀取。")
+
+    def confirm_item_files(self, commit, verify):
+        """Only inspect paths on the chosen side. One decision covers a batch of items."""
+        if self.choose is None:
+            return
+        paths = candidates(self.db, self.p, [commit], self.control.check)
+        paths.difference_update(self.r.get("ignored_changes", []))
+        fresh = paths - self.discovered
+        self.discovered.update(paths)
+        before = self.opts
+        self.offer_files(fresh, verify=verify)
+        added = set(self.opts["file_index"]).difference(before["file_index"])
+        if added:
+            self.r["item_additions"] = sorted(added.union(self.r.get("item_additions", [])))
+            if self.item_policy_matches(before):
+                self.r["item_policy"] = relevant_settings(self.opts)
+            self.persist()
 
     def freeze_file_scope(self, old, source):
         # Avoid rewriting the entire manifest with every pipeline event.
@@ -615,6 +668,20 @@ class Pipeline:
                     raise Problem("基準分支有新提交，請重新審查。")
                 if pinned:
                     parent = self.db.save(self.pid, base)
+                elif (previous and previous.get("first_review")) or (
+                    self.r.get("first_review_if_clean")
+                    and not previous
+                    and work.files
+                    and base.files == work.files
+                    and not status["pending"]
+                    and first_version(self.db, self.p, oid, scope["tip"])
+                ):
+                    # Keep the real baseline for stale checks, and a separate empty
+                    # parent for the report, retries and individual rechecks.
+                    scope.update(
+                        first_review=True, baseline_id=parent, left="空白起點", right="第一版工作區"
+                    )
+                    parent = self.db.save(self.pid, Snapshot())
                 target = self.db.save(self.pid, work)
                 self.r["scope"] = scope
         self.r["policy"] = relevant_settings(self.opts)
@@ -622,12 +689,47 @@ class Pipeline:
         self.run = self.db.run(self.id)
         return parent, target
 
+    def item_policy_matches(self, settings):
+        # Explicit index additions during item review never authorize whole-report acceptance.
+        return policy_matches(self.r, settings) or self.r.get("item_policy") == relevant_settings(
+            settings
+        )
+
     def verify_item(self, pending):
         project = self.db.project(self.pid)
-        if not policy_matches(self.r, project["settings"]):
+        if not self.item_policy_matches(project["settings"]):
             raise StaleReview("索引、規範或鎖定內容已變更，請重新審查。")
-        paths = item_paths(self, pending) if self.r["scope"]["kind"] == "workspace" else None
-        scope = verify_scope(self.db, self.run, project, self.control.check, paths=paths)
+        if pending.get("original_snapshot") and pending["action"] == RECHECK:
+            check_index(self.db, project, self.run["parent"], self.run["target"])
+            paths = item_paths(self, pending) if self.r["scope"]["kind"] == "workspace" else None
+            return paths, self.r["scope"]
+        paths = None
+        version = None
+        if self.r["scope"]["kind"] == "workspace":
+            # A manual decision applies to the evidence the user just saw.
+            # Original-version rechecks and remembered waivers keep their own scope.
+            last = latest_rulings(self.r.get("rulings", [])).get(pending["key"])
+            if (
+                pending["action"] in (SKIP, DISMISS, RISK, CONFIRM)
+                and last
+                and last.get("action") == FIX
+                and last.get("reviewed_version")
+            ):
+                version = last["reviewed_version"]
+                saved = self.db.manifest(version)
+                allowed = effective_index(project)
+                # Older rulings only retained hashes for referenced paths, including deletions.
+                paths = set(saved["files"]) | set(
+                    last.get("reviewed_paths", last.get("hashes", {}))
+                )
+                if saved["project"] != self.pid or not paths or not paths <= allowed:
+                    raise Problem("上次單項複核的檔案不在目前索引範圍內。")
+                pending["decision_version"] = version
+            else:
+                paths = item_paths(self, pending)
+        scope = verify_scope(
+            self.db, self.run, project, self.control.check, paths=paths, item_version=version
+        )
         return paths, scope
 
     def go(self):
@@ -640,7 +742,7 @@ class Pipeline:
         self.persist(state="執行中")
         self.step("讀取快照")
         if pending := self.r.get("pending"):
-            if pending["action"] == FIX:
+            if pending["action"] == FIX or self.r.get("fix_total"):
                 return check_selected(self)
             return self.resolve()
         if needs_manual_import(self.run):
@@ -751,20 +853,23 @@ class Pipeline:
                 return "已略過"
         review_old = review_view(old, ignored)
         review_source = review_view(source, ignored)
-        memory = self.db.memory_version(self.p) if scope["kind"] == "workspace" else vid
-        cards = [
-            c
-            for c in self.db.cards(memory)
-            if c["path"] in review_old.files
-            and (memory == vid or c["hash"] == digest(review_old.files[c["path"]]))
-        ]
+        # Historical comparisons only use memory from their own frozen snapshot.
+        current = (
+            scope["kind"] == "workspace"
+            and vid == self.p["current"]
+            and not scope.get("project_ref")
+        )
+        memory = self.db.memory_version(self.p) if current else vid
+        cards = matching_cards(self.db, memory, {n: digest(t) for n, t in review_old.files.items()})
         guide_files = {
             n
             for n in old.files.keys() | source.files.keys()
             if PurePosixPath(n).name.casefold() in ("agents.md", "agents.override.md")
         }
         self.r["guides"] = sorted(guide_files)
-        self.r["rule_changes"] = sorted(guide_files.intersection(changed))
+        self.r["rule_changes"] = (
+            [] if scope.get("first_review") else sorted(guide_files.intersection(changed))
+        )
         self.log(
             f"已找到 {len(guide_files)} 份專案規範，另有 {len(self.opts['pins'])} 段鎖定原文。"
         )
@@ -773,11 +878,9 @@ class Pipeline:
             self.log(f"已帶入 {len(rules)} 條共用規範，依本次任務建立時的版本核對適用條件。")
         if self.r["rule_changes"]:
             self.log("規範本身有變更，保留原版與本次版本供核對，須由你確認。")
-        decisions = self.db.related_history(self.pid, changed)
-        rulings = self.db.rulings(self.p["id"])
+        decisions = self.db.related_history(self.pid, changed) if current else []
+        rulings = self.db.rulings(self.p["id"]) if current else []
         self.r["policy"] = relevant_settings(self.opts)
-        if scope["kind"] == "range":
-            decisions = []  # A later review is not evidence for an earlier commit.
         rd = {"number": 1, "checks": [], "ok": False, "target": target, "attempt": self.attempt}
         self.r["rounds"] = [rd]
         self.r.pop("passed", None)
@@ -902,6 +1005,8 @@ class Pipeline:
 
     def scope_notes(self, scope, paths):
         text = "\n比較方向  " + scope["left"] + " → " + scope["right"] + "\n"
+        if scope.get("first_review"):
+            text += FIRST_REVIEW + "\n"
         if scope.get("uncommitted"):
             text += (
                 f"只審查相對 HEAD {scope['base'][:10]} 的未提交淨差異，包含已暫存及未暫存修改。\n"
@@ -917,6 +1022,7 @@ class Pipeline:
             text += (
                 "僅採與這份差異有關的使用者要求。後續更正優先，勿把討論、引述或交接指令當規格。\n"
             )
+            text += supporting_quotes(self.r["imported"], self.request)
         if scope.get("unrelated"):
             text += "兩端共同祖先不明，不得推測誰改動了什麼。\n"
         upstream = sorted(set(paths).intersection(scope.get("upstream", [])))
@@ -932,7 +1038,7 @@ class Pipeline:
         return text
 
     def resolve(self):
-        if not policy_matches(self.r, self.opts):
+        if not self.item_policy_matches(self.opts):
             raise Problem("審查設定已變更，請重新審查。")
         rd = self.r["rounds"][-1]
         target = self.run["target"]
@@ -955,9 +1061,9 @@ class Pipeline:
             )
             paths, scope = self.verify_item(pending)
             old = self.db.snapshot(self.run["parent"], paths=paths)
-            proposal = self.db.snapshot(target, paths=paths)
+            proposal = self.db.snapshot(pending.get("decision_version", target), paths=paths)
             record(self, old, proposal, pending, activity=activity, scope=scope)
-        if any(
+        if not policy_matches(self.r, self.opts) or any(
             rule["action"] == FIX and rule["outcome"] in FIX_CLOSED
             for rule in self.r.get("rulings", [])
         ):

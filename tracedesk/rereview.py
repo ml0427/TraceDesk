@@ -11,12 +11,16 @@ def prepare(project, run, dispute=None):
     if run["project"] != project["id"] or scope.get("kind") != "workspace":
         raise Problem("請選擇同一個專案的工作區審查。")
     if project["ref"] != project_ref(scope):
-        raise Problem(f"請先切回原比較基準「{project_ref(scope)}」，再重新審查。")
+        raise Problem(f"請先在同步設定恢復原追蹤分支「{project_ref(scope)}」，再重新審查。")
     prior = dict(id=run["id"], branch=scope["branch"], base=scope["base"], questions=[])
     initial = {"prior_review": prior}
+    if scope.get("first_review"):
+        prior["first_review"] = True
     if scope.get("pinned"):
         # Recheck the latest work on the same branch against the original fixed commit.
         choice = dict(branch=scope["branch"], base=scope["base"], pinned=True, head=scope["head"])
+        if "project_ref" in scope:
+            choice["project_ref"] = scope["project_ref"]
         if scope.get("uncommitted"):
             choice.update(uncommitted=True, tip=scope["tip"])
         elif scope["head"] == "分離 HEAD":

@@ -16,6 +16,10 @@ class StaleReview(Problem):
     """The user may start a new review without changing the old result."""
 
 
+class StaleItem(StaleReview):
+    """Only this item's evidence changed. It can be checked against the workspace."""
+
+
 def hidden_paths(paths, skipped):
     """Include parent directories when a path is obscured by a link or another repo."""
     if not skipped:

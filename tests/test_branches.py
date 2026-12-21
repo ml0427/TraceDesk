@@ -1,6 +1,7 @@
 """Real Git fixtures. No network, user data, API calls, or subscription use."""
 
 import pytest
+import test_engine as cases
 
 from tracedesk.baseline import branches, current_base, default_branch, head, remote_status, sync
 from tracedesk.engine import LEARN, LOCAL, RANGE, REVIEW_ONLY, Pipeline, accept
@@ -123,7 +124,9 @@ def test_remember_exact_unstaged_edit_and_recheck_evidence(repo):
     class Recheck:
         def ask(self, prompt, *args):
             assert "未暫存" in prompt and "HEAD 無差異" in prompt
-            return dict(outcome="證據不足", reason="待人工判斷", path="", quote=""), {}
+            return cases.ruling_reply(
+                outcome="證據不足", reason="待人工判斷", path="", quote=""
+            ), {}
 
     rid = db.new_run(pid, REVIEW_ONLY, "檢查設定")
     assert Pipeline(db, rid, client=Block()).execute() == "需處理"
@@ -169,7 +172,9 @@ def test_current_item_uses_live_helpers_and_skips_other_files(repo):
         def ask(self, prompt, schema, *args):
             if schema == FIX_RESULT:
                 self.calls.append((prompt, schema))
-                return dict(outcome="已修正", reason="查證完成", path="b.py", quote="b=100"), {}
+                return cases.ruling_reply(
+                    outcome="已修正", reason="查證完成", path="b.py", quote="b=100"
+                ), {}
             answer, usage = super().ask(prompt, schema)
             if len(self.calls) == 1:
                 answer.update(

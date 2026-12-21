@@ -65,6 +65,95 @@ def test_blocked_review_keeps_original_memory_across_multiple_tips(repo):
     assert not db.claim_memory(db.project(pid))
 
 
+def test_historical_review_and_rereview_use_only_the_frozen_memory(repo):
+    from tracedesk.rereview import prepare
+
+    root, db, pid = repo
+    old = sync(db, pid)
+    git(root, "branch", "history")
+    branches.put(root, "b.py", "b=3\n")
+    tip = branches.commit(root, "later change")
+    current = sync(db, pid)
+
+    def remember(vid, title):
+        db.remember(
+            vid,
+            [
+                dict(
+                    path="a.py",
+                    title=title,
+                    category="業務邏輯",
+                    detail=title,
+                    quote="a=1",
+                    line=1,
+                    hash=db.manifest(vid)["files"]["a.py"],
+                )
+            ],
+            [],
+        )
+
+    remember(old["vid"], "舊版當時的說明")
+    remember(current["vid"], "僅新版才有的說明")
+    db.use_memory(db.project(pid), current["vid"], manual=True)
+    branches.put(root, "a.py", "a=9\n")
+    choice = dict(
+        pinned=True, branch="history", project_ref="main", head="main", base=old["oid"], tip=tip
+    )
+    run, client = branches.task(db, pid, workspace_selection=choice)
+    assert run["state"] == "待結案", run["result"].get("error")
+    prompts = "\n".join(p for p, _ in client.calls)
+    assert "僅新版才有的說明" not in prompts and "舊版當時的說明" in prompts
+    repeat = prepare(db.project(pid), run)
+    assert repeat["workspace_selection"]["project_ref"] == "main"
+    again, client = branches.task(db, pid, **repeat)
+    assert again["state"] == "待結案", again["result"].get("error")
+    accept(db, again["id"])
+    assert db.project(pid)["ref"] == "main" and db.memory_version(db.project(pid)) == current["vid"]
+
+
+def test_missing_branch_before_first_sync_needs_explicit_replacement(repo):
+    root, db, pid = repo
+    git(root, "switch", "-c", "alternate")
+    git(root, "branch", "-d", "main")
+    with pytest.raises(Problem, match="同步設定"):
+        sync(db, pid)
+    assert db.project(pid)["ref"] == "main"
+    assert sync(db, pid, "alternate")["ref"] == "alternate"
+
+
+@pytest.mark.parametrize("route", ["setting", "retry", "rollback"])
+def test_older_commit_never_inherits_newer_notes_or_coverage(repo, route):
+    root, db, pid = repo
+    old = sync(db, pid)
+    git(root, "branch", "earlier")
+    branches.put(root, "b.py", "b=23\n")
+    branches.commit(root, "update")
+    now = sync(db, pid)
+    vid = now["vid"]
+    card = cases.card("a=1") | dict(
+        path="a.py", title="新版說明", hash=db.manifest(vid)["files"]["a.py"]
+    )
+    db.remember(vid, [card], [u[-1] for u in units(db.snapshot(vid))])
+    db.use_memory(db.project(pid), vid, manual=True)
+    if route == "retry":
+        result, client = branches.task(
+            db, pid, LEARN, memory_choice=dict(branch="main", oid=old["oid"])
+        )
+        assert result["state"] == "完成", result["result"].get("error")
+        assert "a=1" in client.calls[0][0]
+    else:
+        if route == "rollback":
+            git(root, "switch", "earlier")
+            git(root, "branch", "-f", "main", old["oid"])
+            sync(db, pid)
+        else:
+            sync(db, pid, "earlier")
+        assert not db.done(old["vid"])
+    assert db.memory_version(db.project(pid)) == old["vid"]
+    assert not db.cards(old["vid"])
+    assert db.cards(vid) == [card]
+
+
 def test_new_commit_before_approval_does_not_advance_memory(repo):
     root, db, pid = repo
     original = setup_memory(db, pid)

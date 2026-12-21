@@ -372,28 +372,33 @@ def related(snap, paths, request):
     return sorted(snap.files, key=score)
 
 
-def guidance(snap, paths, rules, cards, request, decisions, working=None):
-    guides = []
+def applicable_guides(snap, paths):
     folders = {a for n in paths for a in PurePosixPath(n).parents}
     if not paths:
         folders = {PurePosixPath(".")}
+    lookup = {
+        n.casefold(): n
+        for n in snap.files
+        if n.lower().endswith(("agents.md", "agents.override.md"))
+    }
+    for folder in sorted(folders, key=lambda f: (len(f.parts), str(f))):
+        for filename in ["AGENTS.override.md", "AGENTS.md"]:
+            name = lookup.get(str(folder / filename).casefold())
+            if name is not None and snap.files[name].strip():
+                yield name, snap.files[name]
+                break
+
+
+def guidance(snap, paths, rules, cards, request, decisions, working=None):
+    guides = []
     # A new or locally edited rule must remain visible without silently replacing
     # the trusted rule. The application decides when the new version is accepted.
     for version, source in (("比較基準", snap), ("本次待審查版本", working)):
         if source is None:
             continue
-        lookup = {
-            n.casefold(): n
-            for n in source.files
-            if n.lower().endswith(("agents.md", "agents.override.md"))
-        }
-        for folder in sorted(folders, key=lambda f: (len(f.parts), str(f))):
-            for filename in ["AGENTS.override.md", "AGENTS.md"]:
-                name = lookup.get(str(folder / filename).casefold())
-                if name is not None and source.files[name].strip():
-                    if source is snap or source.files[name] != snap.files.get(name):
-                        guides.append(f"\n[{version}  {name}]\n" + source.files[name])
-                    break
+        for name, text in applicable_guides(source, paths):
+            if source is snap or text != snap.files.get(name):
+                guides.append(f"\n[{version}  {name}]\n" + text)
     text = (
         "\n手動規範\n"
         + (rules or "未設定")
@@ -504,6 +509,14 @@ def java_call_context(old, target, paths, diff, budget):
             pieces.append(piece)
             budget -= len(piece)
     return "".join(pieces)
+
+
+FIRST_REVIEW = (
+    "這是第一版審查，空白起點僅用於列出全部檔案，沒有舊版行為可供比較。"
+    "本版的適用 AGENTS.md 是專案規範，與使用者的手動規範一併核對。"
+    "依需求、規範和程式實際行為檢查具體問題，勿臆測退步、相容性或缺少變更授權。"
+    "不因缺少前一版而提出問題，before 留空。"
+)
 
 
 def review_prompt(role, request, guides, diff, paths, old, target, *, references=None):

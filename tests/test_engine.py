@@ -25,6 +25,7 @@ from tracedesk.engine import (
 from tracedesk.files import Stopped, capture
 from tracedesk.knowledge import REVIEW
 from tracedesk.reports import report
+from tracedesk.single_review import FIX_RESULT
 from tracedesk.store import Store
 
 
@@ -71,6 +72,27 @@ def finding():
     )
 
 
+def ruling_reply(*, outcome, reason, path, quote, counterexample=None):
+    if outcome in ("原判成立", "仍有問題"):
+        basis = "原條件重現"
+        if counterexample is None and quote:
+            counterexample = f"{path} 執行「{quote}」時，{reason}。"
+    elif outcome in ("確認誤判", "已修正", "已釐清"):
+        basis = "原問題已排除"
+    else:
+        basis = "尚未釐清"
+    return dict(
+        outcome=outcome,
+        reason=reason,
+        path=path,
+        quote=quote,
+        basis=basis,
+        counterexample=counterexample or "",
+        requirement="",
+        observations=[],
+    )
+
+
 class Fake:
     def __init__(self, *responses):
         self.responses = list(responses)
@@ -85,6 +107,13 @@ class Fake:
             raise value
         if callable(value):
             value = value()
+        # Expand only legacy rulings. Explicit model responses must reach validation unchanged.
+        if (
+            schema in (VERDICT, FIX_RESULT)
+            and isinstance(value, dict)
+            and value.keys() == {"outcome", "reason", "path", "quote"}
+        ):
+            value = ruling_reply(**value)
         return value, {"input_tokens": 400, "output_tokens": 100}
 
 
@@ -419,12 +448,19 @@ def respond(c, rid, action, fake, note="折扣優惠有調整", idx=0):
 
 
 def judgment(outcome="確認誤判"):
+    if outcome == "原判成立":
+        return ruling_reply(
+            outcome=outcome,
+            reason="實際只折抵兩元，未達三元。",
+            path="main.py",
+            quote="return price - 2",
+            counterexample="原價 100 元時收取 98 元，應收 97 元。",
+        )
     return dict(outcome=outcome, reason="確認候選折扣", path="main.py", quote="return price - 2")
 
 
 def test_single_review_preserves_twelve_other_findings(ctx, monkeypatch):
     from tracedesk.disputes import FIX
-    from tracedesk.single_review import FIX_RESULT
 
     (ctx.root / "other.py").write_text("unrelated_private_code")
     ctx.db.decide_index(ctx.db.project(ctx.pid), {"other.py"}, set())
@@ -497,7 +533,7 @@ def test_single_review_rejects_edits_during_call_and_can_retry(ctx):
     class Late:
         def ask(self, *args):
             ctx.file.write_text("return price - 4")
-            return dict(
+            return ruling_reply(
                 outcome="已修正", reason="有修正", path="main.py", quote="return price - 3"
             ), {}
 
@@ -505,7 +541,13 @@ def test_single_review_rejects_edits_during_call_and_can_retry(ctx):
     assert "複核期間" in ctx.db.run(rid)["result"]["error"]
     assert len(unresolved(ctx.db.run(rid)["result"]["rounds"][-1])) == 1
     fake = Fake(
-        dict(outcome="仍有問題", reason="未按原需求", path="main.py", quote="return price - 4")
+        ruling_reply(
+            outcome="仍有問題",
+            reason="未按原需求",
+            path="main.py",
+            quote="return price - 4",
+            counterexample="原價 100 元時收取 96 元，應收 97 元。",
+        )
     )
     assert Pipeline(ctx.db, rid, client=fake).execute() == "需處理"
     assert len(fake.calls) == 1 and "return price - 4" in fake.calls[0][0]
@@ -514,7 +556,6 @@ def test_single_review_rejects_edits_during_call_and_can_retry(ctx):
 @pytest.mark.parametrize("legacy", [True, False])
 def test_batch_review_uses_java_implementations_not_mime_type(ctx, legacy):
     from tracedesk.disputes import FIX
-    from tracedesk.single_review import FIX_RESULT
 
     root = ctx.root
     (root / "application.yml").write_bytes(b"do_not_select: 1")
@@ -598,7 +639,7 @@ def test_rereview_obeys_new_exclusion_and_original_branch(ctx):
     ctx.db.configure(ctx.pid, {}, patterns="/main.py")
     p = ctx.db.project(ctx.pid)
     assert not prepare(p, old)["prior_review"]["questions"]
-    with pytest.raises(Problem, match="原比較基準"):
+    with pytest.raises(Problem, match=f"同步設定.*原追蹤分支「{p['ref']}」"):
         prepare(p | {"ref": "other"}, old)
 
 

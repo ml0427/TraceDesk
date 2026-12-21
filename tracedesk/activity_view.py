@@ -18,7 +18,15 @@ from PySide6.QtWidgets import (
 
 from .activity_format import comparison, event_text, position
 from .brief import headline
-from .disputes import ACTION_STATES, WAITING, item_level, latest_rulings, unresolved
+from .disputes import (
+    ACTION_STATES,
+    ITEMS_DONE,
+    WAITING,
+    display_state,
+    item_level,
+    latest_rulings,
+    unresolved,
+)
 from .ui_kit import BLUE, DIM, GOLD, MINT, RED, btn, col, label, put, row, view
 
 
@@ -42,6 +50,10 @@ def conclusion(run):
         detail = r.get("error") or detail
         if not r.get("fix_total"):
             title = f"{r.get('stage') or run['mode']}未完成"
+    elif state == ITEMS_DONE:
+        detail = "點「查看結果」可直接確認結案。"
+    elif state == "已結案" and r.get("closure") == "items":
+        detail = "專案記憶與待核對提交維持原狀。"
     elif state == "待結案":
         detail = "請查看報告與差異，確認後再結案。"
     elif state == "已核對":
@@ -50,7 +62,13 @@ def conclusion(run):
         detail = ""
     elif r.get("remaining"):
         detail = f"還有 {r['remaining']} 批未讀，可在「專案記憶」繼續。"
-    return dict(title=title, detail=detail, outcome=state, stamp=run["updated"], stage=run["mode"])
+    return dict(
+        title=title,
+        detail=detail,
+        outcome=display_state(state),
+        stamp=run["updated"],
+        stage=run["mode"],
+    )
 
 
 def phase(event):
@@ -63,7 +81,7 @@ def phase(event):
 def status_color(status):
     if status in ("需修正", "失敗", "需處理", "中斷"):
         return RED
-    if status in ("待確認", "查證受限", "已停止", "已過期"):
+    if status in ("待結案", "待確認", "查證受限", "已停止", "已過期"):
         return GOLD
     return MINT
 

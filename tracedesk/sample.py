@@ -47,7 +47,7 @@ def create_demo(store):
     for name, source in SAMPLE.items():
         (root / name).write_bytes(source.encode())
     snap = capture(root)
-    pid = store.add(root, "購物車範例", "初始版本", "", snap)
+    pid = store.add(root, "購物車範例", "初始版本", "", snap, {"auto_memory": False})
     (root / "cart.py").write_bytes(
         SAMPLE["cart.py"]
         .replace("price * valid_quantity(quantity)", "price * quantity")

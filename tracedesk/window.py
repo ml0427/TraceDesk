@@ -37,13 +37,13 @@ from PySide6.QtWidgets import (
 
 from . import DISPLAY_VERSION
 from .activity_view import GoalCard, LiveRecord
-from .baseline import branch_sort_key, branches, remote_status, sync
+from .baseline import branch_ref, branches, first_review_size, remote_status, sync
 from .bridge import Codex, Control
-from .changes import StaleReview
+from .changes import StaleItem, StaleReview
 from .comparison import LOADING, Comparison, HeaderChoice, history
 from .conversation_summary import summarize
 from .dialogs import IntervalDialog, ProjectDialog, Settings
-from .disputes import ACTION_STATES, FIX, RECHECK, unresolved
+from .disputes import ACTION_STATES, FIX, ITEMS_DONE, RECHECK, display_state, unresolved
 from .engine import (
     LEARN,
     LOCAL,
@@ -56,8 +56,9 @@ from .engine import (
     stages,
     submit_dispute,
 )
-from .files import Problem, git_root
+from .files import Problem, git_root, resolve_ref
 from .index_dialog import IndexDialog
+from .memory_state import matching_cards
 from .memory_ui import MemoryNotice
 from .panels import History, Memory, ResultDialog, color
 from .reports import usage_text
@@ -228,7 +229,7 @@ class Dashboard(QWidget):
         super().__init__()
         self.owner = owner
         box = col(self, 12)
-        composer = frame()
+        self.composer = frame()
         self.note = label("", "muted")
         self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.import_btn = btn(
@@ -260,7 +261,7 @@ class Dashboard(QWidget):
         )
         self.prompt.textChanged.connect(self.update_source)
         put(
-            col(composer, 10, (16, 12, 16, 12)),
+            col(self.composer, 10, (16, 12, 16, 12)),
             self.prompt,
             line(),
             put(row(None, 8), (self.note, 1), self.expand, self.import_btn, self.go, self.preview),
@@ -319,7 +320,7 @@ class Dashboard(QWidget):
         self.footer.setMinimumWidth(0)
         self.footer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.more = btn("補齊記憶", owner.learn, "link")
-        put(box, composer, bottom, put(row(), (self.footer, 1), self.more))
+        put(box, self.composer, bottom, put(row(), (self.footer, 1), self.more))
         box.setStretch(1, 2)
         self.update_progress_layout()
         self.reset_progress()
@@ -342,16 +343,27 @@ class Dashboard(QWidget):
         super().resizeEvent(event)
         self.update_progress_layout()
 
+    def first_review_count(self):
+        compare = self.owner.compare
+        if not compare.workspace or compare.uncommitted or compare.base.currentIndex() != 0:
+            return 0
+        return (self.owner.baseline or {}).get("first_review_size", 0)
+
     def update_source(self):
         text = self.prompt.toPlainText().strip()
         if not text or text.startswith(LINK):
             self.imported = None
             self.original = ""
-        self.go.setText("整理摘要" if text.startswith(LINK) else "開始審查")
+        first = self.first_review_count()
+        self.go.setText(
+            "整理摘要" if text.startswith(LINK) else "審查第一版" if first else "開始審查"
+        )
         self.note.setToolTip("")
         compare = self.owner.compare
         self.note.setText(
-            "基準自動鎖定 HEAD"
+            f"沒有前一版，審查索引內 {first} 個文字檔"
+            if first
+            else "基準自動鎖定 HEAD"
             if compare.uncommitted
             else "含工作區修改"
             if compare.workspace
@@ -394,7 +406,7 @@ class Dashboard(QWidget):
             self.set_state("就緒")
 
     def set_state(self, state):
-        self.state.setText(state)
+        self.state.setText(display_state(state))
         self.state.setStyleSheet(
             "font-weight:700;color:" + (MINT if state == "就緒" else color(state))
         )
@@ -484,7 +496,8 @@ class Main(QMainWindow):
         self.control = None
         self.drafts = {}
         self.watching = False
-        self.baseline = None
+        self.baseline = self.tracked = None
+        self.tracking_names = ()
         self.remote_check = None
         self.remote_key = None
         self.closing = False
@@ -582,7 +595,7 @@ class Main(QMainWindow):
         self.shortcuts = [
             QShortcut(QKeySequence(k), self, activated=fn)
             for k, fn in [
-                ("Ctrl+Return", self.run_new),
+                ("Ctrl+Return", lambda: self.dash.composer.isVisible() and self.run_new()),
                 ("Ctrl+O", self.add),
                 ("Ctrl+M", self.compact),
                 ("Alt+Home", self.go_home),
@@ -611,7 +624,7 @@ class Main(QMainWindow):
             )
             self.tray.messageClicked.connect(self.restore)
             self.tray.show()
-        self.refresh(self.db.pref("selected"), home=self.db.pref("home", False))
+        self.refresh(self.db.pref("selected"), home=True)
         if check_login:
             QTimer.singleShot(0, self.login_check)
             self.updates.schedule()
@@ -634,10 +647,26 @@ class Main(QMainWindow):
             return
         self.nav[index].setChecked(True)
         self.pages.setCurrentIndex(index)
+        self.compare.setVisible(index == 0)
+        self.update_header()
         if index == 1:
-            self.memory.load()
+            self.memory.load(refresh_paths=True)
         if index == 2:
             self.history.load()
+
+    def update_header(self):
+        workbench = self.pages.currentIndex() == 0
+        self.remote.setVisible(workbench)
+        self.pending_btn.setVisible(
+            bool(
+                workbench
+                and self.baseline
+                and self.baseline.get("pending")
+                and self.compare.workspace
+                and not self.compare.uncommitted
+                and self.compare.base.currentIndex() == 0
+            )
+        )
 
     def show_workspace(self, active):
         self.home_button.setVisible(active)
@@ -653,6 +682,7 @@ class Main(QMainWindow):
             self.save_draft()
             self.suspended = (self.pid, self.rid)
         self.pid = self.rid = None
+        self.notice.reset()
         recent = self.welcome.recent
         recent.clear()
         for i in range(self.projects.count()):
@@ -729,10 +759,11 @@ class Main(QMainWindow):
         self.db.set_pref("selected", pid)
         p = self.db.project(pid)
         self.projects.setToolTip(p["root"] + "\nCtrl + O  選擇其他資料夾")
-        self.baseline = None
+        self.baseline = self.tracked = None
+        self.tracking_names = ()
         self.clear_remote()
         self.compare.reset(p["ref"])
-        self.notice.clear()
+        self.notice.reset()
         self.pending_btn.hide()
         d = self.dash
         d.prompt.clear()
@@ -758,7 +789,8 @@ class Main(QMainWindow):
         if rows:
             run = self.db.run(self.rid)
             d.append(
-                f"上次任務  #{self.rid}  {run['mode']}  ·  {run['state']}", ink=color(run["state"])
+                f"上次任務  #{self.rid}  {run['mode']}  ·  {display_state(run['state'])}",
+                ink=color(run["state"]),
             )
             d.usage.setText(usage_text(run["result"]))
         else:
@@ -778,7 +810,7 @@ class Main(QMainWindow):
         p = self.db.project(self.pid)
         opts = p["settings"]
         memory = self.db.memory_version(p)
-        cards = self.db.cards(memory)
+        cards = matching_cards(self.db, memory, self.db.manifest(p["current"])["files"])
         covered = bool(self.db.done(memory))
         last = self.db.last_memory(p["id"], p["current"])
         interrupted = last and last["state"] in ("已停止", "中斷", "失敗")
@@ -795,13 +827,13 @@ class Main(QMainWindow):
         if self.memory_complete:
             text += "   /   記憶已同步"
         elif manual:
-            text += "   /   手動選版"
+            text += "   /   手動更新"
         elif branch and branch["anchor"] != branch["tip"]:
             text += "   /   待核對提交"
         self.dash.footer.setText(text)
         self.dash.footer.setToolTip(text)
         if manual:
-            action = "選擇版本"
+            action = "管理記憶"
         elif self.memory_complete or (branch and branch["anchor"] != branch["tip"]):
             action = "查看記憶"
         elif covered:
@@ -831,8 +863,6 @@ class Main(QMainWindow):
         dlg = ProjectDialog(self, self.db, path, previous)
         if dlg.exec():
             self.refresh(dlg.pid)
-            if dlg.learn.isChecked() and not dlg.snap.rev:
-                self.begin(LEARN, "")
 
     def open_root(self):
         path = self.db.project(self.pid)["root"]
@@ -854,11 +884,13 @@ class Main(QMainWindow):
         self.refresh(home=True)
 
     def settings(self, index=0):
-        if self.busy or not self.pid:
+        if self.busy or self.watching or not self.pid:
             return
         dlg = Settings(self, self.db, self.pid)
         dlg.tabs.setCurrentIndex(index)
         if not dlg.exec():
+            if dlg.cleaned_versions and self.pages.currentIndex() == 1:
+                self.memory.load()
             return
         if dlg.action == "forget":
             self.remove_project(self.pid)
@@ -867,7 +899,11 @@ class Main(QMainWindow):
             if self.pages.currentIndex() == 1:
                 self.memory.load()
             self.dash.append("已更新專案設定。", ink=DIM)
-            self.watch(force=True)
+            name = dlg.tracking.currentData()
+            if name and name != dlg.p["ref"]:
+                self.watch(track=name, force=True, preference={"branch": name})
+            else:
+                self.watch(force=True)
 
     def learn(self):
         if self.busy or not self.pid:
@@ -941,10 +977,17 @@ class Main(QMainWindow):
         enabled = not self.busy and not self.watching
         self.memory.options.setEnabled(enabled and self.baseline is not None)
         self.notice.action.setEnabled(enabled)
+        self.notice.later.setEnabled(enabled)
+        self.config.setEnabled(enabled)
         self.compare.setEnabled(enabled)
         self.refresh_btn.setEnabled(enabled)
-        self.dash.go.setEnabled(enabled and self.baseline is not None)
-        self.dash.preview.setEnabled(enabled and self.baseline is not None)
+        ready = (
+            enabled
+            and self.baseline is not None
+            and (not self.baseline.get("missing_ref") or self.compare.uncommitted)
+        )
+        self.dash.go.setEnabled(ready)
+        self.dash.preview.setEnabled(ready)
 
     def run_new(self, local=False):
         if (
@@ -965,6 +1008,8 @@ class Main(QMainWindow):
             info(self, exc)
             return
         mode = LOCAL if local else RANGE if "interval" in params else REVIEW_ONLY
+        if self.dash.first_review_count():
+            params["first_review_if_clean"] = True
         self.begin(mode, request, initial=params)
 
     def import_link(self):
@@ -1041,8 +1086,8 @@ class Main(QMainWindow):
         return True
 
     def pending_review(self):
-        if self.baseline and self.baseline.get("pending"):
-            self.choose_interval(self.baseline["pending"] | {"branch": self.baseline["ref"]})
+        if self.tracked and self.tracked.get("pending") and not self.watching:
+            self.choose_interval(self.tracked["pending"] | {"branch": self.tracked["ref"]})
 
     def choose_interval(self, pending=None):
         if self.busy or not self.pid:
@@ -1192,8 +1237,13 @@ class Main(QMainWindow):
         if r.get("rounds"):
             d.flow.mark_round(r["rounds"][-1], r.get("rulings", []))
         d.usage.setText(usage_text(r) if self.active_mode != LOCAL else "本機盤點")
-        if state in (*ACTION_STATES, "待結案", "已過期", "已略過", "單項複核完成"):
-            d.append("點「查看結果」檢視報告與差異。", ink=GOLD)
+        if state in (*ACTION_STATES, "待結案", "已過期", "已略過", ITEMS_DONE):
+            hint = (
+                "逐項複核完成，點「查看結果」可確認結案。"
+                if state == ITEMS_DONE
+                else "點「查看結果」檢視報告與差異。"
+            )
+            d.append(hint, ink=GOLD)
             if state in ACTION_STATES and r.get("rounds") and unresolved(r["rounds"][-1]):
                 d.append("在「查看結果 → 處理爭議」核對問題、補充說明或選擇複核。", ink=BLUE)
         if self.active_mode == LEARN and state == "已停止":
@@ -1319,15 +1369,20 @@ class Main(QMainWindow):
         if run["result"].get("scope", {}).get("kind") != "workspace":
             info(self, exc)
             return
-        if dispute and dispute[1] == RECHECK:
+        if dispute:
+            if not isinstance(exc, StaleItem):
+                info(self, str(exc))
+                return
             if confirm(
                 self,
-                "工作區已變動",
-                "要用最新程式碼和剛才的反證，只複核選取的問題嗎？其他項目會保留原有進度。",
+                "這一項的相關檔案已變動",
+                "要使用 ChatGPT 訂閱，只複核這一項的最新程式碼嗎？"
+                "本次操作尚未套用，其他項目的進度會保留。",
                 FIX,
             ):
                 try:
-                    submit_dispute(self.db, run["id"], dispute[0], FIX, dispute[2])
+                    note = dispute[2] if dispute[1] == RECHECK else ""
+                    submit_dispute(self.db, run["id"], dispute[0], FIX, note)
                 except Problem as error:
                     info(self, error)
                     return
@@ -1363,6 +1418,23 @@ class Main(QMainWindow):
                 self.dash.record.finish(self.db.run(rid))
             self.history.load()
             self.schedule_memory()
+        if action == "close_items":
+            # This closes a historical task. Do not run the full acceptance or sync flow.
+            self.set_busy(True)
+
+            def closed(message):
+                self.set_busy(False)
+                if self.rid == rid:
+                    self.dash.set_state("已結案")
+                    self.dash.record.finish(self.db.run(rid))
+                    self.dash.append(message, ink=MINT)
+
+            def failed(message):
+                self.set_busy(False)
+                info(self, message)
+
+            Job(self, lambda _: self.db.close_items(rid), closed, failed)
+            return
         if action == "accept":
             update_memory = getattr(dlg, "update_memory", False)
             self.navigate(0)
@@ -1452,13 +1524,9 @@ class Main(QMainWindow):
                 prefs.pop("target", None)
                 prefs.pop("target_oid", None)
                 prefs["uncommitted"] = True
-            elif scope.get("kind") == "workspace" and scope.get("pinned"):
+            elif scope.get("kind") == "workspace" and scope.get("base"):
                 prefs = {"branch": scope["branch"], "base_oid": scope["base"]}
-            self.watch(
-                None if scope.get("uncommitted") else prefs.get("branch"),
-                force=True,
-                preference=prefs,
-            )
+            self.watch(force=True, preference=prefs)
             if run["request"]:
                 self.dash.imported = run["result"].get("imported")
                 self.dash.original = run["request"]
@@ -1470,6 +1538,7 @@ class Main(QMainWindow):
     def remember_comparison(self):
         if self.pid and self.baseline:
             self.db.set_pref(f"comparison:{self.pid}", self.compare.preference())
+            self.update_header()
             self.dash.update_source()
             self.schedule_memory()
 
@@ -1481,9 +1550,12 @@ class Main(QMainWindow):
             return
         name = self.branch.itemData(index)
         if name and (not self.baseline or name != self.baseline["ref"]):
-            self.watch(name, True)
+            prefs = self.compare.preference() if self.compare.data else {}
+            prefs.pop("base_oid", None)
+            prefs["branch"] = name
+            self.watch(force=True, preference=prefs)
 
-    def watch(self, name=None, force=False, preference=None, *, query_remote=False):
+    def watch(self, *, force=False, preference=None, query_remote=False, track=None):
         if self.busy or not self.pid or self.closing or QApplication.activeModalWidget():
             return
         if self.watching or (
@@ -1499,20 +1571,44 @@ class Main(QMainWindow):
         previous = self.baseline
         self.watching = True
         self.update_actions()
-        if name:
+        if track or (
+            preference is not None and preference.get("branch") != (previous or {}).get("ref")
+        ):
             self.pending_btn.hide()
             self.compare.base.status(LOADING)
         if preference is not None:
             self.compare.end.status(LOADING)
 
         def read(_):
-            data = sync(self.db, pid, name)
+            # Only a deliberate change in project settings may move the tracking branch.
+            tracked = sync(self.db, pid, track)
+            data = tracked.copy()
+            branch = prefs.get("branch")
+            if branch and tracked["oid"] and branch != tracked["ref"]:
+                data.update(ref=branch, project_ref=tracked["ref"], pending=None)
+                if branch in tracked["names"]:
+                    data["oid"] = resolve_ref(root, branch_ref(branch))
+                else:
+                    # Never silently compare against a different branch after deletion.
+                    data["missing_ref"] = True
             if prefs.get("branch") != data["ref"]:
                 prefs.pop("base_oid", None)
-            fields = ("names", "ref", "oid", "head", "tip")
-            if previous and not force and all(data.get(k) == previous.get(k) for k in fields):
-                return data, None
-            return data, history(root, data, prefs)
+            fields = ("names", "ref", "oid", "head", "tip", "project_ref")
+            reuse = previous and not force and all(data.get(k) == previous.get(k) for k in fields)
+            pages = None if reuse else history(root, data, prefs)
+            # Avoid reading the workspace of an established project just to open it.
+            data["single_version"] = (
+                previous.get("single_version", False)
+                if reuse
+                else not pages or (len(pages[0][0]) == 1 and not pages[0][1])
+            )
+            if (
+                data["single_version"]
+                and not prefs.get("uncommitted")
+                and not data.get("project_ref")
+            ):
+                data["first_review_size"] = first_review_size(self.db, pid, data)
+            return tracked, data, pages
 
         def release():
             self.watching = False
@@ -1526,7 +1622,8 @@ class Main(QMainWindow):
         def ready(result):
             if not release():
                 return
-            data, pages = result
+            self.tracked, data, pages = result
+            self.tracking_names = self.tracked["names"]
             self.baseline = data
             if pages is not None or not data["oid"]:
                 self.compare.update_choices(root, data, prefs, pages)
@@ -1537,7 +1634,7 @@ class Main(QMainWindow):
                 ):
                     self.db.set_pref(key, self.compare.preference())
             self.update_actions()
-            self.pending_btn.setVisible(bool(data["pending"]) and not self.compare.uncommitted)
+            self.update_header()
             p = self.db.project(pid)
             if not self.busy:
                 self.dash.update_source()
@@ -1545,12 +1642,21 @@ class Main(QMainWindow):
                 self.footer()
                 if not self.busy:
                     self.dash.append(
-                        "基準已同步  ·  " + data["ref"] + "  ·  " + data["title"], ink=MINT
+                        "專案基準已同步  ·  "
+                        + self.tracked["ref"]
+                        + "  ·  "
+                        + self.tracked["title"],
+                        ink=MINT,
                     )
-                if self.pages.currentIndex() == 1:
-                    self.memory.load()
+            if self.pages.currentIndex() == 1 and (data["changed"] or force):
+                self.memory.load(refresh_paths=force)
             remote_key = (pid, data["ref"], data["oid"])
-            allowed = data["oid"] and p["settings"]["remote"] and not self.compare.uncommitted
+            allowed = (
+                data["oid"]
+                and not data.get("missing_ref")
+                and p["settings"]["remote"]
+                and not self.compare.uncommitted
+            )
             if not allowed or self.remote_key != remote_key:
                 self.clear_remote()
             if allowed and query_remote:
@@ -1560,7 +1666,7 @@ class Main(QMainWindow):
         def fail(msg):
             if not release():
                 return
-            self.baseline = None
+            self.baseline = self.tracked = None
             self.notice.clear()
             self.clear_remote()
             self.compare.reset(
@@ -1571,9 +1677,8 @@ class Main(QMainWindow):
 
             def populate(names):
                 if self.pid == pid and not self.baseline:
-                    for n in sorted(names, key=branch_sort_key):
-                        self.branch.addItem(n, n)
-                    self.branch.setEnabled(bool(names))
+                    self.tracking_names = names
+                    self.branch.status("請到同步設定確認追蹤分支")
 
             Job(self, lambda _: branches(root), populate, lambda _: None)
 
@@ -1620,64 +1725,81 @@ class Main(QMainWindow):
         elif not self.busy:
             self.notice.clear()
 
-    def start_pending_memory(self):
-        if (
-            self.busy
-            or self.closing
-            or self.watching
-            or self.compare.paging
-            or QApplication.activePopupWidget()
-            or QApplication.activeModalWidget()
-            or self.updates.downloading
-        ):
+    def start_pending_memory(self, *, approved=None):
+        """Only the notice button can approve a specific project and version."""
+        if self.busy or self.closing or self.watching or self.updates.downloading:
             return
-        if not self.pid or not self.baseline or not self.baseline["oid"]:
+        if (
+            not self.pid
+            or not self.baseline
+            or self.baseline.get("project_ref")
+            or self.pages.currentIndex() != 0
+            or self.dash.prompt.toPlainText().strip()
+            or not self.compare.workspace
+            or self.compare.uncommitted
+            or self.compare.base.currentIndex() != 0
+        ):
+            self.notice.clear()
             return
         p = self.db.project(self.pid)
-        if (
-            self.compare.workspace
-            and not self.compare.uncommitted
-            and self.compare.base.currentIndex() == 0
-            and self.pages.currentIndex() == 0
-            and (record := self.db.branch(self.pid, p["ref"]))
-            and record["tip"] == p["current"]
-        ):
-            if not p["settings"]["auto_memory"]:
-                if record["memory"] != record["tip"]:
-                    rev = self.db.manifest(record["memory"])["rev"]
-                    self.notice.display(
-                        "手動選擇記憶版本",
-                        f"目前採用 {rev[:9]} 的記憶。"
-                        if self.db.done(record["memory"])
-                        else "尚未建立記憶。",
-                        "選擇版本",
-                    )
-                else:
-                    self.notice.clear()
-                return
-            if record["anchor"] != record["tip"]:
-                if run := self.db.tracked_review(record):
-                    self.notice.review(p, record, run)
-                elif not self.dash.prompt.toPlainText().strip():
-                    self.begin(
-                        RANGE,
-                        "",
-                        initial={
-                            "interval": [record["anchor"], record["tip"]],
-                            "interval_branch": p["ref"],
-                            "memory_review": True,
-                        },
-                    )
-                return
-            self.notice.clear()
+        if not self.baseline["oid"]:
             if (
-                not self.dash.prompt.toPlainText().strip()
-                and record["learn"]
-                and (previous := self.db.claim_memory(p))
+                not p["settings"]["auto_memory"]
+                or self.db.done(p["current"])
+                or self.db.last_memory(self.pid, p["current"])
             ):
-                self.begin(LEARN, "", initial={"incremental": previous})
-        else:
+                self.notice.clear()
+                return
+            key = (self.pid, p["current"])
+            if approved == key:
+                self.begin(LEARN, "", initial={"approved_only": True})
+            else:
+                self.notice.offer_memory(key, initial=True)
+            return
+
+        record = self.db.branch(self.pid, p["ref"])
+        if not record or record["tip"] != p["current"]:
             self.notice.clear()
+            return
+        if not p["settings"]["auto_memory"]:
+            self.notice.clear()
+            return
+
+        key = (self.pid, p["ref"], record["anchor"], record["tip"], record["learn"])
+        if record["anchor"] != record["tip"]:
+            run = self.db.tracked_review(record)
+            if run and run.get("closure") != "items":
+                self.notice.review(p, record, run)
+            elif approved == key:
+                self.begin(
+                    RANGE,
+                    "",
+                    initial={
+                        "interval": [record["anchor"], record["tip"]],
+                        "interval_branch": p["ref"],
+                        "memory_review": True,
+                    },
+                )
+            elif run:
+                self.notice.display(
+                    "逐項複核已結案，專案記憶維持原版",
+                    "如需更新記憶，可另行審查完整的提交範圍。",
+                    "審查完整範圍",
+                    offer=key,
+                )
+            else:
+                self.notice.display(
+                    "有新提交，要更新專案記憶嗎？",
+                    "先用 ChatGPT 訂閱審查新提交，確認結案後才更新記憶。",
+                    "審查新提交",
+                    offer=key,
+                )
+        elif not record["learn"]:
+            self.notice.clear()
+        elif approved != key:
+            self.notice.offer_memory(key, initial=record["learn"] == -1)
+        elif previous := self.db.claim_memory(p):
+            self.begin(LEARN, "", initial={"incremental": previous})
 
     def compact(self):
         if not self.pid:

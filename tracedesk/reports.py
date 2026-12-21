@@ -1,9 +1,33 @@
 """Human-readable reports are generated from stored facts, never model HTML."""
 
+from textwrap import indent
+
 from .display_order import path_key
-from .disputes import ACTION_STATES, FIX, describe, latest_rulings
+from .disputes import ACTION_STATES, FIX, ITEMS_DONE, describe, display_state, latest_rulings
 from .knowledge import delta_text
 from .scope_report import counts_text, recorded_scope
+
+OBSERVATION_HEADING = "額外觀察（不阻擋）"
+
+
+def observation_groups(current_rules):
+    """Combine identical observations from current rulings, preserving distinct sources."""
+    groups = {}
+    for rule in current_rules:
+        for item in rule.get("observations", []):
+            condition = " ".join(item["condition"].split())
+            impact = " ".join(item["impact"].split())
+            if not condition or not impact:
+                continue
+            sources = groups.setdefault((condition, impact), [])
+            source = f"出處　{item['path']}\n引文　{item['quote']}"
+            if source not in sources:
+                sources.append(source)
+    return groups
+
+
+def observation_text(condition, impact):
+    return f"觸發條件　{condition}\n影響　{impact}"
 
 
 def usage_text(result):
@@ -23,7 +47,7 @@ def report(store, rid):
     out = [
         f"# {p['label']}  /  {run['mode']}  #{rid}",
         "",
-        f"狀態：{run['state']}    {run['updated'][:19].replace('T', ' ')}",
+        f"狀態：{display_state(run['state'])}    {run['updated'][:19].replace('T', ' ')}",
         f"比對方向  {left}  →  {right}",
         usage_text(r),
         "",
@@ -91,7 +115,14 @@ def report(store, rid):
         out += [f"本次帶入 {len(rules)} 條共用規範，版本與內容列於文末。", ""]
     if r.get("error"):
         out += ["## 工作中止", r["error"], ""]
-    if r.get("reason"):
+    if run["state"] == "已結案" and r.get("closure") == "items":
+        out += ["已依逐項複核結果結案。各項裁決只適用於各自複核的版本，未重新審查整份變更。", ""]
+    elif run["state"] == ITEMS_DONE:
+        out += [
+            "逐項複核完成，可確認結案。結案只記錄本次處理結果，不更新專案記憶與待核對提交。",
+            "",
+        ]
+    elif r.get("reason"):
         out += [r["reason"], ""]
     if run["target"]:
         manifest = store.manifest(run["target"])
@@ -145,6 +176,11 @@ def report(store, rid):
             place = f"{rule['file']}:{rule['line']}" if rule.get("file") else "批次摘要"
             out.append(f"【{rule['outcome']}】 {place}　{rule['issue']}")
         out.append("")
+    if observations := observation_groups(latest.values()):
+        out += ["## " + OBSERVATION_HEADING, ""]
+        for subject, sources in observations.items():
+            # Keep quoted code literal in the exported Markdown as well as the plain-text view.
+            out += [indent("\n".join([observation_text(*subject), *sources]), "    "), ""]
     labels = {"PASS": "通過", "BLOCK": "需修正", "UNCERTAIN": "待確認"}
     for rd in r.get("rounds", []):
         out += [f"## 第 {rd['number']} 輪" + ("（原審查）" if latest else "")]
@@ -187,6 +223,11 @@ def report(store, rid):
         out.append("## 爭議處理紀錄（保留上方原判）")
         for i, rule in enumerate(r["rulings"], 1):
             out.extend([f"第 {i} 筆紀錄", describe(rule), ""])
+            if example := rule.get("counterexample"):
+                out.append(indent("維持原判的反例　" + example, "    "))
+                if requirement := rule.get("requirement"):
+                    out.append(indent("原需求或規範　" + requirement, "    "))
+                out.append("")
     if "card_count" in r:
         out += [f"已儲存 {r['card_count']} 筆附引文的記憶。"]
     if r.get("remaining"):

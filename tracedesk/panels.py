@@ -29,18 +29,21 @@ from .activity_view import ShortLine
 from .baseline import candidates
 from .brief import business_report, selected_comparison, summarize_legacy
 from .display_order import excluded_text, path_key
-from .dispute_ui import BatchReviewDialog, CommitFixDialog, FindingDetail, caption, location
+from .dispute_ui import BatchReviewDialog, FindingDetail, ReviewTargets, caption, location
 from .disputes import (
     ACTION_STATES,
     CONFIRM,
     DISMISS,
     FIX,
+    ITEMS_DONE,
     RECHECK,
     REMEMBER,
     RISK,
     SKIP,
     WAITING,
+    can_close_items,
     describe,
+    display_state,
     item_level,
     item_numbers,
     matches,
@@ -50,7 +53,8 @@ from .disputes import (
 from .engine import LEARN, LOCAL, MODES, REVIEW_ONLY, check_request
 from .files import Problem, reason, toggle_exclusion
 from .index_dialog import IndexDialog
-from .knowledge import delta_text, index_details, overview, units
+from .knowledge import delta_text, index_details, overview
+from .memory_state import memory_state
 from .memory_tree import KINDS, SORTS, MemoryEntry, MemoryTree, ordered
 from .memory_ui import MemoryOptions
 from .reports import report
@@ -80,6 +84,7 @@ from .ui_kit import (
 
 
 def color(state):
+    state = display_state(state)
     if state in ("需處理", "失敗", "中斷", "已停止"):
         return RED
     if state in ("待確認", "待套用", "待驗收", "執行中", "待結案", "排隊中", "已過期", "已略過"):
@@ -144,7 +149,7 @@ class ChangesPanel(QWidget):
 
 
 class DisputePanel(QWidget):
-    def __init__(self, dialog, rd, result):
+    def __init__(self, dialog, rd, result, *, run=None):
         super().__init__()
         self.dialog = dialog
         self.options = unresolved(rd)
@@ -185,36 +190,17 @@ class DisputePanel(QWidget):
         self.pick.currentIndexChanged.connect(self.select)
         self.select()
         selection = put(row(), (self.pick, 1))
-        if scope.get("kind") == "range" and scope.get("end"):
-            put(
-                selection,
-                btn(
-                    "複核工作區修正",
-                    lambda: self.send(FIX, "workspace"),
-                    tip="核對原審查分支目前的工作區，包含未提交的修改。",
-                ),
-                btn(
-                    "複核已提交修正",
-                    self.choose_commit,
-                    "primary",
-                    "從原審查終點之後選擇修正提交，只複核這一項。",
-                ),
+        self.batch_keys = set()
+        self.batch = None
+        if scope.get("kind") in ("workspace", "range") and len(self.options) > 1:
+            self.batch = btn(
+                "多項複核／全選",
+                self.choose_batch,
+                tip="使用下方選定的複核版本。勾選多項或全部問題後，再決定是否開始。",
             )
-        if self.workspace:
-            put(
-                selection,
-                label("修正後", "muted"),
-                btn(
-                    FIX,
-                    lambda: self.send(FIX),
-                    "primary",
-                    "AI 會用最新工作區檢查這一項，保留其他進度。修正說明可留空。",
-                ),
-            )
-            if len(self.options) > 1:
-                put(selection, btn("勾選多項複核", self.choose_batch))
-        put(
-            col(self, 9, (2, 10, 2, 0)),
+            put(selection, self.batch)
+        layout = put(
+            col(self, 7, (2, 10, 2, 0)),
             selection,
             (self.detail, 3),
             put(
@@ -225,6 +211,14 @@ class DisputePanel(QWidget):
                 btn("複製意見", self.copy_finding, "link"),
             ),
             (self.note, 1),
+        )
+        self.targets = None
+        if run is not None:
+            self.targets = ReviewTargets(dialog.db, run)
+            self.targets.chosen.connect(self.start_review)
+            put(layout, self.targets)
+        put(
+            layout,
             put(
                 row(),
                 label("人工處理", "muted"),
@@ -234,14 +228,6 @@ class DisputePanel(QWidget):
                 btn(RISK, lambda: self.send(RISK), "danger"),
                 btn(DISMISS, lambda: self.send(DISMISS)),
                 None,
-                btn(
-                    "獨立複核原版本",
-                    lambda: self.send(RECHECK),
-                    "primary",
-                    "依原審查版本重新核對這一項。若已修改程式，請使用上方的修正後複核。"
-                    if self.workspace
-                    else "依原審查版本重新核對這一項。",
-                ),
             ),
         )
 
@@ -250,7 +236,9 @@ class DisputePanel(QWidget):
             self.drafts[self.current] = self.note.toPlainText()
         key = self.current = self.pick.currentData()
         check, f = self.options[key]
-        self.remember.setVisible(self.git_workspace and bool(f["path"]))
+        self.remember.setVisible(
+            self.git_workspace and not self.scope.get("first_review") and bool(f["path"])
+        )
         self.expand.setChecked(False)
         history = [r for r in reversed(self.rulings) if r.get("key") == key]
         waiting = item_level(check, f, history[0] if history else None) == WAITING
@@ -267,11 +255,26 @@ class DisputePanel(QWidget):
         QApplication.clipboard().setText(self.detail.full_text())
 
     def choose_batch(self):
-        if not self.workspace or len(self.options) < 2:
+        if self.batch is None:
             return
+        if self.targets is not None:
+            pick = self.targets.pick
+            if not pick.isEnabled():
+                return
+            target, title = pick.currentData(), pick.currentText()
+            if not target:
+                self.targets.status.setText("請先選擇複核版本，再按「多項複核／全選」。")
+                pick.setFocus()
+                return
+        elif self.workspace:
+            target, title = "workspace", "目前工作區（含未提交修改）"
+        else:
+            target, title = "original", "原審查版本"
         self.drafts[self.current] = self.note.toPlainText()
-        dialog = BatchReviewDialog(self)
-        if dialog.exec() and self.replace_queue():
+        dialog = BatchReviewDialog(self, target, title)
+        accepted = dialog.exec()
+        self.batch_keys = set(dialog.checked())
+        if accepted and self.replace_queue():
             self.dialog.dispute = dialog.dispute
             self.dialog.finish("dispute")
         else:
@@ -287,16 +290,11 @@ class DisputePanel(QWidget):
             "改送本次選擇",
         )
 
-    def choose_commit(self):
-        db = self.dialog.db
-        project = db.project(db.run(self.dialog.rid)["project"])
-        dialog = CommitFixDialog(self, project, self.scope)
-        if dialog.exec() and dialog.pick.currentData():
-            self.send(FIX, dialog.pick.currentData())
-        dialog.deleteLater()
+    def start_review(self, target):
+        self.send(RECHECK if target == "original" else FIX, target)
 
     def send(self, action, target=None):
-        if action == FIX and not self.workspace and not target:
+        if action in (RECHECK, FIX) and not target:
             return
         note = self.note.toPlainText().strip()
         if not note and action not in (SKIP, REMEMBER, FIX, RECHECK):
@@ -385,7 +383,7 @@ class ResultDialog(QDialog):
         run = db.run(rid)
         state = run["state"]
         mode = run["mode"]
-        title = label(state, "section")
+        title = label(display_state(state), "section")
         title.setStyleSheet("color:" + color(state))
         tabs = QTabWidget()
         self.tabs = tabs
@@ -421,7 +419,7 @@ class ResultDialog(QDialog):
             and review_complete(rd)
             and unresolved(rd)
         ):
-            self.disputes = DisputePanel(self, rd, r)
+            self.disputes = DisputePanel(self, rd, r, run=run)
             heading = "處理爭議／單項複核" if self.disputes.workspace else "處理爭議"
             tabs.addTab(self.disputes, f"{heading}（{len(self.disputes.options)}）")
         if run["target"]:
@@ -485,6 +483,16 @@ class ResultDialog(QDialog):
                 put(actions, btn("確認無文字差異", lambda: self.finish("acknowledge"), "primary"))
             elif state == "完成" and mode == LOCAL and scope.get("kind") == "range":
                 put(actions, btn("準備審查提交", lambda: self.finish("review_range"), "primary"))
+            elif can_close_items(run):
+                put(
+                    actions,
+                    btn(
+                        "確認結案",
+                        lambda: self.finish("close_items"),
+                        "primary",
+                        "依逐項複核結果結案。保留專案記憶與待核對提交，不會重新審查。",
+                    ),
+                )
             elif state == "待結案":
                 project = db.project(run["project"])
                 self.update_memory = (
@@ -670,17 +678,24 @@ class History(QWidget):
         self.table.clear()
         q = self.search.text().strip().lower()
         for r in self.rows:
-            if q and not any(q in str(r[k]).lower() for k in ("mode", "state", "request", "id")):
+            status = display_state(r["state"])
+            if (
+                q
+                and q not in status
+                and not any(q in str(r[k]).lower() for k in ("mode", "state", "request", "id"))
+            ):
                 continue
             item = QTreeWidgetItem(
                 [
                     r["created"][5:16].replace("T", "  "),
                     r["mode"],
-                    r["state"],
+                    status,
                     r["request"].replace("\n", " ") or "—",
                 ]
             )
             item.setData(0, Qt.ItemDataRole.UserRole, r["id"])
+            if r["state"] == ITEMS_DONE:
+                item.setToolTip(2, "逐項複核完成，可查看結果並確認結案。")
             item.setToolTip(3, r["request"])
             item.setForeground(2, QColor(color(r["state"])))
             self.table.addTopLevelItem(item)
@@ -741,10 +756,14 @@ class Memory(QWidget):
         super().__init__()
         self.owner = owner
         self.db = owner.db
-        self.version = combo(["目前基準", "加入時的版本"])
         self.options = MemoryOptions(owner)
-        self.selection = None
+        self.loaded_project = None
+        self.ref = ""
+        self.paths_key = None
+        self.paths_job = None
+        self.pending_paths = set()
         self.kind = combo(KINDS)
+        self.kind.setAccessibleName("記憶與審查範圍篩選")
         self.sort = combo(SORTS)
         self.sort.setAccessibleName("AI 記憶排序")
         self.sort.setToolTip("AI 記憶排序方式")
@@ -756,6 +775,7 @@ class Memory(QWidget):
         self.left = MemoryTree()
         self.left.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.left.customContextMenuRequested.connect(self.file_menu)
+        self.left.itemDoubleClicked.connect(self.open_pending)
         self.path_menu = QMenu(self.left)
         self.right = view("", True)
         split = QSplitter()
@@ -768,7 +788,7 @@ class Memory(QWidget):
         split.setHandleWidth(12)
         self.hint = label("", "muted", True)
         self.sync = btn("補齊記憶", owner.learn, "primary")
-        self.new_files = btn("確認新增檔案", self.confirm_files, "link")
+        self.new_files = btn("確認新增檔案", lambda: self.confirm_files(), "link")
         self.rules = btn("編輯手動規範", lambda: owner.settings(1))
         self.shared = btn("共用規範庫", self.open_library, "link")
         self.pin = btn(
@@ -778,7 +798,7 @@ class Memory(QWidget):
         put(
             col(self, 10),
             self.options,
-            put(row(), self.version, self.kind, self.sort, (self.search, 1)),
+            put(row(), self.kind, self.sort, (self.search, 1)),
             put(row(), (self.hint, 1), self.shared, self.toggle),
             (split, 1),
             put(
@@ -791,7 +811,6 @@ class Memory(QWidget):
                 self.sync,
             ),
         )
-        self.version.currentIndexChanged.connect(self.load)
         self.kind.currentIndexChanged.connect(self.refresh)
         self.search.textChanged.connect(self.refresh)
         self.sort.currentTextChanged.connect(self.change_sort)
@@ -802,50 +821,30 @@ class Memory(QWidget):
         self.summary = ""
         self.snap = None
 
-    def load(self, *_):
+    def load(self, *_, refresh_paths=False):
         if not self.owner.pid:
             return
         p = self.db.project(self.owner.pid)
-        memory = self.db.memory_version(p)
-        self.options.load(p, memory)
-        key = p["id"], p["ref"], p["current"], memory
-        if key != self.selection:
-            self.selection = key
-            self.version.blockSignals(True)
-            if self.version.count() > 2:
-                self.version.removeItem(2)
-            if memory != p["current"]:
-                self.version.addItem("目前記憶")
-            self.version.setCurrentIndex(2 if memory != p["current"] else 0)
-            self.version.blockSignals(False)
-        vid = (p["current"], p["base"], memory)[self.version.currentIndex()]
+        vid = p["current"]
         self.loaded_project = p["id"], vid
         self.snap = s = self.db.snapshot(vid)
-        cards = self.db.cards(vid)
-        covered = len(self.db.done(vid))
-        total = sum(1 for _ in units(s))
+        state = memory_state(self.db, p, s)
+        self.options.load(p, state)
+        cards, covered, total = state.cards, state.done, state.total
         branch = self.db.branch(p["id"], p["ref"])
         auto = not branch or p["settings"]["auto_memory"]
         waiting = branch and branch["anchor"] != branch["tip"]
         self.sync.setVisible(auto and not waiting)
-        self.sync.setEnabled(
-            not self.owner.busy
-            and self.version.currentIndex() != 1
-            and (covered < total or memory != p["current"])
-        )
+        update = state.source != vid
+        self.sync.setEnabled(not self.owner.busy and (state.pending > 0 or update))
         self.sync.setText(
-            "補齊最新記憶"
-            if memory != p["current"]
-            else "已分析完畢"
-            if covered >= total
-            else "補齊記憶"
+            "補齊最新記憶" if update else "補齊記憶" if state.pending else "已分析完畢"
         )
         self.rules.setEnabled(not self.owner.busy)
         self.shared.setEnabled(not self.owner.busy)
         self.pin.setEnabled(not self.owner.busy)
         self.pins = p["settings"]["pins"]
-        origin = "加入時的版本" if self.version.currentIndex() == 1 else p["ref"]
-        self.summary = f"{origin}   ·   {len(s.files):,} 檔   ·   AI 已讀 {covered:,} / {total:,} 區段   ·   {len(cards):,} 筆引文   ·   {len(s.skipped):,} 項排除"
+        self.ref = p["ref"]
         self.records = [
             MemoryEntry(
                 0,
@@ -854,7 +853,7 @@ class Memory(QWidget):
                 + "\n\n專案位置\n"
                 + p["root"]
                 + "\n\n基準版本\n"
-                + origin
+                + self.ref
                 + "\n"
                 + (s.rev or s.signature())
                 + "\n\nAI 記憶附有可核對的原文。引文的存在不代表解讀一定正確，可在手動規範補充或更正。",
@@ -906,58 +905,147 @@ class Memory(QWidget):
                     rule["file"],
                 )
             )
-        for item in self.db.history(self.owner.pid):
-            when = item["stamp"][:16].replace("T", " ")
-            self.records.append(
-                MemoryEntry(
-                    3,
-                    when + "   " + item["reason"].split("\n")[0][:25],
-                    when + "\n\n" + item["reason"] + "\n\n快照編號  " + str(item["version"]),
-                    "",
-                )
-            )
-        self.new_files.setVisible(self.version.currentIndex() == 0)
-        extra = set()
         skipped = dict(s.skipped)
-        if self.version.currentIndex() == 0:
-            for n in set(p["settings"]["file_index"]) - s.files.keys() - s.skipped.keys():
-                why = reason(n, p["patterns"])
-                if why:
-                    skipped[n] = why
-                else:
-                    extra.add(n)
-        for n in s.files.keys() | extra:
+        indexed = set(p["settings"]["file_index"]) | s.files.keys()
+        for n in indexed - s.files.keys() - skipped.keys():
+            if why := reason(n, p["patterns"]):
+                skipped[n] = why
+        indexed -= skipped.keys()
+        self.summary = (
+            f"檔案索引 {len(indexed):,}   ·   排除 {len(skipped):,}"
+            f"   ·   AI 已讀 {covered:,} / {total:,} 區段   ·   {len(cards):,} 筆引文"
+        )
+        for n in indexed:
             self.records.append(MemoryEntry(4, n, "", n))
         for n, why in skipped.items():
             self.records.append(MemoryEntry(5, n, n + "\n\n排除原因  " + why, n))
-        self.records = ordered(self.records, self.sort.currentText())
-        self.refresh()
+        key = self.scope_key(p)
+        if key != self.paths_key:
+            self.paths_key = key
+            self.pending_paths = set()
+            self.paths_job = None
+            refresh_paths = True
+        if refresh_paths and self.owner.pages.currentWidget() is self:
+            self.read_paths(p)
+        self.show_paths()
 
-    def confirm_files(self):
-        if self.owner.busy or not self.owner.pid:
+    @staticmethod
+    def scope_key(project):
+        return (
+            project["id"],
+            project["ref"],
+            project["current"],
+            project["patterns"],
+            tuple(project["settings"]["file_index"]),
+        )
+
+    def show_paths(self, *, preserve_detail=False):
+        self.records = [entry for entry in self.records if entry.kind != 3]
+        self.records.extend(MemoryEntry(3, n, "", n) for n in self.pending_paths)
+        self.records = ordered(self.records, self.sort.currentText())
+        self.refresh(preserve_detail=preserve_detail)
+
+    def read_paths(self, p, *, confirm_selection=False, focus=None):
+        # Use the exact baseline being displayed, not a branch that may have moved.
+        refs = [self.snap.rev, ""] if self.snap.rev else [""]
+        request = self.paths_job = dict(confirm=confirm_selection, focus=focus)
+        key = self.paths_key
+        self.left.set_pending_status("讀取中")
+        self.new_files.setText("確認新增檔案  (…)")
+        self.new_files.setToolTip("正在比對工作區與基準的檔名，不讀取待納入檔案的內容。")
+        if confirm_selection:
+            self.owner.set_busy(True)
+
+        def finish(paths=None, error=None):
+            if self.owner.closing:
+                return
+            confirm = request["confirm"]
+            active = self.paths_job is request
+            if active:
+                self.paths_job = None
+            if (
+                not active
+                or self.owner.pid != p["id"]
+                or self.owner.pages.currentWidget() is not self
+                or key != self.scope_key(self.db.project(p["id"]))
+            ):
+                if confirm:
+                    self.owner.set_busy(False)
+                return
+            if error:
+                self.left.set_pending_status("讀取失敗")
+                self.new_files.setText("確認新增檔案  (重試)")
+                self.new_files.setToolTip(error)
+                if self.viewing_pending():
+                    self.detail()
+                if confirm:
+                    self.owner.set_busy(False)
+                    info(self, error)
+                return
+            self.left.set_pending_status("")
+            self.new_files.setText(f"確認新增檔案  ({len(paths):,})")
+            self.new_files.setToolTip(
+                "重新比對工作區與基準，可補選上次未勾選或設為不再提醒的檔案。"
+            )
+            if paths != self.pending_paths:
+                self.pending_paths = paths
+                self.show_paths(preserve_detail=True)
+            elif self.viewing_pending():
+                self.detail()
+            if confirm:
+                self.choose_files(p, paths, request["focus"])
+
+        Job(self, lambda _: candidates(self.db, p, refs), finish, lambda msg: finish(error=msg))
+
+    def confirm_files(self, focus=None):
+        if self.owner.busy or not self.owner.pid or self.owner.pages.currentWidget() is not self:
             return
         p = self.db.project(self.owner.pid)
-        self.owner.set_busy(True)
+        if self.scope_key(p) != self.paths_key:
+            self.load(refresh_paths=True)
+            return
+        if self.paths_job:
+            self.paths_job.update(confirm=True, focus=focus)
+            self.owner.set_busy(True)
+        else:
+            self.read_paths(p, confirm_selection=True, focus=focus)
+
+    def choose_files(self, p, paths, focus):
+        if not paths or (focus is not None and focus not in paths):
+            self.owner.set_busy(False)
+            info(self, "檔案已不在待納入清單。" if focus else "目前沒有待納入檔案。")
+            return
+        dlg = IndexDialog(self, paths)
+        if focus:
+            item = dlg.files.findItems(focus, Qt.MatchFlag.MatchExactly)[0]
+            item.setCheckState(Qt.CheckState.Checked)
+            dlg.files.setCurrentItem(item)
+        if not dlg.exec():
+            self.owner.set_busy(False)
+            return
 
         def failed(message):
             self.owner.set_busy(False)
             info(self, message)
 
         def done(_):
+            # Keep the unselected rows while set_busy reloads the index, so the
+            # current sibling and scroll position survive the background refresh.
+            current = self.db.project(p["id"])
+            self.paths_key = self.scope_key(current)
+            self.pending_paths = paths - selected
             self.owner.set_busy(False)
+            if self.owner.pid == p["id"] and self.owner.pages.currentWidget() is self:
+                self.read_paths(current)
             self.owner.watch()
 
-        def choose(paths):
-            if not paths:
-                failed("目前沒有索引以外的新增檔案。")
-                return
-            dlg = IndexDialog(self, paths)
-            if not dlg.exec():
-                self.owner.set_busy(False)
-                return
-            Job(self, lambda _: self.db.decide_index(p, dlg.selected, dlg.dismissed), done, failed)
+        selected, dismissed = dlg.selected, dlg.dismissed
+        Job(self, lambda _: self.db.decide_index(p, selected, dismissed), done, failed)
 
-        Job(self, lambda _: candidates(self.db, p), choose, failed)
+    def open_pending(self, item, *_):
+        if self.left.is_pending(item):
+            entry = self.left.current_entry()
+            self.confirm_files(entry.path if entry else None)
 
     def open_library(self):
         if self.owner.pid and not self.owner.busy:
@@ -983,7 +1071,23 @@ class Memory(QWidget):
 
     def file_menu(self, pos):
         item = self.left.itemAt(pos)
-        if not item or item.childCount():
+        if not item:
+            return
+        if self.left.is_pending(item):
+            self.left.setCurrentItem(item)
+            entry = self.left.current_entry()
+            path = entry.path if entry else None
+            key = self.paths_key
+            menu = self.path_menu
+            menu.clear()
+            action = menu.addAction("確認納入此檔案…" if path else "確認新增檔案…")
+            action.setEnabled(not self.owner.busy)
+            action.triggered.connect(
+                lambda: self.confirm_files(path) if key == self.paths_key else None
+            )
+            menu.popup(self.left.viewport().mapToGlobal(pos))
+            return
+        if item.childCount():
             return
         self.left.setCurrentItem(item)
         entry = self.left.current_entry()
@@ -1004,9 +1108,7 @@ class Memory(QWidget):
         menu = self.path_menu
         menu.clear()
         disabled = ""
-        if self.version.currentIndex() != 0:
-            disabled = "請切換到目前基準"
-        elif self.owner.busy:
+        if self.owner.busy:
             disabled = "任務執行中"
         elif not exclude and path.endswith("/"):
             disabled = "目錄規則請至設定 → 排除管理"
@@ -1031,7 +1133,7 @@ class Memory(QWidget):
         if self.owner.busy or self.owner.pid != target[0]:
             return
         p = self.db.project(self.owner.pid)
-        if target != (p["id"], p["current"]) or self.version.currentIndex() != 0:
+        if target != (p["id"], p["current"]):
             info(self, "基準已變更，請重新選取檔案。")
             return
         try:
@@ -1067,7 +1169,7 @@ class Memory(QWidget):
         self.refresh()
 
     def toggle_groups(self):
-        if all(g.isExpanded() for g in self.left.groups.values()):
+        if all(g.isExpanded() for g in self.left.groups.values() if g.childCount()):
             current = self.left.currentItem()
             if current and current.parent():
                 self.left.setCurrentItem(current.parent())
@@ -1077,20 +1179,28 @@ class Memory(QWidget):
         self.adjust_toggle()
 
     def adjust_toggle(self, *_):
-        groups = self.left.groups.values()
+        groups = [node for node in self.left.groups.values() if node.childCount()]
         self.toggle.setVisible(bool(groups))
         self.toggle.setText("全部收合" if all(g.isExpanded() for g in groups) else "全部展開")
 
-    def refresh(self, *_):
+    def refresh(self, *_, preserve_detail=False):
+        previous = self.left.current_entry()
         q = self.search.text().strip().casefold()
         k = self.kind.currentIndex()
         self.sort.setVisible(k in (0, 1))
         entries = [e for e in self.records if (not k or e.kind == k) and e.matches(q, self.snap)]
         self.hint.setText(f"找到 {len(entries):,} 筆符合的紀錄" if q else self.summary)
-        context = (self.owner.pid, self.version.currentIndex(), k, self.sort.currentText())
+        context = (self.owner.pid, self.ref, k, self.sort.currentText())
         self.left.populate(entries, context, q)
         self.adjust_toggle()
-        self.detail()
+        if not (preserve_detail and previous and previous == self.left.current_entry()):
+            self.detail()
+
+    def viewing_pending(self):
+        group = self.left.currentItem()
+        return self.left.is_pending(group) or (
+            not group and self.kind.currentIndex() == 3 and not self.search.text().strip()
+        )
 
     def detail(self, *_):
         self.pin.hide()
@@ -1102,7 +1212,17 @@ class Memory(QWidget):
         )
         if entry is None:
             group = self.left.currentItem()
-            if group:
+            if self.viewing_pending() and self.left.pending_status:
+                self.right.setPlainText(
+                    "正在比對工作區與基準的檔名…"
+                    if self.paths_job
+                    else "無法讀取待納入清單，請按「確認新增檔案」重試。"
+                )
+            elif self.viewing_pending() and (not group or not group.childCount()):
+                self.right.setPlainText("目前沒有待納入檔案。新增檔案後可按「重新整理」再查看。")
+            elif group and not group.childCount():
+                self.right.setPlainText(group.toolTip(0))
+            elif group:
                 lines = [group.text(0), ""] + [
                     group.child(i).text(0) for i in range(group.childCount())
                 ]
@@ -1120,7 +1240,9 @@ class Memory(QWidget):
             self.pin.setText(
                 "解除鎖定" if dict(path=path, quote=entry.quote) in self.pins else "鎖定引文"
             )
-        if tag == 4 and path not in self.snap.files:
+        if tag == 3:
+            text = title + "\n\n尚未納入審查，未讀取內容。雙擊或按右鍵可確認納入。"
+        elif tag == 4 and path not in self.snap.files:
             self.pin.hide()
             text = title + "\n\n已納入檔案索引，目前基準沒有此檔案。"
         elif tag == 4:
@@ -1196,6 +1318,6 @@ class Memory(QWidget):
             + "\n\n"
             + entry.text
             for entry in self.records
-            if entry.kind < 4 or entry.kind == 6
+            if entry.kind in (0, 1, 2, 6)
         )
         save_text(self, "project-memory.md", text)

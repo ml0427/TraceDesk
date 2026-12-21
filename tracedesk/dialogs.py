@@ -67,7 +67,7 @@ class ProjectDialog(QDialog):
         self.patterns = QPlainTextEdit()
         self.patterns.setFixedHeight(65)
         self.patterns.setPlaceholderText("每行一個規則，例如 docs/private 或 *.csv")
-        self.learn = Tick("使用訂閱建立記憶並自動審查新提交，確認結案後更新記憶")
+        self.learn = Tick("在工作台提示是否建立記憶或審查新提交")
         self.learn.setChecked(True)
         self.hint = label("先掃描本機範圍，再決定是否加入。", "muted", True)
         self.showfiles = btn("檢視清單", self.filelist, "link")
@@ -82,7 +82,7 @@ class ProjectDialog(QDialog):
             put(row(), (self.path, 1), self.browse),
             label("顯示名稱", "muted"),
             self.name,
-            label("基準分支", "muted"),
+            label("專案追蹤分支", "muted"),
             self.ref,
             label("額外排除項目", "muted"),
             self.patterns,
@@ -91,7 +91,7 @@ class ProjectDialog(QDialog):
             box,
             label("加入工作區", "headline"),
             label(
-                "可選本機或遠端追蹤分支。遠端使用已下載的版本，請先用 Git fetch 更新。切換基準不會切換工作分支。",
+                "可選本機或遠端追蹤分支。遠端使用已下載的版本，請先用 Git fetch 更新。這會決定專案記憶的基準，不會切換工作分支。",
                 "muted",
                 True,
             ),
@@ -278,7 +278,7 @@ class Settings(QDialog):
         self.rules = QPlainTextEdit()
         self.rules.setPlainText(opts["rules"])
         self.rules.setPlaceholderText("例：標籤一律經由共用解析器處理，禁止另寫第二套解析邏輯。")
-        self.auto_memory = Tick("使用訂閱自動審查新提交，確認結案後更新記憶")
+        self.auto_memory = Tick("在工作台提示是否建立記憶或審查新提交")
         self.remote = Tick("按「重新整理」時查詢 origin 的同名分支")
         for key in ("auto_memory", "remote"):
             getattr(self, key).setChecked(opts[key])
@@ -322,8 +322,25 @@ class Settings(QDialog):
             self.rules,
         )
         sync = QWidget()
+        self.tracking = combo([])
+        self.tracking.setAccessibleName("專案追蹤分支")
+        names = getattr(parent, "tracking_names", ())
+        for name in sorted(names, key=branch_sort_key):
+            self.tracking.addItem(name, name)
+        self.tracking.setCurrentIndex(self.tracking.findData(self.p["ref"]))
+        self.tracking.setPlaceholderText(self.p["ref"] + "（已找不到，請重新選擇）")
+        self.tracking.setVisible(bool(names))
+        tracking_label = label("專案追蹤分支", "section")
+        tracking_label.setVisible(bool(names))
+        tracking_hint = label(
+            "決定專案記憶的基準。工作台可另外選擇比較分支，不會切換 Git 工作區。", "muted", True
+        )
+        tracking_hint.setVisible(bool(names))
         put(
             col(sync, 10, (2, 10, 2, 0)),
+            tracking_label,
+            self.tracking,
+            tracking_hint,
             self.auto_memory,
             self.remote,
             label(
@@ -370,6 +387,8 @@ class Settings(QDialog):
             (self.waivers, 1),
         )
         storage = QWidget()
+        self.cleaned_versions = False
+        self.cleanup_btn = btn("清理舊版本", self.cleanup_versions)
         self.delete_btn = btn("移除此專案紀錄", lambda: self.finish("forget"), "danger")
         put(
             col(storage, 12, (2, 10, 2, 0)),
@@ -388,6 +407,7 @@ class Settings(QDialog):
                     "開啟資料夾",
                     lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(db.folder))),
                 ),
+                self.cleanup_btn,
                 None,
             ),
             None,
@@ -414,6 +434,15 @@ class Settings(QDialog):
         )
 
         self.load_models()
+
+    def cleanup_versions(self):
+        from .cleanup_dialog import CleanupDialog
+
+        dialog = CleanupDialog(self, self.db, self.p)
+        dialog.exec()
+        if dialog.deleted_count:
+            self.cleaned_versions = True
+        dialog.deleteLater()
 
     def load_models(self):
         if self.poll_models.isActive():

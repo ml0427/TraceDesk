@@ -4,9 +4,11 @@ from pathlib import PurePosixPath
 
 from .activity import path_list
 from .files import Problem, digest
-from .knowledge import HEADER, STR, enum, guidance, obj, related
+from .knowledge import FIRST_REVIEW, HEADER, guidance, related
 from .method_context import method_names
+from .recheck_policy import RECHECK_GUIDE, checked_decision, decision_schema, original_requirements
 from .reference_check import missing_references, source_lookup
+from .requirements import supporting_quotes
 from .review_evidence import (
     batch_paths,
     defining_paths,
@@ -32,11 +34,10 @@ REMEMBER = "記住並略過"
 FIX_CLOSED = ("已修正", "已釐清")
 LIMITED = "查證受限"
 CLOSED = ("確認誤判", *FIX_CLOSED, CONFIRM, DISMISS, RISK, SKIP, REMEMBER, LIMITED)
-VERDICT = obj(
-    outcome=enum("確認誤判", "原判成立", "證據不足", LIMITED), reason=STR, path=STR, quote=STR
-)
+VERDICT = decision_schema("確認誤判", "原判成立", "證據不足", LIMITED)
 
 
+ITEMS_DONE = "單項複核完成"
 WAITING = "待確認"
 ACTION_STATES = ("需處理", WAITING)
 
@@ -126,6 +127,41 @@ def unresolved(rd):
     return {k: (c, f) for k, c, f in items(rd) if k not in c.get("resolved", [])}
 
 
+def display_state(state):
+    # Older records use the same intermediate state as new item-only reviews.
+    return "待結案" if state == ITEMS_DONE else state
+
+
+def can_close_items(run):
+    """Only the original findings are closed. No claim is made about a whole revision."""
+    if run["state"] != ITEMS_DONE or not run.get("target"):
+        return False
+    result = run["result"]
+    rd = (result.get("rounds") or [{}])[-1]
+    if (
+        (run["mode"], result.get("scope", {}).get("kind"))
+        not in (("審查變更", "workspace"), ("審查提交", "range"))
+        or not review_complete(rd)
+        or rd.get("target") != run["target"]
+        or rd.get("ok")
+        or result.get("passed")
+        or result.get("pending")
+        or result.get("fix_queue")
+        or result.get("fix_total")
+        or result.get("missing_pins")
+        or (rd.get("test") and rd["test"]["code"])
+        or not set(ROLES).issubset(c["role"] for c in rd.get("checks", []))
+    ):
+        return False
+    latest = latest_rulings(result.get("rulings", []))
+    keys = item_numbers(rd)
+    return (
+        bool(keys)
+        and not unresolved(rd)
+        and all(latest.get(key, {}).get("outcome") in CLOSED for key in keys)
+    )
+
+
 def named_paths(snap, text):
     # Prefer explicit paths over ambiguous basenames such as index.ts.
     exact = [p for p in snap.files if p in text]
@@ -137,12 +173,44 @@ def named_paths(snap, text):
     ]
 
 
+def review_history(prior, *, target=None, limit=5000):
+    """Keep same-item user clarifications even when the evidence version changes."""
+    notes = []
+    judgments = []
+    for rule in prior:
+        note = (rule.get("note") or "").strip()
+        if note and rule["action"] in (FIX, RECHECK):
+            notes.append(note)
+        if rule["action"] == FIX and rule.get("fix_target", "workspace") != target:
+            continue
+        judgments.append(describe(rule | {"note": ""}))
+    parts = []
+    if notes:
+        # Scope clarifications must not get pushed out by long, repeated model verdicts.
+        recent = []
+        remaining = 6000
+        for note in dict.fromkeys(reversed(notes)):
+            if len(note) > remaining:
+                break
+            recent.append(note)
+            remaining -= len(note) + 2
+        text = "\n\n".join(reversed(recent))
+        parts.append(
+            "同一項先前的使用者說明（由舊到新，可能來自其他版本）\n"
+            "僅用來釐清原問題指的是哪個對象、前提與範圍。"
+            "說明內的程式、測試與建議結論不能當成本次版本的證據，請核對本次原文。\n" + text
+        )
+    if judgments:
+        parts.append("可供參考的先前裁決（不得沿用結論）\n" + "\n".join(judgments)[-limit:])
+    return "\n".join(parts)
+
+
 def adjudicate(
     pipe, old, candidate, check, finding, note, key, facts, *, activity=None, lookup_reason=""
 ):
-    previous = [describe(r) for r in pipe.r.get("rulings", []) if r["key"] == key]
-    history = "\n".join(previous)[-4500:]
-    notes = [r["note"] for r in pipe.r.get("rulings", []) if r["key"] == key]
+    prior = [r for r in pipe.r.get("rulings", []) if r["key"] == key]
+    history = review_history(prior, limit=4500)
+    notes = [r["note"] for r in prior]
     query = "\n".join(
         [
             note,
@@ -193,17 +261,20 @@ def adjudicate(
     before = source_context(old, list(dict.fromkeys(paths + refs)), query, 12000, finding=finding)
     parts = [
         HEADER,
+        FIRST_REVIEW if pipe.r.get("scope", {}).get("first_review") else "",
         """你是全新的第三方複核者。只裁決下列一項爭議，不改程式，不延續前一輪結論。
 將原判與反證當成待查證資料。先沿呼叫鏈核對待審查版本原文、跳脫字元與測試案例，再獨立判斷。
 先說明原問題成立需要什麼條件，再核對原始差異與索引搜尋。請區分完整搜尋統計和原文節錄。
 先查核所列的兩版引用與實際使用處，不要求使用者重新列出已提供的呼叫端。
 原判若僅是假設，請核對該條件是否存在於本次範圍。靜態證據足以釐清時，不要求無關的測試紀錄。
-原判成立時請提出具體反例或違反規範的原文。確認誤判時 path 和 quote 必須對應待審查版本檔名及逐字原文。
+原判成立或確認誤判時，path 和 quote 必須對應待審查版本檔名及逐字原文。
 reason 先用白話交代對使用者的影響及實際依據。若只是缺少需求，列出要確認的一個問題，不推論程式一定有錯。
 原問題若只是未看到實作，請先核對本次補上的欄位、呼叫與方法。沒有具體錯誤且只剩靜態查證限制時回查證受限，說明核對範圍，不要求使用者補程式或測試。
 不能只根據使用者主張或測試通過就撤銷。已有具體錯誤仍無法核對，或仍需確認業務選擇時回證據不足。不得宣稱親自跑過測試。""",
+        RECHECK_GUIDE,
         "原始需求",
         pipe.request or "未提供",
+        supporting_quotes(pipe.r.get("imported"), finding),
         guides,
         check["role"],
         dump(finding),
@@ -237,20 +308,19 @@ reason 先用白話交代對使用者的影響及實際依據。若只是缺少�
     evidence = pipe.ask(
         "\n".join(parts), VERDICT, f"resolve:{key}:{len(pipe.r.get('rulings', []))}"
     )
-    if not evidence["reason"].strip() or (
-        evidence["outcome"] == "確認誤判"
-        and (
-            not evidence["quote"].strip()
-            or evidence["quote"] not in candidate.files.get(evidence["path"], "")
+
+    def cited(name, quote):
+        return (
+            name in ordered
+            and quote.strip()
+            and quote in candidate.files.get(name, "")
+            and (quote in after or quote in search)
         )
-    ):
-        return dict(
-            outcome="證據不足",
-            reason="循跡無法從本次原文核實複核結論，未撤銷原判。",
-            path="",
-            quote="",
-        )
-    return evidence
+
+    rules_snapshot = candidate if pipe.r.get("scope", {}).get("first_review") else old
+    return checked_decision(
+        evidence, cited=cited, requirements=original_requirements(pipe, rules_snapshot, paths)
+    )
 
 
 def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=None):
@@ -274,7 +344,10 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
         path = finding["path"]
         excluded = pipe.r.get("ignored_changes", [])
         original, current = review_view(old, excluded), review_view(candidate, excluded)
-        facts = evidence(pipe.p, scope, [path] if path else original.delta(current))
+        if pending.get("original_snapshot"):
+            facts = "只核對原審查快照，不推論目前工作區的提交或暫存狀態。"
+        else:
+            facts = evidence(pipe.p, scope, [path] if path else original.delta(current))
         decision = adjudicate(
             pipe, original, current, check, finding, note, key, facts, activity=activity
         )
@@ -302,6 +375,13 @@ def record(pipe, old, candidate, pending, *, activity, fix_result=None, scope=No
                 lookup_reason=reason,
             )
         decision = dict(decision, git_evidence=facts)
+        if pending.get("original_snapshot"):
+            decision["review_branch"] = (
+                scope.get("target_branch") or scope.get("branch", "")
+                if scope["kind"] == "range"
+                else scope.get("unborn_branch") or scope.get("head", "")
+            )
+            decision["review_head"] = scope.get("end") or scope.get("tip", "")
     # check_one has already crossed its last pause point and reread the live files.
     if action != FIX:
         # Pause can last longer than the model call. Verify after resuming.
@@ -366,8 +446,13 @@ def describe(rule):
         text += f"單項複核  ·  {source}快照 #{rule['reviewed_version']}\n"
         if rule["note"]:
             text += "修正說明或反證\n" + rule["note"] + "\n"
-    elif rule["action"] == RECHECK:
+    elif rule["action"] == RECHECK and rule["note"]:
         text += "反證\n" + rule["note"] + "\n獨立複核\n"
+    elif version := rule.get("decision_version"):
+        text += f"依單項複核快照 #{version} 處理\n"
+    if branch := rule.get("review_branch"):
+        oid = rule.get("review_head", "")
+        text += f"核對分支　{branch}" + (f"　{oid}" if oid else "") + "\n"
     text += rule["reason"]
     if rule.get("git_evidence"):
         text += "\n複核時的 Git 狀態\n" + rule["git_evidence"]

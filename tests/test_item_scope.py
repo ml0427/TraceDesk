@@ -109,6 +109,107 @@ def test_all_manual_decisions_still_require_global_verification(project):
         accept(project.db, rid)
 
 
+def first_review_after_main_commit(repo, *paths):
+    root, db, pid = repo
+    tip = branches.head(root)[1]
+    choice = dict(branch="main", base=tip, head="main", tip=tip, pinned=False)
+    rid = db.new_run(
+        pid, REVIEW_ONLY, "核對第一版", dict(first_review_if_clean=True, workspace_selection=choice)
+    )
+    findings = [cases.finding() | dict(path=path, line=1) for path in paths]
+    client = cases.Fake(cases.review("BLOCK", findings), cases.review())
+    assert Pipeline(db, rid, client=client).execute() == "需處理"
+    result = db.run(rid)["result"]
+    scope = result["scope"]
+    assert scope["first_review"] and scope["base"] == scope["tip"] == tip
+    keys = {finding["path"]: key for key, (_, finding) in unresolved(result["rounds"][-1]).items()}
+    branches.put(root, "a.py", "a=4\n")
+    new = branches.commit(root, "repair a on main")
+    assert branches.sync(db, pid)["oid"] == new != tip
+    assert db.project(pid)["current"] != scope["baseline_id"]
+    return db, rid, keys, scope
+
+
+@pytest.mark.parametrize("action", [RECHECK, SKIP])
+def test_first_review_unchanged_item_survives_main_commit_without_approving_it(repo, action):
+    db, rid, keys, scope = first_review_after_main_commit(repo, "b.py")
+    submit_dispute(db, rid, keys["b.py"], action, "第二項原本就符合規定")
+    client = cases.Fake(dict(outcome="確認誤判", reason="符合規定", path="b.py", quote="b=2"))
+    assert Pipeline(db, rid, client=client).execute() == "單項複核完成"
+    assert len(client.calls) == int(action == RECHECK)
+    if client.calls:
+        assert "b=2" in client.calls[0][0] and "a=4" not in client.calls[0][0]
+    result = db.run(rid)["result"]
+    assert result["scope"] == scope
+    assert result["rulings"][0]["action"] == action
+    assert not unresolved(result["rounds"][-1]) and "passed" not in result
+    with pytest.raises(Problem):
+        accept(db, rid)
+
+
+def test_first_review_changed_item_requires_latest_recheck_after_main_commit(repo):
+    db, rid, keys, scope = first_review_after_main_commit(repo, "a.py", "b.py")
+    with pytest.raises(StaleReview):
+        submit_dispute(db, rid, keys["a.py"], RECHECK, "已修改第一項")
+    assert not db.run(rid)["result"].get("rulings")
+    submit_dispute(db, rid, keys["a.py"], FIX, "")
+    client = cases.Fake(dict(outcome="已修正", reason="核對完成", path="a.py", quote="a=4"))
+    assert Pipeline(db, rid, client=client).execute() == "需處理"
+    assert "a=1" in client.calls[0][0] and "a=4" in client.calls[0][0]
+    submit_dispute(db, rid, keys["b.py"], DISMISS, "第二項已人工確認")
+    assert Pipeline(db, rid, client=cases.Fake()).execute() == "單項複核完成"
+    result = db.run(rid)["result"]
+    assert result["scope"] == scope
+    assert [r["action"] for r in result["rulings"]] == [FIX, DISMISS]
+    assert "passed" not in result and not result["rounds"][-1]["ok"]
+    with pytest.raises(Problem):
+        accept(db, rid)
+
+
+def test_manual_decision_uses_the_last_item_snapshot_after_commit(repo):
+    from tracedesk.files import digest
+
+    root, _, _ = repo
+    db, rid, keys, scope = first_review_after_main_commit(repo, "a.py")
+    key = keys["a.py"]
+    submit_dispute(db, rid, key, FIX, "")
+    client = cases.Fake(dict(outcome="仍有問題", reason="尚有疑慮", path="a.py", quote="a=4"))
+    assert Pipeline(db, rid, client=client).execute() == "需處理"
+    last = db.run(rid)["result"]["rulings"][-1]
+    branches.put(root, "a.py", "a=5\n")
+    with pytest.raises(StaleReview):
+        submit_dispute(db, rid, key, SKIP, "")
+    branches.put(root, "a.py", "a=4\n")
+    submit_dispute(db, rid, key, SKIP, "")
+    assert Pipeline(db, rid, client=cases.Fake()).execute() == "單項複核完成"
+    result = db.run(rid)["result"]
+    assert result["scope"] == scope and "passed" not in result
+    manual = result["rulings"][-1]
+    assert manual["decision_version"] == last["reviewed_version"]
+    assert manual["hashes"]["a.py"] == digest("a=4\n")
+
+
+@pytest.mark.parametrize("rewrite", [True, False])
+def test_workspace_item_checks_same_branch_history_even_before_sync(repo, rewrite):
+    root, db, pid = repo
+    branches.put(root, "b.py", "b=3\n")
+    rid = db.new_run(pid, REVIEW_ONLY, "")
+    item = cases.finding() | dict(path="b.py", line=1)
+    initial = cases.Fake(cases.review("BLOCK", [item]), cases.review())
+    assert Pipeline(db, rid, client=initial).execute() == "需處理"
+    key = next(iter(unresolved(db.run(rid)["result"]["rounds"][-1])))
+    if rewrite:
+        other = git(root, "commit-tree", "HEAD^{tree}", "-m", "new root").decode().strip()
+        git(root, "update-ref", "refs/heads/main", other)
+        with pytest.raises(Problem, match="主線"):
+            submit_dispute(db, rid, key, SKIP, "")
+        assert not db.run(rid)["result"].get("pending")
+    else:
+        branches.commit(root, "commit reviewed content")
+        submit_dispute(db, rid, key, SKIP, "")
+        assert Pipeline(db, rid, client=cases.Fake()).execute() == "單項複核完成"
+
+
 @pytest.mark.parametrize("commit", [True, False])
 def test_after_fix_can_remember_only_unchanged_local_file(repo, commit):
     root, db, pid = repo

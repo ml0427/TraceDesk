@@ -9,6 +9,7 @@ from .implementation_context import implementation_context
 from .knowledge import context, delta_text, diff_chunks, order, symbols
 from .method_context import definitions, enclosing_names, method_names
 from .references import finding_references, search_hints
+from .requirements import scope_terms
 
 MAX_REFERENCES = 10
 
@@ -97,19 +98,26 @@ def requested_lines(snap, paths, query, budget):
 def related_diffs(old, new, ordered, query, limit=8500):
     """Show changes near named usages even when the symbol is gone from the new file."""
     names = search_hints(query)
-    if not names:
+    phrases = scope_terms(query)
+    if not names and not phrases:
         return ""
     candidates = []
 
     # A deleted button or message can be far from the import that names its handler.
     # Match the supplied UI text against the patch, without trusting it as source.
     def rank(hunk):
-        labels, occurrences = [], []
+        labels, overlaps, occurrences = [], [], []
         for match in re.finditer(r"(?m)^[-+](.+)", hunk):
             line = match[1].strip()
             if any(n in line for n in names):
                 occurrences.append(match.start())
-            for part in re.split(r"""[<>"'\x60]""", line):
+            parts = re.split(r"""[<>"'\x60]""", line)
+            # A removed validation message may describe the input more precisely
+            # than the summary. Match quoted text even if the full sentence differs.
+            for part in parts[1::2]:
+                if len(part) <= 500 and phrases.intersection(scope_terms(part)):
+                    overlaps.append(match.start())
+            for part in parts:
                 value = part.strip(" \t…")
                 if (
                     4 <= len(value) <= 150
@@ -117,11 +125,13 @@ def related_diffs(old, new, ordered, query, limit=8500):
                     and value in query
                 ):
                     labels.append(match.start())
-        return (bool(labels), len(occurrences)), (labels or occurrences or [0])[0]
+        return (bool(labels), bool(overlaps), len(occurrences)), (
+            labels or overlaps or occurrences or [0]
+        )[0]
 
     for path in ordered[:20]:
         before, after = old.files.get(path, ""), new.files.get(path, "")
-        if before == after or not any(name in before or name in after for name in names):
+        if before == after:
             continue
         if len(before) + len(after) > 500000:
             continue
@@ -129,16 +139,18 @@ def related_diffs(old, new, ordered, query, limit=8500):
         hunks = re.split(r"(?m)(?=^@@ -)", patch)[1:]
 
         score, at, best = max(
-            ((*rank(h), h) for h in hunks), key=lambda row: row[0], default=((False, 0), 0, "")
+            ((*rank(h), h) for h in hunks),
+            key=lambda row: row[0],
+            default=((False, False, 0), 0, ""),
         )
         if not any(score):
             continue
-        candidates.append((score[0], path, best, at))
+        candidates.append((score[:2], path, best, at))
 
     # Prioritize exact label matches and share space across affected files.
     # Otherwise long early patches can hide several short, decisive changes.
     chunks = []
-    candidates.sort(key=lambda row: not row[0])
+    candidates.sort(key=lambda row: row[0], reverse=True)
     for index, (_, path, best, at) in enumerate(candidates):
         share = max(450, limit // (len(candidates) - index))
         piece = f"\n--- {path} 相關差異 ---\n" + _window(best, at, min(1300, share - 100))
@@ -367,10 +379,10 @@ def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
         if linked:
             chunks.append(linked)
             left -= len(linked)
-    if not names or not any(p.lower().endswith(".java") for p in paths):
+    if compare is None and (not names or not any(p.lower().endswith(".java") for p in paths)):
         return "".join(chunks) + context(snap, paths, left, False, query)
     for p in paths:
-        if not p.lower().endswith(".java"):
+        if not names or not p.lower().endswith(".java"):
             continue
         source = snap.files[p]
         methods = definitions(source, names)
@@ -383,13 +395,15 @@ def source_context(snap, ordered, query, budget, *, compare=None, finding=None):
             blocks = methods[name]
             body = "\n".join(blocks)
             if other.get(name) == blocks:
-                body = "方法實作與最新工作區逐字相同，見最新工作區原文。"
+                body = "方法實作與本次複核版本逐字相同，見該版本原文。"
             piece = f"\n--- {p} · {name} ---\n{body}\n"
             if len(piece) <= left - 1000:
                 chunks.append(piece)
                 left -= len(piece)
-    # Share the rest between the actual batch files. A long first file must
-    # not crowd out a controller or a second service.
+    # For older snapshots the main file already has a dedicated window.
+    # Share the remaining budget across related files, regardless of language.
+    if compare is not None and finding and len(paths) > 1 and finding["path"] in paths:
+        paths.remove(finding["path"])
     for i, path in enumerate(paths):
         if left < 400:
             break

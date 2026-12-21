@@ -95,3 +95,45 @@ def test_item_completion_does_not_imply_full_approval():
     assert "審查通過" not in text and "剩餘 0 項意見待處理" in text
     failed = business_report(store_for_review(False, 1), 1).text()
     assert "原審查指定的測試沒有通過" in failed and "需處理" in failed
+
+
+def test_resolved_items_keep_only_current_observations_without_reopening():
+    store = store_for_review(False)
+    rules = store.run(1)["result"]["rulings"]
+    observation = dict(
+        condition="多筆訂單同時送出",
+        impact="寄送通知可能延遲。",
+        path="src/notify.py",
+        quote="send(message)\n## quoted heading",
+    )
+    rules[0]["observations"] = [observation | dict(condition="舊判斷的觸發條件")]
+    # A later ruling without observations supersedes earlier ones, including for old reports.
+    assert "額外觀察" not in business_report(store, 1).text() + report(store, 1)
+    rules[1]["observations"] = [observation, observation]
+    rules[2]["observations"] = [observation | dict(path="src/mail.py", quote="mail.send()")]
+    brief = business_report(store, 1)
+    summary = brief.text()
+    details = report(store, 1)
+    for text in (summary, details):
+        assert text.count("額外觀察（不阻擋）") == 1
+        assert text.count(observation["condition"]) == text.count(observation["impact"]) == 1
+        assert "舊判斷的觸發條件" not in text
+    assert "原審查意見已處理完畢" in summary and "剩餘 0 項意見待處理" in summary
+    assert "需要處理的問題" not in summary and "待確認的問題" not in summary
+    for value in ("src/notify.py", "send(message)", "src/mail.py", "mail.send()"):
+        assert value not in summary and details.count(value) == 1
+    assert "\n    ## quoted heading" in details
+
+
+def test_observation_technical_context_stays_out_of_the_plain_summary():
+    store = store_for_review(True)
+    current = store.run(1)["result"]["rulings"][-1]
+    current["observations"] = [
+        dict(condition="src/queue.py", impact="通知可能延遲。", path="queue.py", quote="wait()")
+    ]
+    brief = business_report(store, 1)
+    rows = dict(brief.sections)
+    assert "剩餘 1 項意見待處理" in brief.text() and "src/queue.py" not in brief.text()
+    assert "通知可能延遲。" in rows["額外觀察（不阻擋）"][0]
+    assert "通知可能延遲。" not in str(rows["待確認的問題"])
+    assert "src/queue.py" in report(store, 1)

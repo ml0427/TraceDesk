@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import pytest
+import test_engine as cases
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QSystemTrayIcon
@@ -19,10 +20,15 @@ from tracedesk.window import Main
 
 @pytest.fixture(scope="session")
 def themed_app(qapp):
+    # Imported fixtures can run once per module against the same QApplication.
+    # Replacing its native style again with existing widgets can crash Qt.
+    if qapp.property("traceDeskThemeReady"):
+        return qapp
     if os.name == "nt" and os.getenv("QT_QPA_PLATFORM") == "offscreen":
         for f in ("msjh.ttc", "msjhbd.ttc", "consola.ttf"):
             QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / f))
     theme(qapp)
+    qapp.setProperty("traceDeskThemeReady", True)
     return qapp
 
 
@@ -767,7 +773,7 @@ def test_memory_source_names_and_existing_order():
             ("a/b10.py", 4),
         ]
     ]
-    entries.extend([MemoryEntry(3, "最新", ""), MemoryEntry(3, "較早", "")])
+    entries.extend([MemoryEntry(7, "最新", ""), MemoryEntry(7, "較早", "")])
     result = ordered(entries, "依來源檔案")
     assert [(e.path, e.line) for e in result if e.kind == 1] == [
         ("a/b2.py", 12),
@@ -776,7 +782,7 @@ def test_memory_source_names_and_existing_order():
         ("a/b10.py", 4),
         ("a/c.py", 1),
     ]
-    assert [e.title for e in result if e.kind == 3] == ["最新", "較早"]
+    assert [e.title for e in result if e.kind == 7] == ["最新", "較早"]
 
 
 def test_return_home_and_restore_demo(qtbot, window):
@@ -812,6 +818,32 @@ def test_return_home_and_restore_demo(qtbot, window):
     qtbot.keyClick(w, Qt.Key.Key_Home, Qt.KeyboardModifier.AltModifier)
     qtbot.waitUntil(lambda: w.welcome.isVisible())
     assert len(w.db.projects()) == 1
+
+
+def test_startup_stays_home_until_project_opened(qtbot, window, monkeypatch):
+    from unittest.mock import Mock
+
+    first = create_demo(window.db)
+    other = create_demo(window.db)
+    window.db.set_pref("selected", first)
+    window.db.set_pref("home", False)
+    watch = Mock()
+    begin = Mock()
+    monkeypatch.setattr(Main, "watch", watch)
+    monkeypatch.setattr(Main, "begin", begin)
+    restored = Main(window.db, check_login=False)
+    qtbot.addWidget(restored)
+    restored.show()
+    qtbot.waitUntil(restored.welcome.isVisible)
+    assert restored.pid is None and restored.rid is None
+    assert restored.welcome.recent.currentData() == first
+    restored.welcome.recent.setCurrentIndex(restored.welcome.recent.findData(other))
+    watch.assert_not_called()
+    begin.assert_not_called()
+    restored.welcome.resume.click()
+    assert restored.pid == other and restored.dash.isVisible()
+    watch.assert_called_once()
+    begin.assert_not_called()
 
 
 def test_home_persists_and_can_open_another_project(qtbot, window):
@@ -862,7 +894,7 @@ def test_model_dropdown_refresh_and_persist(qtbot, window, monkeypatch):
     assert opts["model"] == "new-model" and opts["effort"] == "max"
 
 
-@pytest.mark.parametrize("action", ["提出反證", "確認結案", "整份重新審查", "只複核這一項"])
+@pytest.mark.parametrize("action", ["提出反證", "確認結案", "整份重新審查", "最新工作區"])
 def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QPushButton
@@ -875,8 +907,15 @@ def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
 
     def answer(self, prompt, *args):
         calls.append(prompt)
-        if len(calls) > 2 and action in ("提出反證", "只複核這一項"):
-            return dict(
+        if len(calls) > 2 and action == "提出反證":
+            return cases.ruling_reply(
+                outcome="確認誤判",
+                reason="原程式符合要求",
+                path="cart.py",
+                quote="def shipping(amount):",
+            ), {}
+        if len(calls) > 2 and action == "最新工作區":
+            return cases.ruling_reply(
                 outcome="已修正", reason="已核對修正", path="cart.py", quote="fixed_now = True"
             ), {}
         findings = []
@@ -923,26 +962,34 @@ def test_rereview_latest_workspace(qtbot, window, monkeypatch, action):
         dlg = QApplication.activeModalWidget()
         buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
         try:
-            if action == "只複核這一項":
+            if action == "最新工作區":
                 dlg.tabs.setCurrentWidget(dlg.disputes)
-            buttons[action].click()
-            if action == "提出反證":
-                dlg.disputes.note.setPlainText("修正後的反證")
-                buttons["獨立複核原版本"].click()
+            else:
+                buttons[action].click()
+            if action in ("提出反證", "最新工作區"):
+                targets = dlg.disputes.targets
+                qtbot.waitUntil(targets.pick.isEnabled)
+                assert targets.pick.currentData() == "workspace"
+                if action == "提出反證":
+                    dlg.disputes.note.setPlainText("原版本的反證")
+                    targets.pick.setCurrentIndex(targets.pick.findData("original"))
+                buttons["開始複核"].click()
         finally:
             if dlg.isVisible():
                 dlg.reject()
 
     QTimer.singleShot(20, click)
     w.result()
-    if action in ("提出反證", "只複核這一項"):
+    if action in ("提出反證", "最新工作區"):
         qtbot.waitUntil(lambda: not w.busy, timeout=20000)
-        assert choices == (["只複核這一項"] if action == "提出反證" else [])
+        assert choices == []
         assert w.rid == old["id"] and len(w.db.runs(pid)) == 1
         assert w.db.run(w.rid)["state"] == "單項複核完成"
-        assert len(calls) == 3 and "fixed_now" in calls[2] and "舊問題" in calls[2]
+        assert len(calls) == 3 and "舊問題" in calls[2]
         if action == "提出反證":
-            assert "修正後的反證" in calls[2]
+            assert "原版本的反證" in calls[2] and "fixed_now" not in calls[2]
+        else:
+            assert "fixed_now" in calls[2]
         return
     qtbot.waitUntil(lambda: w.rid != old["id"] and not w.busy, timeout=20000)
     assert choices == ([] if action == "整份重新審查" else ["重新審查"])
@@ -970,7 +1017,7 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
         calls.append(schema)
         if schema == VERDICT:
             assert "比對共用函式" in prompt
-            return dict(
+            return cases.ruling_reply(
                 outcome="確認誤判",
                 reason="原文已核對",
                 path="cart.py",
@@ -1019,7 +1066,10 @@ def test_dispute_ui_full_flow(qtbot, window, monkeypatch):
             buttons["提出反證"].click()
             assert dlg.tabs.currentWidget() is dlg.disputes
             dlg.disputes.note.setPlainText("比對共用函式")
-            buttons["獨立複核原版本"].click()
+            targets = dlg.disputes.targets
+            qtbot.waitUntil(targets.pick.isEnabled)
+            assert targets.pick.currentData() == "original"
+            buttons["開始複核"].click()
         finally:
             if dlg.isVisible():
                 dlg.reject()
@@ -1198,7 +1248,9 @@ def test_branch_picker_changes_only_comparison_target(qtbot, window, tmp_path):
     w.branch.setCurrentIndex(index)
     w.branch.activated.emit(index)
     qtbot.waitUntil(lambda: not w.watching, timeout=15000)
-    assert w.db.project(pid)["ref"] == "feature"
+    assert w.db.project(pid)["ref"] == "main"
+    assert w.branch.currentData() == "feature"
+    assert w.compare.parameters()["workspace_selection"]["project_ref"] == "main"
     assert head(root)[0] == "main" and w.compare.target.currentText() == "main"
     assert "test" in w.compare.base.display()
     assert "main" not in w.projects.currentText()
@@ -1471,10 +1523,12 @@ def test_memory_file_context_menu_round_trip(qtbot, window, tmp_path, monkeypatc
     assert "app.py" in m.snap.files and (root / "app.py").read_bytes() == b"original"
     assert m.snap.skipped == {"icon.png": "二進位或產物"}
     m.kind.setCurrentText("全部")
-    m.version.setCurrentIndex(1)
+    assert not hasattr(m, "version")
+    assert m.loaded_project == (pid, window.db.project(pid)["current"])
+    assert window.compare.isHidden()
     group = tree.groups[(4, "檔案索引")]
     group.setExpanded(True)
-    assert not right_click(group.child(0)).isEnabled()
+    assert right_click(group.child(0)).isEnabled()
     m.path_menu.close()
 
 
@@ -1677,7 +1731,7 @@ def test_review_from_modal_checks_only_selected_items(qtbot, window, monkeypatch
         calls.append(schema)
         if schema == FIX_RESULT:
             assert "修正完成" in prompt and "運費疑問2" not in prompt
-            return dict(
+            return cases.ruling_reply(
                 outcome="已修正", reason="已核對新金額", path="cart.py", quote="confirmed = True"
             ), {}
         assert schema == REVIEW
@@ -1735,8 +1789,9 @@ def test_review_from_modal_checks_only_selected_items(qtbot, window, monkeypatch
             buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
             buttons["查看待確認事項"].click()
             assert dlg.tabs.currentWidget() is dlg.disputes
+            qtbot.waitUntil(dlg.disputes.targets.start.isEnabled, timeout=15000)
             QTimer.singleShot(25, select)
-            buttons["勾選多項複核"].click()
+            buttons["多項複核／全選"].click()
         finally:
             if dlg.isVisible():
                 dlg.reject()

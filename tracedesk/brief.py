@@ -10,12 +10,14 @@ from .disputes import (
     CONFIRM,
     DISMISS,
     FIX,
+    ITEMS_DONE,
     LIMITED,
     REMEMBER,
     RISK,
     ROLES,
     SKIP,
     WAITING,
+    display_state,
     item_level,
     item_numbers,
     latest_rulings,
@@ -25,6 +27,7 @@ from .disputes import (
 )
 from .files import SECRET, Problem, digest
 from .knowledge import HEADER, READER, READER_GUIDE
+from .reports import OBSERVATION_HEADING, observation_groups, observation_text
 from .scope_report import count_entries, recorded_scope
 from .store import dump, needs_manual_import
 
@@ -68,6 +71,10 @@ def selected_comparison(scope, *, commits=True):
     """Show explicit endpoints when a branch name or release date alone is ambiguous."""
     branch = scope.get("branch", "")
     start = f" ({scope['base'][:9]})" if commits and scope.get("base") else ""
+    if scope.get("first_review"):
+        return (
+            f"審查第一版 · {branch}{start} 工作區" if scope.get("base") else "審查第一版 · 工作區"
+        )
     target = scope.get("target_branch")
     if scope.get("kind") == "range" and target and target != branch:
         end = f" ({scope['end'][:9]})" if commits and scope.get("end") else ""
@@ -169,10 +176,14 @@ def headline(run, rd):
         return f"目前已整理 {r.get('card_count', 0)} 筆專案記憶。"
     if mode == "盤點差異":
         return f"共有 {len(r.get('changes', []))} 個檔案不同。本次只比較內容，尚未檢查功能。"
-    if state == "單項複核完成":
-        if mode == "審查提交":
-            return "原審查意見已處理完畢。各項結果只適用於各自複核的版本，未重新審查完整提交範圍。"
-        return "原審查意見已處理完畢。各項結果只適用於複核當時的版本，未重新審查整份工作區。"
+    if state == ITEMS_DONE or (state == "已結案" and r.get("closure") == "items"):
+        status = (
+            "原審查意見已處理完畢，可直接結案。"
+            if state == ITEMS_DONE
+            else "已依逐項複核結果結案。"
+        )
+        scope = "完整提交範圍" if mode == "審查提交" else "整份工作區"
+        return status + f"各項結果只適用於各自複核的版本，未重新審查{scope}。"
     if state == WAITING:
         return "尚有待確認事項，未判定為程式錯誤。"
     if state == "需處理":
@@ -201,7 +212,7 @@ def business_report(store, rid):
     r, mode = run["result"], run["mode"]
     scope = r.get("scope", {})
     project = store.project(run["project"])["label"]
-    meta = [run["state"], run["updated"][:16].replace("T", " ").replace("-", "/")]
+    meta = [display_state(run["state"]), run["updated"][:16].replace("T", " ").replace("-", "/")]
     if prior := r.get("prior_review"):
         meta.append(f"重新審查 #{prior['id']}")
     if pair := selected_comparison(scope):
@@ -247,6 +258,15 @@ def business_report(store, rid):
             number = numbers.get(rule.get("key"), i)
             rows.append((f"第 {number} 項　{labels.get(outcome, outcome)}", f"{issue}　{reason}"))
         brief.add(f"目前處理結果　·　剩餘 {len(outstanding)} 項意見待處理", rows)
+        brief.add(
+            OBSERVATION_HEADING,
+            (
+                observation_text(
+                    plain(condition) or "請見技術詳情。", plain(impact) or "請見技術詳情。"
+                )
+                for condition, impact in observation_groups(ordered)
+            ),
+        )
     brief.add("已略過 AI 審查的檔案", sorted(r.get("ignored_changes", []), key=path_key))
     attention = []
     imported = r.get("imported", {})
@@ -275,7 +295,11 @@ def business_report(store, rid):
         return brief
 
     readers = [c["reader"] for c in checks if c["role"] == ROLES[0] and c.get("reader")]
-    if not readers and run["state"] in ("已結案", "待結案", *ACTION_STATES, "已驗收"):
+    if (
+        not readers
+        and r.get("closure") != "items"
+        and run["state"] in ("已結案", "待結案", *ACTION_STATES, "已驗收")
+    ):
         cached = store.cached(rid, legacy_key(run))
         if cached:
             readers = [cached]

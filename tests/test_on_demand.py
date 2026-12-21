@@ -50,6 +50,94 @@ def opened(window, tmp_path, monkeypatch, qtbot):
     return root, tip, remote
 
 
+def test_tracking_is_only_changed_in_settings(window, opened, qtbot, monkeypatch):
+    from tracedesk.dialogs import Settings
+
+    root, first, remote = opened
+    w, db, pid = window, window.db, window.pid
+    put(root, "a.py", "a=2\n")
+    latest = commit(root, "second")
+    choose(w.branch, "feature")
+    idle(qtbot, w)
+    assert w.compare.base.currentData() == first
+    assert db.project(pid)["ref"] == "main" and not db.branch(pid, "feature")
+    w.navigate(1)
+    idle(qtbot, w)
+    assert w.compare.isHidden() and w.memory.snap.rev == latest
+    assert w.memory.options.review.isVisible()
+    w.navigate(0)
+    assert w.branch.currentData() == "feature" and not w.pending_btn.isVisible()
+    w.dash.preview.click()
+    idle(qtbot, w)
+    run = db.run(w.rid)
+    assert run["state"] == "完成" and run["result"]["changes"] == ["a.py"]
+    scope = run["result"]["scope"]
+    assert scope["branch"] == "feature" and scope["project_ref"] == "main"
+    assert db.project(pid)["ref"] == "main" and not db.branch(pid, "feature")
+    w.navigate(1)
+    idle(qtbot, w)
+
+    def change_tracking(dlg):
+        assert dlg.tracking.currentData() == "main"
+        dlg.tracking.setCurrentIndex(dlg.tracking.findData("feature"))
+        dlg.save()
+        return dlg.result()
+
+    monkeypatch.setattr(Settings, "load_models", lambda *a: None)
+    monkeypatch.setattr(Settings, "exec", change_tracking)
+    w.settings()
+    idle(qtbot, w)
+    assert db.project(pid)["ref"] == "feature" and w.memory.snap.rev == first
+    assert git(root, "branch", "--show-current").decode().strip() == "main"
+    assert db.manifest(db.branch(pid, "main")["tip"])["rev"] == latest
+    remote.assert_not_called()
+
+
+def test_deleted_comparison_branch_needs_explicit_reselection(window, opened, qtbot):
+    root, _, remote = opened
+    w = window
+    choose(w.branch, "feature")
+    idle(qtbot, w)
+    git(root, "branch", "-d", "feature")
+    w.watch(force=True)
+    idle(qtbot, w)
+    assert w.db.project(w.pid)["ref"] == "main"
+    assert not w.branch.currentData() and not w.compare.base.currentData()
+    assert w.branch.isEnabled() and not w.dash.preview.isEnabled() and not w.dash.go.isEnabled()
+    choose(w.branch, "main")
+    idle(qtbot, w)
+    assert w.dash.go.isEnabled() and w.compare.base.currentData()
+    remote.assert_not_called()
+
+
+def test_prepare_from_old_inventory_restores_original_start(window, opened, qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    root, first, _ = opened
+    w = window
+    put(root, "a.py", "a=33\n")
+    w.dash.preview.click()
+    idle(qtbot, w)
+    rid = w.rid
+    assert not w.db.run(rid)["result"]["scope"]["pinned"]
+    commit(root, "newer")
+    w.watch(track="feature", force=True, preference={"branch": "feature"})
+    idle(qtbot, w)
+    monkeypatch.setattr(
+        "tracedesk.window.ResultDialog",
+        lambda *args: SimpleNamespace(exec=lambda: True, action="review"),
+    )
+    w.result(rid)
+    idle(qtbot, w)
+    assert w.branch.currentData() == "main" and w.compare.base.currentData() == first
+    assert w.db.project(w.pid)["ref"] == "feature"
+    git(root, "switch", "feature")
+    git(root, "branch", "-D", "main")
+    w.result(rid)
+    idle(qtbot, w)
+    assert not w.branch.currentData() and not w.dash.go.isEnabled()
+
+
 def test_only_refresh_contacts_origin(window, opened, qtbot, monkeypatch):
     root, tip, remote = opened
     local = Mock(wraps=sync)
@@ -80,7 +168,9 @@ def test_only_refresh_contacts_origin(window, opened, qtbot, monkeypatch):
     remote.assert_called_once()
 
 
-def test_auto_review_waits_for_person_and_updates_once(window, opened, qtbot, monkeypatch):
+def test_review_requires_start_and_updates_memory_only_after_approval(
+    window, opened, qtbot, monkeypatch
+):
     from PySide6.QtWidgets import QPushButton
     from test_branches import Pass
 
@@ -102,8 +192,13 @@ def test_auto_review_waits_for_person_and_updates_once(window, opened, qtbot, mo
     idle(qtbot, w)
     assert not fake.calls and w.rid is None
     w.dash.prompt.clear()
-    qtbot.waitUntil(lambda: w.notice.action.isVisible(), timeout=20000)
+    qtbot.waitUntil(w.notice.later.isVisible)
+    assert w.notice.action.isVisible() and w.notice.action.isEnabled()
+    assert not w.dash.composer.isVisible()
+    assert not fake.calls and not db.runs(pid)
+    w.notice.action.click()
     idle(qtbot, w)
+    qtbot.waitUntil(lambda: "等你確認" in w.notice.heading.text())
     rid = w.rid
     run = db.run(rid)
     assert run["mode"] == RANGE and run["state"] == "待結案", run["result"].get("error")
@@ -111,6 +206,9 @@ def test_auto_review_waits_for_person_and_updates_once(window, opened, qtbot, mo
     assert run["request"] == "" and "imported" not in run["result"]
     assert db.branch(pid, "main")["memory"] == original
     assert "等你確認" in w.notice.heading.text()
+    assert not w.dash.composer.isVisible() and w.notice.later.text() == "先收起"
+    w.notice.later.click()
+    assert w.dash.composer.isVisible() and w.dash.result.isVisible()
     w.refresh(pid)
     idle(qtbot, w)
     w.start_pending_memory()
@@ -131,10 +229,142 @@ def test_auto_review_waits_for_person_and_updates_once(window, opened, qtbot, mo
     assert all("not_approved" not in p and "local_changes" not in p for p, _ in fake.calls)
     assert db.branch(pid, "main")["memory"] == db.project(pid)["current"]
     assert "已同步" in w.dash.footer.text() and not w.notice.isVisible()
+    assert w.dash.composer.isVisible()
     remote.assert_not_called()
 
 
-def test_manual_memory_picker_keeps_review_pending(window, opened, qtbot, monkeypatch):
+def test_deferred_review_stays_quiet_until_project_reopens(window, opened, qtbot, monkeypatch):
+    root, _, remote = opened
+    w, db, pid = window, window.db, window.pid
+    begin = Mock()
+    monkeypatch.setattr(w, "begin", begin)
+    db.configure(pid, {"auto_memory": True})
+    original = db.memory_version(db.project(pid))
+    w.go_home()
+    put(root, "a.py", "a=2\n")
+    commit(root, "second")
+    w.welcome.resume.click()
+    idle(qtbot, w)
+    begin.assert_not_called()
+    qtbot.waitUntil(w.notice.later.isVisible)
+    assert w.notice.action.isVisible()
+    pending = db.branch(pid, "main")
+    assert pending["memory"] == pending["anchor"] == original != pending["tip"]
+    assert not w.dash.composer.isVisible()
+    qtbot.keyClick(w, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    begin.assert_not_called()
+    w.notice.later.click()
+    assert not w.notice.later.isVisible()
+    assert w.dash.composer.isVisible()
+    w.navigate(1)
+    w.navigate(0)
+    w.dash.prompt.setPlainText("未送出的草稿")
+    w.dash.prompt.clear()
+    w.refresh_btn.click()
+    idle(qtbot, w)
+    w.start_pending_memory()
+    assert not w.notice.later.isVisible()
+    assert db.branch(pid, "main") == pending
+    begin.assert_not_called()
+    remote.assert_called_once()
+    w.go_home()
+    w.welcome.resume.click()
+    idle(qtbot, w)
+    qtbot.waitUntil(w.notice.later.isVisible)
+    begin.assert_not_called()
+    assert w.notice.action.isVisible() and not db.runs(pid)
+
+
+def test_deferral_is_scoped_to_the_current_version(window, opened, qtbot, monkeypatch):
+    root, _, remote = opened
+    w, db, pid = window, window.db, window.pid
+    begin = Mock()
+    monkeypatch.setattr(w, "begin", begin)
+    db.configure(pid, {"auto_memory": True})
+    for value in (2, 3):
+        put(root, "a.py", f"a={value}\n")
+        commit(root, f"version {value}")
+        w.watch(force=True)
+        idle(qtbot, w)
+        qtbot.waitUntil(w.notice.later.isVisible)
+        w.notice.later.click()
+        assert not w.notice.later.isVisible()
+    begin.assert_not_called()
+    assert not db.runs(pid)
+    remote.assert_not_called()
+
+
+def test_adding_folder_requires_consent_to_build_initial_memory(
+    window, tmp_path, qtbot, monkeypatch
+):
+    from test_branches import Pass
+
+    from tracedesk.knowledge import MEMORY
+
+    root = tmp_path / "folder"
+    put(root, "a.py", "a=1\n")
+    fake = Pass()
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
+    dialog = Mock(snap=capture(root))
+    dialog.learn.isChecked.return_value = True
+
+    def accept():
+        dialog.pid = window.db.add(
+            root, root.name, "初始版本", "", dialog.snap, {"auto_memory": True}
+        )
+        return True
+
+    dialog.exec.side_effect = accept
+    monkeypatch.setattr("tracedesk.window.ProjectDialog", lambda *args: dialog)
+    window.add(root)
+    idle(qtbot, window)
+    qtbot.waitUntil(window.notice.later.isVisible)
+    assert not fake.calls and not window.db.runs(dialog.pid)
+    assert not window.dash.composer.isVisible()
+    window.notice.action.click()
+    idle(qtbot, window)
+    run = window.db.run(window.rid)
+    assert run["mode"] == LEARN and run["state"] == "完成"
+    assert [schema for _, schema in fake.calls] == [MEMORY]
+    window.start_pending_memory()
+    assert not window.notice.isVisible()
+
+
+def test_first_review_from_dashboard_and_notice_layout(window, tmp_path, qtbot, monkeypatch):
+    from test_branches import Pass
+
+    w = window
+    root = tmp_path / "first"
+    put(root, "example.py", "print('hello')\n")
+    pid = w.db.add(root, root.name, "初始快照", "", capture(root), {"auto_memory": True})
+    fake = Pass()
+    monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
+    w.refresh(pid)
+    idle(qtbot, w)
+    qtbot.waitUntil(w.notice.later.isVisible)
+    assert not w.dash.composer.isVisible()
+    w.notice.later.click()
+    assert w.dash.go.text() == "審查第一版" and w.dash.composer.isVisible()
+    assert "1 個文字檔" in w.dash.note.text()
+    w.dash.preview.click()
+    idle(qtbot, w)
+    assert w.db.run(w.rid)["result"]["scope"]["first_review"] and not fake.calls
+    w.dash.prompt.setPlainText("核對輸出文字")
+    w.dash.go.click()
+    idle(qtbot, w)
+    review = w.db.run(w.rid)
+    assert review["state"] == "待結案" and len(fake.calls) == 2
+    assert review["result"]["scope"]["first_review"]
+    assert w.dash.go.text() == "開始審查"
+    w.notice.running("main")
+    assert not w.dash.composer.isVisible() and not w.notice.later.isVisible()
+    w.notice.display("手動選擇記憶版本", "尚未建立記憶。", "選擇版本")
+    assert not w.dash.composer.isVisible() and w.notice.later.isVisible()
+    w.notice.later.click()
+    assert w.dash.composer.isVisible() and w.dash.prompt.toPlainText() == "核對輸出文字"
+
+
+def test_manual_memory_update_keeps_review_pending(window, opened, qtbot, monkeypatch):
     from test_branches import Pass
 
     root, initial, _ = opened
@@ -143,7 +373,7 @@ def test_manual_memory_picker_keeps_review_pending(window, opened, qtbot, monkey
     monkeypatch.setattr("tracedesk.engine.Codex", lambda: fake)
     monkeypatch.setattr("tracedesk.memory_ui.confirm", lambda *args: True)
     put(root, "a.py", "a=2\n")
-    chosen = commit(root, "second")
+    commit(root, "second")
     put(root, "a.py", "a=3\n")
     latest = commit(root, "third")
     w.watch(force=True)
@@ -152,21 +382,21 @@ def test_manual_memory_picker_keeps_review_pending(window, opened, qtbot, monkey
     w.navigate(1)
     idle(qtbot, w)
     options = w.memory.options
-    assert options.mode.currentIndex() == 1 and options.pick.isVisible()
-    choose(options.pick, chosen)
+    assert options.mode.currentIndex() == 1 and options.build.isVisible()
+    assert not hasattr(options, "pick")
     options.build.click()
     idle(qtbot, w)
     branch = db.branch(pid, "main")
-    assert db.manifest(branch["memory"])["rev"] == chosen
+    assert db.manifest(branch["memory"])["rev"] == latest
     assert db.manifest(branch["anchor"])["rev"] == initial
     assert db.manifest(branch["tip"])["rev"] == latest
-    assert len(fake.calls) == 1 and "a=2" in fake.calls[0][0] and "a=3" not in fake.calls[0][0]
+    assert len(fake.calls) == 1 and "a=2" not in fake.calls[0][0] and "a=3" in fake.calls[0][0]
     assert git(root, "rev-parse", "HEAD").decode().strip() == latest
     w.navigate(1)
-    assert w.memory.snap.rev == chosen
+    assert w.memory.snap.rev == latest
     options.mode.setCurrentIndex(0)
     options.mode.activated.emit(0)
-    assert db.project(pid)["settings"]["auto_memory"] and options.pick.isHidden()
+    assert db.project(pid)["settings"]["auto_memory"] and options.build.isHidden()
     assert len(fake.calls) == 1
 
 
@@ -185,7 +415,7 @@ def test_refresh_respects_remote_setting_and_uncommitted_mode(window, opened, qt
     remote.assert_not_called()
 
 
-def test_pending_memory_resumes_once_after_returning_to_empty_dashboard(
+def test_pending_memory_needs_consent_after_returning_to_empty_dashboard(
     window, opened, qtbot, monkeypatch
 ):
     _, _, remote = opened
@@ -204,7 +434,20 @@ def test_pending_memory_resumes_once_after_returning_to_empty_dashboard(
     window.start_pending_memory()
     begin.assert_not_called()
     window.navigate(0)
-    qtbot.waitUntil(lambda: begin.called)
+    qtbot.waitUntil(window.notice.later.isVisible)
+    begin.assert_not_called()
+    assert db.branch(pid, "main")["learn"] == -1
+    window.notice.later.click()
+    window.start_pending_memory()
+    assert not window.notice.later.isVisible()
+    assert db.branch(pid, "main")["learn"] == -1
+    begin.assert_not_called()
+    window.go_home()
+    window.welcome.resume.click()
+    idle(qtbot, window)
+    qtbot.waitUntil(window.notice.later.isVisible)
+    begin.assert_not_called()
+    window.notice.action.click()
     window.start_pending_memory()
     begin.assert_called_once_with(LEARN, "", initial={"incremental": -1})
     assert not db.branch(pid, "main")["learn"]

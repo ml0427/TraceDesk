@@ -32,7 +32,7 @@ def history(root, data, selection):
         page = commit_page(root, data["tip"])
         return page, page
     target = selection.get("target") or data["head"]
-    left = commit_page(root, data["oid"])
+    left = ([], "") if data.get("missing_ref") else commit_page(root, data["oid"])
     if target == data["ref"]:
         right = left
     elif target == data["head"]:
@@ -280,8 +280,11 @@ class Comparison(QWidget):
             self.base.setEnabled(False)
         else:
             self.branch.populate(names, data["ref"])
-            self.branch.setToolTip("基準分支，不會切換工作區\n" + data["ref"])
+            self.branch.setToolTip("只用於本次比較，不會改變專案記憶或切換工作區\n" + data["ref"])
             self.base.fill(root, pages[0], prefs.get("base_oid"))
+            if data.get("missing_ref"):
+                self.base.setPlaceholderText("請先重新選擇比較分支")
+                self.base.setEnabled(False)
         if head not in names:
             names.insert(0, head)
         target = prefs.get("target") or head
@@ -384,6 +387,8 @@ class Comparison(QWidget):
                 if branch != target or start != data["tip"]:
                     raise Problem("工作區提交已變更，請重新整理。")
                 choice.update(uncommitted=True, pinned=True)
+            elif data.get("project_ref"):
+                choice.update(pinned=True, project_ref=data["project_ref"])
             return {"workspace_selection": choice}
         if start == end:
             raise Problem("兩端是同一筆提交，請選擇不同的提交。")

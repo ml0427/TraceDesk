@@ -11,6 +11,7 @@ from .changes import StaleReview, hidden_paths, project_root
 from .display_order import natural_key
 from .files import SECRET, Problem, Snapshot, capture, digest, git, git_root, reason, resolve_ref
 from .knowledge import units
+from .memory_state import matching_cards
 
 FIXED = "初始快照"
 # Spaces are invalid in Git refs, so even a local branch called origin/main
@@ -127,10 +128,10 @@ def selection(db, p, names):
     prior = p["ref"].removeprefix("refs/heads/")
     if prior in names:
         return prior
-    if prior.startswith(REMOTE) or db.branch(p["id"], p["ref"]):
-        raise Problem("找不到原本的基準分支「" + p["ref"] + "」，請選擇其他基準分支。")
-    if not names and db.manifest(p["base"])["rev"]:
-        raise Problem("找不到基準分支，請確認 Git 資料夾仍存在。")
+    if prior.startswith(REMOTE) or db.branch(p["id"], p["ref"]) or db.manifest(p["base"])["rev"]:
+        raise Problem(
+            "找不到原本的基準分支「" + p["ref"] + "」，請到「設定 → 同步設定」選擇其他追蹤分支。"
+        )
     return default_branch(project_root(p), names)
 
 
@@ -146,11 +147,24 @@ def describe(root, oid):
     return "  ·  ".join(v for v in (tag, date, title[:120]) if v)
 
 
+def can_inherit(root, source, target):
+    """Only carry Git knowledge forward along the target's first-parent history."""
+    if source == target:
+        return True
+    if not source or not target:
+        return False
+    try:
+        return _on_mainline(root, source, target)
+    except Problem:
+        # The previous tip may no longer be present after a history rewrite.
+        return False
+
+
 def inherited(db, vid, target):
     """Invalidate a changed file's claims even if its quoted fragment survived."""
     hashes = {n: digest(s) for n, s in target.files.items()}
-    cards = [c for c in db.cards(vid) if hashes.get(c["path"]) == c["hash"]]
     old = db.manifest(vid)["files"]
+    cards = matching_cards(db, vid, hashes, previous=old)
     keep = [n for n, h in hashes.items() if old.get(n) == h]
     done = set(db.done(vid)) & {key for _, _, _, key in units(target, keep)}
     return cards, done
@@ -221,6 +235,32 @@ def effective_index(p):
         for name in paths
         if not reason(name, patterns) and not (folder and excluded_parent(name, patterns))
     }
+
+
+def first_version(db, p, oid, tip):
+    """A new folder or an actual root commit, never a truncated Git history."""
+    if oid != tip or db.has_review(p["id"]):
+        return False
+    initial = db.manifest(p["base"])
+    if initial["rev"] and initial["rev"] != oid:
+        return False
+    root = project_root(p)
+    if not oid:
+        return not git_root(root) or not head(root)[1]
+    headers = git(root, "cat-file", "commit", oid).partition(b"\n\n")[0].splitlines()
+    return bool(headers and headers[0].startswith(b"tree ")) and not any(
+        line.startswith(b"parent ") for line in headers
+    )
+
+
+def first_review_size(db, pid, data):
+    """Preview only approved paths. The pipeline checks again at start."""
+    p = db.project(pid)
+    if data["pending"] or not first_version(db, p, data["oid"], data["tip"]):
+        return 0
+    work = capture(project_root(p), patterns=p["patterns"], allowed=index_paths(p))
+    before = db.manifest(p["current"])["files"]
+    return len(before) if before == {n: digest(t) for n, t in work.files.items()} else 0
 
 
 def candidates(db, p, interval=None, check=lambda: None, *, memory=False):
@@ -322,13 +362,14 @@ def sync(db, pid, name=None, check=lambda: None):
         ref, snap = current_base(db, p, check, ref)
         oid = snap.rev
         origin = branch["memory"] if branch else db.memory_version(p)
-        cards, covered = inherited(db, origin, snap)
+        forward = can_inherit(root, db.manifest(origin)["rev"], oid)
+        cards, covered = inherited(db, origin, snap) if forward else ([], set())
         anchor = branch["anchor"] if branch else None
         if not branch and ref == p["ref"].removeprefix("refs/heads/"):
             original = db.manifest(p["base"])
             if original["rev"]:
                 anchor = p["settings"].get("scoped_base", original["id"])
-            if origin != p["base"]:
+            if origin != p["base"] and can_inherit(root, original["rev"], oid):
                 previous, done = inherited(db, p["settings"].get("scoped_base", p["base"]), snap)
                 cards.extend(previous)
                 covered.update(done)
@@ -351,7 +392,10 @@ def sync(db, pid, name=None, check=lambda: None):
             and not (ref == p["ref"] and p["settings"].get("exclusion_revision"))
         ):
             learn = -1
-        vid = db.follow(p, ref, snap, anchor, cards, covered, learn)
+        if not forward:
+            # Keep the outstanding review anchor, never the later memory pointer.
+            learn = -1 if not covered else 0
+        vid = db.follow(p, ref, snap, anchor, cards, covered, learn, keep_memory=forward)
         branch = db.branch(pid, ref)
     title = describe(root, oid)
     pending = None
@@ -483,6 +527,11 @@ def workspace_scope(root, ref, base, work, patterns, check=lambda: None, at_head
         upstream=[],
         both=[],
     )
+    if active == "尚無提交":
+        try:
+            scope["unborn_branch"] = _head_name(root)
+        except Problem:
+            pass
     if base.rev:
         scope["title"] = describe(root, base.rev)
     if base.rev and tip and tip != base.rev:
@@ -502,8 +551,14 @@ def workspace_scope(root, ref, base, work, patterns, check=lambda: None, at_head
 
 
 def project_ref(scope):
-    """HEAD-only comparisons do not change the project's tracked branch."""
-    return scope.get("project_ref") if scope.get("uncommitted") else scope.get("branch")
+    """A frozen comparison may use a different branch than project memory."""
+    if scope.get("uncommitted"):
+        return scope.get("project_ref")
+    return (
+        scope.get("project_ref", scope.get("branch"))
+        if scope.get("pinned")
+        else scope.get("branch")
+    )
 
 
 def verify_uncommitted(root, selection):
@@ -523,7 +578,14 @@ def freeze_workspace(db, p, check=lambda: None, *, pending=None, choice=None):
     root = project_root(p)
     pinned = bool(choice and choice.get("pinned"))
     uncommitted = bool(choice and choice.get("uncommitted"))
-    if choice and not uncommitted and choice["branch"] != p["ref"]:
+    if (
+        choice
+        and not uncommitted
+        and (
+            choice.get("project_ref", p["ref"]) != p["ref"]
+            or (choice["branch"] != p["ref"] and not (pinned and "project_ref" in choice))
+        )
+    ):
         raise Problem("比較基準已變更，請重新整理後確認。")
     start = verify_uncommitted(root, choice) if uncommitted else None
     if pinned:
@@ -547,6 +609,8 @@ def freeze_workspace(db, p, check=lambda: None, *, pending=None, choice=None):
     scope = workspace_scope(root, ref, base, work, p["patterns"], check, start)
     if choice:
         scope["pinned"] = pinned
+        if pinned and ref != p["ref"]:
+            scope["project_ref"] = p["ref"]
         if uncommitted:
             scope.update(uncommitted=True, project_ref=p["ref"], right="工作區（只看未提交修改）")
         verify_branch(p, scope)
@@ -565,6 +629,10 @@ def item_scope(p, scope):
         branch, tip = head(project_root(p))
         if branch != scope["head"]:
             raise StaleReview("工作分支已變更，請切回原分支複核。")
+        if tip != scope["tip"] and branch == scope["branch"] and scope["base"] == scope["tip"]:
+            # Only this item may follow the work branch. verify_branch will check
+            # the original commit is still on its first-parent history.
+            return scope | {"pinned": True, "tip": tip}
         return scope | {"tip": tip}
     return scope
 

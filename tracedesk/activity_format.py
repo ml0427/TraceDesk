@@ -6,6 +6,8 @@ from .brief import selected_comparison, version
 def comparison(scope, *, branch=True):
     if not scope:
         return ""
+    if scope.get("first_review"):
+        return selected_comparison(scope) if branch else "空白起點 → 第一版工作區"
     if branch and (pair := selected_comparison(scope)):
         return pair
     if scope.get("kind") == "range":
