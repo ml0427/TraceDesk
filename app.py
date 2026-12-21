@@ -60,6 +60,10 @@ def main():
         if test:
             win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         win.show()
+        if not test:
+            from tracedesk.desktop_shortcut import refresh_desktop_shortcut
+
+            QTimer.singleShot(0, refresh_desktop_shortcut)
         if test:
             from tracedesk import IS_RELEASE, VERSION
             from tracedesk.bridge import Codex
