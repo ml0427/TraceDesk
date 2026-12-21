@@ -128,6 +128,15 @@ def selection(db, p, names):
     prior = p["ref"].removeprefix("refs/heads/")
     if prior in names:
         return prior
+    # Older projects saved Git's symbolic HEAD before a concrete tracking branch
+    # existed. Resolve it once, never fall back to a different named branch.
+    if p["ref"] == "HEAD" and names and not db.branch(p["id"], "HEAD"):
+        root = project_root(p)
+        current, tip = head(root)
+        base = db.manifest(p["base"])["rev"]
+        if current in names and (not base or can_inherit(root, base, tip)):
+            return current
+        raise Problem("無法確認 HEAD 對應的原分支，請到「設定 → 同步設定」選擇追蹤分支。")
     if prior.startswith(REMOTE) or db.branch(p["id"], p["ref"]) or db.manifest(p["base"])["rev"]:
         raise Problem(
             "找不到原本的基準分支「" + p["ref"] + "」，請到「設定 → 同步設定」選擇其他追蹤分支。"
@@ -365,7 +374,8 @@ def sync(db, pid, name=None, check=lambda: None):
         forward = can_inherit(root, db.manifest(origin)["rev"], oid)
         cards, covered = inherited(db, origin, snap) if forward else ([], set())
         anchor = branch["anchor"] if branch else None
-        if not branch and ref == p["ref"].removeprefix("refs/heads/"):
+        resolved_head = name is None and p["ref"] == "HEAD" and ref != p["ref"]
+        if not branch and (ref == p["ref"].removeprefix("refs/heads/") or resolved_head):
             original = db.manifest(p["base"])
             if original["rev"]:
                 anchor = p["settings"].get("scoped_base", original["id"])
@@ -376,6 +386,10 @@ def sync(db, pid, name=None, check=lambda: None):
         check()
         if resolve_ref(root, branch_ref(ref)) != oid:
             raise Problem("同步期間分支有新提交，請重新整理。")
+        if resolved_head:
+            base = db.manifest(p["base"])["rev"]
+            if head(root) != (ref, oid) or (base and not can_inherit(root, base, oid)):
+                raise Problem("同步期間 HEAD 或提交歷史已變更，請重新整理。")
         prior = (
             branch["tip"]
             if branch

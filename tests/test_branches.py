@@ -285,6 +285,50 @@ def test_workspace_tracks_all_layers_without_checkout(repo):
     assert head(root)[0] == "feature"
 
 
+def test_symbolic_head_keeps_prior_interval_and_tracks_the_resolved_branch(repo):
+    root, db, _ = repo
+    git(root, "switch", "-c", "topic")
+    put(root, "a.py", "a=3\n")
+    first = commit(root, "topic start")
+    pid = db.add(root, "legacy", "HEAD", "", capture(root, "HEAD"))
+    put(root, "a.py", "a=4\n")
+    latest = commit(root, "later")
+    data = sync(db, pid)
+    assert data["ref"] == "topic"
+    assert data["pending"]["start"] == first and data["pending"]["end"] == latest
+    git(root, "switch", "main")
+    assert sync(db, pid)["ref"] == "topic"
+    git(root, "branch", "-D", "topic")
+    with pytest.raises(Problem, match="找不到原本的基準分支"):
+        sync(db, pid)
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_symbolic_head_cannot_guess_a_branch_without_matching_history(repo, detached):
+    root, db, _ = repo
+    git(root, "switch", "-c", "topic")
+    put(root, "a.py", "a=3\n")
+    commit(root, "topic start")
+    pid = db.add(root, "legacy", "HEAD", "", capture(root, "HEAD"))
+    git(root, "switch", "--detach" if detached else "main")
+    with pytest.raises(Problem, match="同步設定"):
+        sync(db, pid)
+    assert db.project(pid)["ref"] == "HEAD"
+
+
+def test_symbolic_head_rechecked_before_binding_to_branch(repo):
+    root, db, _ = repo
+    pid = db.add(root, "legacy", "HEAD", "", capture(root, "HEAD"))
+    git(root, "branch", "topic")
+
+    def switch():
+        git(root, "switch", "topic")
+
+    with pytest.raises(Problem, match="同步期間 HEAD"):
+        sync(db, pid, check=switch)
+    assert db.project(pid)["ref"] == "HEAD" and db.branch(pid, "main") is None
+
+
 def test_update_uses_new_base_while_preserving_unreviewed_range(repo):
     root, db, pid = repo
     first = sync(db, pid)
