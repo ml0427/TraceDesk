@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-VERSION = "2.9.2"
+VERSION = "2.10.0"
 BUNDLE_MARKER = "TraceDesk-build.json"
 
 
