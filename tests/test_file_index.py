@@ -79,6 +79,15 @@ def test_upgrade_uses_visible_index_not_previous_worktree(folder):
     assert "索引" in db.run(rid)["result"]["error"]
 
 
+def test_legacy_range_missing_commits_stops_after_index_validation(folder):
+    _, db, pid = folder
+    approved = db.project(pid)["current"]
+    rid = db.new_run(pid, REVIEW_ONLY, "")
+    db.update(rid, target=approved, result={"scope": {"kind": "range"}})
+    assert Pipeline(db, rid).execute() == "失敗"
+    assert "重新選擇提交範圍" in db.run(rid)["result"]["error"]
+
+
 def test_removing_glob_does_not_approve_unseen_files(folder):
     root, db, pid = folder
     db.configure(pid, {}, patterns="")

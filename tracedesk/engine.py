@@ -589,9 +589,7 @@ class Pipeline:
         # Reuse frozen snapshots for retries, including previously imported reviews.
         scope = self.r.get("scope")
         if scope and self.run["target"]:
-            if scope["kind"] == "range":
-                verify_interval_direction(project_root(self.p), scope["base"], scope["end"])
-            elif not self.r.get("handoff") and self.mode != LEARN:
+            if not self.r.get("handoff") and scope["kind"] != "range" and self.mode != LEARN:
                 verify_scope(self.db, self.run, self.p, self.control.check)
             return self.run["parent"], self.run["target"]
         if self.run["source"] and not scope:
@@ -790,8 +788,13 @@ class Pipeline:
             self.confirm_files()
         vid, target = self.endpoints()
         check_index(self.db, self.p, vid, target)
-        old = self.db.snapshot(vid)
         scope = self.r["scope"]
+        if self.run["target"] and scope["kind"] == "range":
+            # A legacy retry must pass the current file index before checking its Git range.
+            if not scope.get("base") or not scope.get("end"):
+                raise Problem("舊版任務缺少起點或終點，請重新選擇提交範圍。")
+            verify_interval_direction(project_root(self.p), scope["base"], scope["end"])
+        old = self.db.snapshot(vid)
         if self.mode == LEARN:
             manual = bool(self.r.get("memory_choice"))
             tracked = self.db.branch(self.pid, scope["branch"])
