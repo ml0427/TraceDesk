@@ -12,11 +12,9 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
-    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
-    QShortcut,
     QTextCharFormat,
     QTextCursor,
 )
@@ -24,6 +22,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QComboBox,
+    QDialog,
     QFileDialog,
     QMainWindow,
     QMenu,
@@ -40,7 +39,7 @@ from .activity_view import GoalCard, LiveRecord, memory_remaining
 from .baseline import branch_ref, branches, first_review_size, remote_status, sync
 from .bridge import Codex, Control
 from .changes import StaleItem, StaleReview
-from .comparison import LOADING, Comparison, HeaderChoice, history
+from .comparison import LOADING, Comparison, HeaderChoice, history, target_history
 from .conversation_summary import summarize
 from .dialogs import IntervalDialog, ProjectDialog, Settings
 from .disputes import ACTION_STATES, FIX, ITEMS_DONE, RECHECK, display_state, unresolved
@@ -241,7 +240,7 @@ class Dashboard(QWidget):
         self.imported = None
         self.original = ""
 
-        self.go = btn("開始審查", owner.run_new, "primary", "Ctrl + Enter")
+        self.go = btn("開始審查", owner.run_new, "primary")
         self.go.setMinimumWidth(108)
         self.preview = btn(
             "盤點差異", lambda: owner.run_new(local=True), tip="只在本機比對所選範圍，不使用訂閱"
@@ -345,7 +344,7 @@ class Dashboard(QWidget):
 
     def first_review_count(self):
         compare = self.owner.compare
-        if not compare.workspace or compare.uncommitted or compare.base.currentIndex() != 0:
+        if not compare.workspace or compare.base.currentIndex() != 0:
             return 0
         return (self.owner.baseline or {}).get("first_review_size", 0)
 
@@ -363,9 +362,9 @@ class Dashboard(QWidget):
         self.note.setText(
             f"沒有前一版，審查索引內 {first} 個文字檔"
             if first
-            else "基準自動鎖定 HEAD"
-            if compare.uncommitted
-            else "含工作區修改"
+            else "僅未提交修改"
+            if compare.workspace and compare.at_head
+            else "從所選基準比到工作區"
             if compare.workspace
             else "只比對提交"
         )
@@ -520,7 +519,7 @@ class Main(QMainWindow):
         self.tabs = QButtonGroup(self)
         self.nav = []
         header = row(head, 7, (21, 12, 18, 12))
-        self.home_button = btn("回首頁", self.go_home, "plain", "回到專案首頁  Alt + Home")
+        self.home_button = btn("回首頁", self.go_home, "plain", "回到專案首頁")
         self.suspended = None
         put(header, logo_w, label("循跡", "brand"), 5, self.home_button)
         for index, title in enumerate(("工作台", "專案記憶", "任務紀錄")):
@@ -534,7 +533,7 @@ class Main(QMainWindow):
         self.login.setIconSize(QSize(13, 13))
         self.login.setIcon(dot(DIM))
         self.about = btn("？", self.help, "plain", "使用說明")
-        self.mini = btn("小窗", self.compact, "plain", "置頂進度視窗  Ctrl + M")
+        self.mini = btn("小窗", self.compact, "plain", "置頂進度視窗")
         self.monitor = None
         put(header, None, self.login, self.mini, self.about)
         self.central = QStackedWidget()
@@ -551,6 +550,7 @@ class Main(QMainWindow):
         self.compare = Comparison()
         self.branch = self.compare.branch
         self.branch.activated.connect(self.change_branch)
+        self.compare.base.selected.connect(self.change_base)
         self.compare.changed.connect(self.remember_comparison)
         self.compare.reload.connect(self.reload_target)
         self.remote = label("", "small")
@@ -592,16 +592,6 @@ class Main(QMainWindow):
         self.tick.start(500)
         self.dash.prompt.textChanged.connect(self.schedule_memory)
         self.pages.currentChanged.connect(self.schedule_memory)
-        self.shortcuts = [
-            QShortcut(QKeySequence(k), self, activated=fn)
-            for k, fn in [
-                ("Ctrl+Return", lambda: self.dash.composer.isVisible() and self.run_new()),
-                ("Ctrl+O", self.add),
-                ("Ctrl+M", self.compact),
-                ("Alt+Home", self.go_home),
-                ("F1", self.help),
-            ]
-        ]
         self.tray = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = QSystemTrayIcon(logo(), self)
@@ -663,7 +653,6 @@ class Main(QMainWindow):
                 and self.baseline
                 and self.baseline.get("pending")
                 and self.compare.workspace
-                and not self.compare.uncommitted
                 and self.compare.base.currentIndex() == 0
             )
         )
@@ -758,7 +747,7 @@ class Main(QMainWindow):
         self.pid = pid
         self.db.set_pref("selected", pid)
         p = self.db.project(pid)
-        self.projects.setToolTip(p["root"] + "\nCtrl + O  選擇其他資料夾")
+        self.projects.setToolTip(p["root"])
         self.baseline = self.tracked = None
         self.tracking_names = ()
         self.clear_remote()
@@ -823,9 +812,11 @@ class Main(QMainWindow):
         branch = self.db.branch(self.pid, p["ref"])
         started = branch["memory_ready"] if branch else covered
         text = f"{len(cards)} 筆 AI 記憶" if started or covered else "尚未建立記憶，仍可審查"
-        if self.memory_complete:
+        if self.tracked and self.tracked.get("pending_unavailable"):
+            text += "   /   無法確認待核對範圍，請檢查 Git 紀錄"
+        elif self.memory_complete:
             text += "   /   記憶已同步"
-        elif branch and branch["anchor"] != branch["tip"]:
+        elif branch and branch["anchor"] != branch["tip"] and self.has_pending_commits:
             text += "   /   待核對提交"
         elif started and memory != p["current"]:
             text += "   /   記憶版本較舊"
@@ -926,9 +917,7 @@ class Main(QMainWindow):
         if on:
             self.notice.clear()
         self.home_button.setEnabled(not on)
-        self.home_button.setToolTip(
-            "請等任務完成或先停止任務" if on else "回到專案首頁  Alt + Home"
-        )
+        self.home_button.setToolTip("請等任務完成或先停止任務" if on else "回到專案首頁")
         d = self.dash
         for w in (
             self.projects,
@@ -980,7 +969,8 @@ class Main(QMainWindow):
         ready = (
             enabled
             and self.baseline is not None
-            and (not self.baseline.get("missing_ref") or self.compare.uncommitted)
+            and self.compare.ready
+            and not self.baseline.get("missing_ref")
         )
         self.dash.go.setEnabled(ready)
         self.dash.preview.setEnabled(ready)
@@ -1081,8 +1071,12 @@ class Main(QMainWindow):
         Job(self, execute, finish, lambda e: finish(error=e), progress)
         return True
 
+    @property
+    def has_pending_commits(self):
+        return bool(self.tracked and self.tracked.get("pending"))
+
     def pending_review(self):
-        if self.tracked and self.tracked.get("pending") and not self.watching:
+        if self.has_pending_commits and not self.watching:
             self.choose_interval(self.tracked["pending"] | {"branch": self.tracked["ref"]})
 
     def choose_interval(self, pending=None):
@@ -1515,12 +1509,7 @@ class Main(QMainWindow):
             self.navigate(0)
             scope = run["result"].get("scope", {})
             prefs = {}
-            if scope.get("uncommitted"):
-                prefs = self.db.pref(f"comparison:{self.pid}", {})
-                prefs.pop("target", None)
-                prefs.pop("target_oid", None)
-                prefs["uncommitted"] = True
-            elif scope.get("kind") == "workspace" and scope.get("base"):
+            if scope.get("kind") == "workspace" and scope.get("base"):
                 prefs = {"branch": scope["branch"], "base_oid": scope["base"]}
             self.watch(force=True, preference=prefs)
             if run["request"]:
@@ -1534,12 +1523,26 @@ class Main(QMainWindow):
     def remember_comparison(self):
         if self.pid and self.baseline:
             self.db.set_pref(f"comparison:{self.pid}", self.compare.preference())
+            self.update_actions()
             self.update_header()
             self.dash.update_source()
             self.schedule_memory()
 
     def reload_target(self, switching):
-        self.watch(force=True, preference=self.compare.preference(switching))
+        self.watch(
+            force=True,
+            preference=self.compare.preference(switching),
+            targets_for=self.compare.base.currentData(),
+        )
+
+    def change_base(self):
+        if self.compare.base.currentData() == self.compare.end.exclude:
+            return
+        self.watch(
+            force=True,
+            preference=self.compare.preference(),
+            targets_for=self.compare.base.currentData(),
+        )
 
     def change_branch(self, index):
         if self.busy or self.watching or not self.pid or index < 0:
@@ -1551,7 +1554,9 @@ class Main(QMainWindow):
             prefs["branch"] = name
             self.watch(force=True, preference=prefs)
 
-    def watch(self, *, force=False, preference=None, query_remote=False, track=None):
+    def watch(
+        self, *, force=False, preference=None, query_remote=False, track=None, targets_for=None
+    ):
         if self.busy or not self.pid or self.closing or QApplication.activeModalWidget():
             return
         if self.watching or (
@@ -1565,6 +1570,7 @@ class Main(QMainWindow):
         key = f"comparison:{pid}"
         prefs = self.db.pref(key, {}) if preference is None else preference
         previous = self.baseline
+        can_reuse = previous and not force and self.compare.ready
         self.watching = True
         self.update_actions()
         if track or (
@@ -1576,13 +1582,23 @@ class Main(QMainWindow):
             self.compare.end.status(LOADING)
 
         def read(_):
+            if targets_for:
+                # Keep the loaded base pages and project memory untouched.
+                return target_history(root, previous, prefs, targets_for)
             # Only a deliberate change in project settings may move the tracking branch.
             tracked = sync(self.db, pid, track)
             data = tracked.copy()
+            if prefs.pop("uncommitted", False):
+                # Old preferences stored the hidden, inactive baseline. Migrate
+                # the effective HEAD comparison once, then use normal choices.
+                prefs.clear()
+                prefs["branch"] = tracked["head"]
             branch = prefs.get("branch")
             if branch and tracked["oid"] and branch != tracked["ref"]:
                 data.update(ref=branch, project_ref=tracked["ref"], pending=None)
-                if branch in tracked["names"]:
+                if branch == tracked["head"] and tracked["tip"]:
+                    data["oid"] = tracked["tip"]
+                elif branch in tracked["names"]:
                     data["oid"] = resolve_ref(root, branch_ref(branch))
                 else:
                     # Never silently compare against a different branch after deletion.
@@ -1590,7 +1606,7 @@ class Main(QMainWindow):
             if prefs.get("branch") != data["ref"]:
                 prefs.pop("base_oid", None)
             fields = ("names", "ref", "oid", "head", "tip", "project_ref")
-            reuse = previous and not force and all(data.get(k) == previous.get(k) for k in fields)
+            reuse = can_reuse and all(data.get(k) == previous.get(k) for k in fields)
             pages = None if reuse else history(root, data, prefs)
             # Avoid reading the workspace of an established project just to open it.
             data["single_version"] = (
@@ -1598,11 +1614,7 @@ class Main(QMainWindow):
                 if reuse
                 else not pages or (len(pages[0][0]) == 1 and not pages[0][1])
             )
-            if (
-                data["single_version"]
-                and not prefs.get("uncommitted")
-                and not data.get("project_ref")
-            ):
+            if data["single_version"] and not data.get("project_ref"):
                 data["first_review_size"] = first_review_size(self.db, pid, data)
             return tracked, data, pages
 
@@ -1610,13 +1622,17 @@ class Main(QMainWindow):
             self.watching = False
             if self.closing:
                 return False
-            if self.pid != pid:
+            if self.pid != pid or (targets_for and self.baseline is not previous):
                 QTimer.singleShot(0, self.watch)
                 return False
             return True
 
         def ready(result):
             if not release():
+                return
+            if targets_for:
+                self.compare.update_end(root, prefs, result)
+                self.remember_comparison()
                 return
             self.tracked, data, pages = result
             self.tracking_names = self.tracked["names"]
@@ -1626,7 +1642,7 @@ class Main(QMainWindow):
                 if (
                     data["oid"]
                     and self.compare.base.currentIndex() >= 0
-                    and self.compare.end.currentIndex() >= 0
+                    and self.compare.target.currentIndex() >= 0
                 ):
                     self.db.set_pref(key, self.compare.preference())
             self.update_actions()
@@ -1634,16 +1650,17 @@ class Main(QMainWindow):
             p = self.db.project(pid)
             if not self.busy:
                 self.dash.update_source()
-            if data["changed"]:
+            if (
+                data["changed"]
+                or not previous
+                or (data.get("pending_unavailable") != previous.get("pending_unavailable"))
+            ):
                 self.footer()
-                if not self.busy:
-                    self.dash.append(
-                        "專案基準已同步  ·  "
-                        + self.tracked["ref"]
-                        + "  ·  "
-                        + self.tracked["title"],
-                        ink=MINT,
-                    )
+            if data["changed"] and not self.busy:
+                self.dash.append(
+                    "專案基準已同步  ·  " + self.tracked["ref"] + "  ·  " + self.tracked["title"],
+                    ink=MINT,
+                )
             if self.pages.currentIndex() == 1 and (data["changed"] or force):
                 self.memory.load(refresh_paths=force)
             remote_key = (pid, data["ref"], data["oid"])
@@ -1651,7 +1668,7 @@ class Main(QMainWindow):
                 data["oid"]
                 and not data.get("missing_ref")
                 and p["settings"]["remote"]
-                and not self.compare.uncommitted
+                and data["ref"] != "分離 HEAD"
             )
             if not allowed or self.remote_key != remote_key:
                 self.clear_remote()
@@ -1732,7 +1749,6 @@ class Main(QMainWindow):
             or self.pages.currentIndex() != 0
             or self.dash.prompt.toPlainText().strip()
             or not self.compare.workspace
-            or self.compare.uncommitted
             or self.compare.base.currentIndex() != 0
         ):
             self.notice.clear()
@@ -1752,6 +1768,9 @@ class Main(QMainWindow):
             return
         key = (self.pid, p["ref"], record["anchor"], record["tip"], record["learn"])
         if record["anchor"] != record["tip"]:
+            if not self.has_pending_commits:
+                self.notice.clear()
+                return
             run = self.db.tracked_review(record)
             if run and run.get("closure") != "items":
                 self.notice.review(p, record, run)
@@ -1839,33 +1858,29 @@ class Main(QMainWindow):
         QTimer.singleShot(0, QApplication.quit)
 
     def help(self):
-        import sys
-
-        from PySide6.QtWidgets import QDialog
-
         d = QDialog(self)
-        d.resize(650, 560)
         d.setWindowTitle("使用說明  ·  循跡")
-        doc = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1])) / "README.md"
-        content = (
-            doc.read_text(encoding="utf-8")
-            if doc.is_file()
-            else "加入專案後可比對工作區與基準分支，獨立審查邏輯和寫法。"
-        )
-        put(
-            col(d, 10, 18),
+        layout = put(
+            col(d, 14, 20),
             put(
                 row(),
                 label("循跡 TraceDesk  " + DISPLAY_VERSION, "section"),
                 None,
                 btn("檢查更新", lambda: (d.accept(), self.updates.manual()), "link"),
             ),
-            view(content),
-            put(
-                row(),
-                label("Ctrl + O  加入專案     Ctrl + Enter  執行     F1  說明", "small"),
-                None,
-                btn("關閉", d.accept),
-            ),
+            line(),
+            label("開啟專案後，選好「比較基準」和「審查目標」。"),
+        )
+        for action, detail in (
+            ("盤點差異", "只在本機比對檔案，不使用 AI。"),
+            ("開始審查", "使用 ChatGPT 訂閱檢查程式邏輯與寫法。"),
+            ("查看結果", "逐項查看問題，修正後可單獨複核。"),
+        ):
+            layout.addLayout(put(row(space=16), label(action, "mint"), label(detail), None))
+        put(
+            layout,
+            None,
+            line(),
+            put(row(), label("循跡不會修改或提交程式碼。", "muted"), None, btn("關閉", d.accept)),
         )
         d.exec()

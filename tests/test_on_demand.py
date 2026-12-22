@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt, QTimer
 from test_branches import commit, make, put, task
 
 from tracedesk.baseline import sync
-from tracedesk.comparison import UNCOMMITTED
 from tracedesk.engine import LEARN
 from tracedesk.files import capture, git
 from tracedesk.sample import create_demo
@@ -97,6 +96,54 @@ def test_tracking_is_only_changed_in_settings(window, opened, qtbot, monkeypatch
     assert git(root, "branch", "--show-current").decode().strip() == "main"
     assert db.manifest(db.branch(pid, "main")["tip"])["rev"] == latest
     remote.assert_not_called()
+
+
+def test_rewound_tracking_branch_does_not_offer_reverse_review(
+    window, tmp_path, qtbot, monkeypatch
+):
+    root = make(tmp_path / "rewind")
+    put(root, "a.py", "a=1\n")
+    first = commit(root, "first")
+    put(root, "a.py", "a=2\n")
+    reviewed = commit(root, "reviewed")
+    db = window.db
+    pid = db.add(
+        root,
+        root.name,
+        "main",
+        "",
+        capture(root, "main"),
+        dict(auto_review=True, auto_memory=False, remote=False),
+    )
+    begin = Mock()
+    monkeypatch.setattr(window, "begin", begin)
+    window.refresh(pid)
+    idle(qtbot, window)
+    anchor = db.branch(pid, "main")["anchor"]
+    git(root, "switch", "-c", "work")
+    git(root, "branch", "-f", "main", first)
+    window.refresh(pid)
+    idle(qtbot, window)
+    window.start_pending_memory()
+    begin.assert_not_called()
+    assert db.branch(pid, "main")["anchor"] == anchor
+    assert window.tracked["pending"] is None and not window.pending_btn.isVisible()
+    assert "待核對提交" not in window.dash.footer.text()
+    assert window.dash.composer.isVisible() and not window.notice.isVisible()
+    window.navigate(1)
+    idle(qtbot, window)
+    assert not window.memory.options.review.isVisible()
+
+    db.configure(pid, {"auto_review": False})
+    put(root, "a.py", "a=3\n")
+    latest = commit(root, "new work")
+    git(root, "branch", "-f", "main", latest)
+    window.refresh(pid)
+    idle(qtbot, window)
+    assert window.tracked["pending"]["start"] == reviewed
+    assert window.tracked["pending"]["end"] == latest
+    assert window.pending_btn.isVisible() and "待核對提交" in window.dash.footer.text()
+    begin.assert_not_called()
 
 
 def test_deleted_comparison_branch_needs_explicit_reselection(window, opened, qtbot):
@@ -422,19 +469,37 @@ def test_manual_memory_update_keeps_review_pending(window, opened, qtbot, monkey
     assert len(fake.calls) == 1
 
 
-def test_refresh_respects_remote_setting_and_uncommitted_mode(window, opened, qtbot):
-    _, _, remote = opened
+def test_legacy_worktree_opens_at_editable_head_and_respects_remote_setting(window, opened, qtbot):
+    root, first, remote = opened
+    pid = window.pid
+    git(root, "switch", "feature")
+    put(root, "a.py", "a=2\n")
+    tip = commit(root, "new on feature")
+    key = f"comparison:{pid}"
+    window.db.set_pref(key, dict(branch="main", base_oid=first, uncommitted=True))
+    window.refresh(pid)
+    idle(qtbot, window)
+    c = window.compare
+    assert c.workspace and c.branch.currentData() == c.target.currentData() == "feature"
+    assert c.base.currentData() == tip and c.branch.isEnabled() and c.base.isEnabled()
+    assert "uncommitted" not in window.db.pref(key)
+    assert window.db.project(pid)["ref"] == "main"
+    remote.assert_not_called()
     window.db.configure(window.pid, {"remote": False})
     window.refresh_btn.click()
     idle(qtbot, window)
     remote.assert_not_called()
     window.db.configure(window.pid, {"remote": True})
-    choose(window.compare.end, UNCOMMITTED)
-    idle(qtbot, window)
     window.refresh_btn.click()
     idle(qtbot, window)
-    assert window.compare.uncommitted
-    remote.assert_not_called()
+    remote.assert_called_once_with(root, "feature", tip)
+    choose(c.base, first)
+    idle(qtbot, window)
+    assert c.workspace and c.base.currentData() == first
+    window.refresh(pid)
+    idle(qtbot, window)
+    assert c.workspace and c.base.currentData() == first
+    assert "uncommitted" not in window.db.pref(key)
 
 
 def test_obsolete_first_read_cannot_resume_on_dashboard(window, opened, qtbot, monkeypatch):

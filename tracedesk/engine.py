@@ -21,6 +21,7 @@ from .baseline import (
     verify_branch,
     verify_commit,
     verify_interval,
+    verify_interval_direction,
     verify_uncommitted,
 )
 from .bridge import Codex, Control, validate
@@ -478,6 +479,34 @@ class Pipeline:
         self.r["card_count"] = len(cards)
         return len(cards)
 
+    def check_interval(self):
+        """Validate a new range before asking about files or changing the index."""
+        interval = self.r.get("interval")
+        if not interval or len(interval) != 2 or not all(interval):
+            raise Problem("請選擇起點和終點。")
+        root = project_root(self.p)
+        branch = self.r.get("interval_branch") or self.p["ref"]
+        target = self.r.get("interval_target_branch")
+        if target and all(isinstance(item, str) for item in interval):
+            verify_interval(root, branch, target, interval)
+            return
+
+        # A saved inventory may refer to snapshots instead of live branch names.
+        # Keep their IDs, but compare their actual commits. Freeze legacy refs.
+        revisions = []
+        for item in interval:
+            if type(item) is int:
+                snapshot = self.db.manifest(item)
+                if snapshot["project"] != self.pid or not snapshot["rev"]:
+                    raise Problem("提交快照不屬於此專案。")
+                revisions.append(snapshot["rev"])
+            else:
+                revisions.append(resolve_ref(root, item))
+        verify_interval_direction(root, *revisions)
+        self.r["interval"] = [
+            item if type(item) is int else oid for item, oid in zip(interval, revisions)
+        ]
+
     def confirm_files(self):
         """Only an interactive choice may extend a project index."""
         if self.choose is None or self.run["target"] or self.r.get("incremental"):
@@ -560,7 +589,9 @@ class Pipeline:
         # Reuse frozen snapshots for retries, including previously imported reviews.
         scope = self.r.get("scope")
         if scope and self.run["target"]:
-            if not self.r.get("handoff") and scope["kind"] != "range" and self.mode != LEARN:
+            if scope["kind"] == "range":
+                verify_interval_direction(project_root(self.p), scope["base"], scope["end"])
+            elif not self.r.get("handoff") and self.mode != LEARN:
                 verify_scope(self.db, self.run, self.p, self.control.check)
             return self.run["parent"], self.run["target"]
         if self.run["source"] and not scope:
@@ -584,13 +615,9 @@ class Pipeline:
                 title=describe(root, oid),
             )
         elif self.mode == RANGE or self.r.get("interval"):
-            interval = self.r.get("interval")
-            if not interval or len(interval) != 2 or not all(interval):
-                raise Problem("請選擇起點和終點。")
+            interval = self.r["interval"]
             branch = self.r.get("interval_branch") or self.p["ref"]
             target_branch = self.r.get("interval_target_branch")
-            if target_branch and not all(type(item) is int for item in interval):
-                verify_interval(root, branch, target_branch, interval)
             ids = []
             details = []
             for item in interval:
@@ -613,7 +640,7 @@ class Pipeline:
                         ids.append(item)
                         continue
                 else:
-                    oid = resolve_ref(root, item)
+                    oid = item
                     title = describe(root, oid)
                 snap = capture(
                     root,
@@ -636,7 +663,7 @@ class Pipeline:
             choice = self.r.get("workspace_selection") if self.mode != LEARN else None
             pinned = choice and choice.get("pinned")
             if choice and choice.get("uncommitted") and not pinned:
-                raise Problem("只看未提交修改需要鎖定目前 HEAD，請重新選擇。")
+                raise Problem("原審查的 HEAD 資訊不完整，請重新選擇比較基準。")
             if pinned:
                 # A historical comparison must not move the branch tip or its memory.
                 oid = choice["base"]
@@ -757,6 +784,8 @@ class Pipeline:
         )
         if self.r.get("memory_review"):
             verify_memory_review(self.db, self.p, self.r)
+        if not self.run["target"] and (self.mode == RANGE or self.r.get("interval")):
+            self.check_interval()
         if not self.r.get("memory_choice"):
             self.confirm_files()
         vid, target = self.endpoints()
@@ -1028,7 +1057,11 @@ class Pipeline:
         text = "\n比較方向  " + scope["left"] + " → " + scope["right"] + "\n"
         if scope.get("first_review"):
             text += FIRST_REVIEW + "\n"
-        if scope.get("uncommitted"):
+        elif scope.get("uncommitted") or (
+            scope.get("kind") == "workspace"
+            and scope.get("base")
+            and scope["base"] == scope.get("tip")
+        ):
             text += (
                 f"只審查相對 HEAD {scope['base'][:10]} 的未提交淨差異，包含已暫存及未暫存修改。\n"
             )

@@ -3,7 +3,7 @@ from __future__ import annotations
 import queue
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtCore import QSignalBlocker, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
@@ -365,7 +365,7 @@ class Settings(QDialog):
             self.remote,
             label(
                 "閒置時不會定期檢查 Git。開啟專案或切換分支時讀取本機紀錄，審查與盤點前會核對版本。"
-                "遠端查詢只顯示狀態，不執行 fetch 或 pull。「只看未提交修改」只查本機。",
+                "遠端查詢只顯示狀態，不執行 fetch 或 pull。",
                 "muted",
                 True,
             ),
@@ -661,8 +661,8 @@ class IntervalDialog(QDialog):
             self.branch.setCurrentIndex(0)
             self.changed()
             return
-        for pick in self.picks:
-            pick.currentIndexChanged.connect(self.changed)
+        self.first.currentIndexChanged.connect(self.filter_targets)
+        self.last.currentIndexChanged.connect(self.changed)
         self.working = True
         Job(
             self,
@@ -706,14 +706,14 @@ class IntervalDialog(QDialog):
 
     def loaded(self, page):
         rows, self.next_oid = page
-        for pick in self.picks:
-            index = pick.currentIndex()
-            pick.blockSignals(True)
+        with QSignalBlocker(self.first):
+            index = self.first.currentIndex()
             for title, oid in rows:
-                pick.addItem(title, oid)
-                pick.setItemData(pick.count() - 1, title + "\n" + oid, Qt.ItemDataRole.ToolTipRole)
-            pick.setCurrentIndex(index)
-            pick.blockSignals(False)
+                self.first.addItem(title, oid)
+                self.first.setItemData(
+                    self.first.count() - 1, title + "\n" + oid, Qt.ItemDataRole.ToolTipRole
+                )
+            self.first.setCurrentIndex(index)
         self.finish_loading()
 
     def fail(self, message):
@@ -725,8 +725,21 @@ class IntervalDialog(QDialog):
         self.branch.setEnabled(self.branch.count() > 0)
         self.more.setVisible(bool(self.next_oid))
         self.more.setEnabled(True)
-        for pick in self.picks:
-            pick.setEnabled(pick.count() > 1)
+        self.first.setEnabled(self.first.count() > 1)
+        self.filter_targets()
+
+    def filter_targets(self):
+        # Both menus follow the same first-parent chain, newest first.
+        start = self.first.currentIndex()
+        selected = self.last.currentData()
+        with QSignalBlocker(self.last):
+            self.last.clear()
+            for i in range(start if start >= 0 else self.first.count()):
+                self.last.addItem(self.first.itemText(i), self.first.itemData(i))
+                tip = Qt.ItemDataRole.ToolTipRole
+                self.last.setItemData(i, self.first.itemData(i, tip), tip)
+            self.last.setCurrentIndex(self.last.findData(selected))
+        self.last.setEnabled(not self.working and self.first.count() > 1 and start != 0)
         self.changed()
 
     def changed(self):
@@ -744,13 +757,13 @@ class IntervalDialog(QDialog):
             if self.first.count() < 2:
                 self.status.setText("此分支的主線不足兩筆提交，請選擇其他分支。")
                 return
+            if self.first.currentIndex() == 0:
+                self.status.setText("起點已是最新提交，請改選較早的起點。")
+                return
             if not start or not end:
                 self.status.setText(
                     f"已列出 {self.first.count()} 筆主線提交，最新在前。請選擇起點和終點。"
                 )
-                return
-            if self.first.currentIndex() < self.last.currentIndex():
-                self.status.setText("起點要比終點早，請交換兩筆提交。")
                 return
         if start == end:
             self.status.setText("起點和終點指向同一個提交，請選擇不同版本。")

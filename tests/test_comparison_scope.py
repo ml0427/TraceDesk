@@ -3,7 +3,7 @@
 import pytest
 from test_branches import commit, make, put, task
 
-from tracedesk.baseline import REMOTE, head, sync
+from tracedesk.baseline import REMOTE, head, sync, verify_interval
 from tracedesk.engine import LOCAL, RANGE, Pipeline, accept
 from tracedesk.files import Problem, capture, git
 from tracedesk.git_evidence import evidence
@@ -76,6 +76,20 @@ def test_file_confirmation_sees_only_pinned_commit_and_worktree(tmp_path):
     assert "local.py" not in db.snapshot(run["target"]).files
 
 
+def test_head_note_follows_the_selected_workspace_base(history):
+    root, db, pid, choice = history
+    put(root, "a.py", "a=3\n")
+    git(root, "add", "a.py")
+    put(root, "a.py", "a=4\n")
+    for selected in (choice | dict(base=choice["tip"], pinned=False), choice):
+        run, reviewer = task(db, pid, workspace_selection=selected)
+        assert run["state"] == "待結案", run["result"].get("error")
+        scope = run["result"]["scope"]
+        assert "uncommitted" not in scope and scope["base"] == selected["base"]
+        assert ("只審查相對 HEAD" in reviewer.calls[0][0]) == (scope["base"] == choice["tip"])
+        assert db.snapshot(run["target"]).files == {"a.py": "a=4\n"}
+
+
 def test_following_baseline_rejects_drift(history):
     root, db, pid, choice = history
     latest = choice | dict(base=choice["tip"], pinned=False)
@@ -113,16 +127,24 @@ def test_cross_branch_cannot_clear_pending_commits(history):
     same, _ = task(db, pid, LOCAL, **(interval | dict(interval_target_branch="main")))
     assert same["state"] == "完成"
     assert same["result"]["scope"]["target_branch"] == "main"
-    for pair in ([choice["tip"], choice["base"]], [choice["tip"], choice["tip"]]):
-        run, client = task(
-            db, pid, RANGE, interval=pair, interval_branch="main", interval_target_branch="main"
-        )
-        assert run["state"] == "失敗" and not client.calls
+    for target in ("main", REMOTE + "origin/main"):
+        for end in (choice["base"], choice["tip"]):
+            run, client = task(
+                db,
+                pid,
+                RANGE,
+                interval=[choice["tip"], end],
+                interval_branch="main",
+                interval_target_branch=target,
+            )
+            assert run["state"] == "失敗" and not client.calls
     git(root, "switch", "--detach", choice["tip"])
     interval["interval_target_branch"] = "分離 HEAD"
     detached, _ = task(db, pid, LOCAL, **interval)
     assert detached["state"] == "完成"
     assert detached["result"]["scope"]["target_branch"] == "分離 HEAD"
+    with pytest.raises(Problem, match="已包含"):
+        verify_interval(root, "分離 HEAD", "main", [choice["tip"], choice["base"]])
 
 
 def test_merged_side_commit_only_allowed_on_its_own_branch(history):
@@ -140,6 +162,45 @@ def test_merged_side_commit_only_allowed_on_its_own_branch(history):
     assert run["state"] == "失敗"
     run, _ = task(db, pid, LOCAL, interval_target_branch="topic", **interval)
     assert run["state"] == "完成" and run["result"]["changes"] == ["a.py"]
+    # The side commit is reachable through the merge's second parent, but not
+    # from the pre-merge main commit selected above.
+    run, client = task(
+        db, pid, RANGE, interval=[tip, side], interval_branch="main", interval_target_branch="topic"
+    )
+    assert run["state"] == "失敗" and "已包含" in run["result"]["error"] and not client.calls
+    git(root, "switch", "topic")
+    put(root, "topic.py", "topic=False\n")
+    next_side = commit(root, "new work after merge")
+    verify_interval(root, "main", "topic", [tip, next_side])
+
+
+def test_reverse_range_is_rejected_before_offering_new_files(history):
+    root, db, pid, choice = history
+    put(root, "not-indexed.py", "new=True\n")
+    new = commit(root, "new file")
+    tracked = sync(db, pid)
+    for pair in (
+        [new, choice["base"]],
+        ["main", "main~1"],
+        [tracked["pending"]["new"], tracked["pending"]["old"]],
+    ):
+        options = dict(interval=pair, interval_branch="main")
+        if pair[0] == new:
+            options["interval_target_branch"] = "main"
+        rid = db.new_run(pid, LOCAL, "", options)
+        review = Pipeline(db, rid, choose=lambda _: pytest.fail("invalid range queried the index"))
+        assert review.execute() == "失敗"
+        assert "基準" in db.run(rid)["result"]["error"]
+
+
+def test_retry_cannot_reuse_a_reverse_range_from_an_old_inventory(history):
+    root, db, pid, choice = history
+    pending = sync(db, pid)["pending"]
+    scope = dict(kind="range", branch="main", base=choice["tip"], end=choice["base"])
+    rid = db.new_run(pid, LOCAL, "", dict(scope=scope))
+    db.update(rid, state="已停止", parent=pending["new"], target=pending["old"])
+    assert Pipeline(db, rid).execute() == "失敗"
+    assert "已包含" in db.run(rid)["result"]["error"]
 
 
 def uncommitted(root):

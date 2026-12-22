@@ -107,7 +107,7 @@ def test_demo_navigate_and_monitor(qtbot, window):
     assert w.db.run(w.rid)["state"] == "完成"
     assert "2 個變更" in w.dash.console.toPlainText()
     assert w.dash.result.isEnabled()
-    w.compact()
+    w.mini.click()
     assert w.monitor.isVisible() and not w.isVisible()
     assert "2 個變更" in w.monitor.log.toPlainText()
     w.restore()
@@ -470,7 +470,6 @@ def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_pat
     from test_branches import commit, make, put
 
     from tracedesk.baseline import head
-    from tracedesk.comparison import UNCOMMITTED
 
     w = window
     root = make(tmp_path / "sample-merchant-client-api")
@@ -507,6 +506,9 @@ def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_pat
     w.refresh(pid)
     idle()
     assert c.workspace and c.target.currentData() == topic
+    assert {c.target.itemData(i) for i in range(c.target.count())} == {"main", topic}
+    assert [c.end.itemData(i) for i in range(c.end.count())] == ["", tip]
+    assert c.end.currentText() == "目前工作區"
     assert c.base.currentData() == main and main[:8] in c.base.display()
     assert "第二次修改" in c.base.display() and main in c.base.toolTip()
 
@@ -541,42 +543,42 @@ def test_comparison_header_follows_the_selected_endpoints(window, qtbot, tmp_pat
     w.refresh(pid)
     idle()
     assert c.base.currentData() == first and c.end.currentData() == main
-    choose(c.end, UNCOMMITTED)
+    choose(c.end, "")
+    assert c.workspace and c.target.currentData() == topic
+    assert c.branch.currentData() == "main" and c.base.currentData() == first
+    assert c.branch.isEnabled() and c.base.isEnabled()
+    choose(c.branch, topic)
+    assert c.base.currentData() == tip and c.workspace
+    assert "HEAD" in c.base.display() and "HEAD" in c.base.currentText()
+    assert "未提交" in w.dash.note.text()
+    assert c.branch.isEnabled() and c.base.isEnabled()
     w.dash.preview.click()
     idle()
     work = w.db.run(w.rid)
     assert work["state"] == "完成", work["result"].get("error")
-    assert work["result"]["scope"]["uncommitted"]
+    assert work["result"]["scope"]["base"] == tip
     assert w.db.snapshot(work["parent"]).files == {"a.py": "a=3\n"}
     assert w.db.snapshot(work["target"]).files == {"a.py": "a=4\n"}
-    choose(c.target, "main")
-    assert c.base.currentData() == first and c.end.currentData() == main
-    calls = []
-    monkeypatch.setattr(w, "begin", lambda mode, text, initial: calls.append((mode, text, initial)))
-    w.dash.go.click()
-    assert calls[-1][0] == RANGE and calls[-1][2]["interval"] == [first, main]
-    choose(c.target, UNCOMMITTED)
-    assert c.workspace and c.uncommitted and c.target.currentData() == topic
-    assert c.branch.currentData() == topic and c.base.currentData() == tip
-    assert "HEAD" in c.base.display() and "未提交" in c.end.display()
-    assert not c.branch.isEnabled() and not c.base.isEnabled()
     assert w.db.project(pid)["ref"] == "main"
     w.refresh(pid)
     idle()
-    assert c.uncommitted and c.base.currentData() == tip
+    assert c.workspace and c.base.currentData() == tip
+    calls = []
+    monkeypatch.setattr(w, "begin", lambda mode, text, initial: calls.append((mode, text, initial)))
     w.dash.preview.click()
     w.dash.go.click()
     assert [m for m, _, _ in calls[-2:]] == [LOCAL, REVIEW_ONLY]
     for _, _, initial in calls[-2:]:
         assert initial["workspace_selection"] == dict(
-            branch=topic, base=tip, pinned=True, uncommitted=True, head=topic, tip=tip
+            branch=topic, base=tip, pinned=True, project_ref="main", head=topic, tip=tip
         )
+    choose(c.base, first)
+    choose(c.target, "main")
+    assert c.base.currentData() == first and c.end.currentData() == main
+    w.dash.go.click()
+    assert calls[-1][0] == RANGE and calls[-1][2]["interval"] == [first, main]
     choose(c.end, "")
-    assert c.workspace and c.target.currentData() == topic
-    assert c.branch.isEnabled() and c.base.isEnabled() and c.branch.currentData() == "main"
-    choose(c.end, UNCOMMITTED)
-    assert c.uncommitted and c.base.currentData() == tip
-    choose(c.end, "")
+    assert c.workspace and c.branch.currentData() == topic and c.base.currentData() == first
     w.dash.go.click()
     assert calls[-1][0] == REVIEW_ONLY and calls[-1][2]["workspace_selection"]["base"] == first
     assert head(root) == (topic, tip)
@@ -618,20 +620,17 @@ def test_comparison_version_paging_and_stale_choices(qtbot, window, tmp_path, mo
     data = dict(head="main", tip=last, names=["main"], ref="main", oid=last)
     rows = [("2026-10-02  ·  bbbbbbbbbb  ·  後一版", last)]
     older = ("2026-10-01  ·  aaaaaaaaaa  ·  早一版", first)
-    pages = ((rows, first), (rows + [older], ""))
+    pages = ((rows, first), ([], ""))
     c.update_choices(tmp_path, data, {}, pages)
     assert c.base.itemText(1) == MORE
-    monkeypatch.setattr("tracedesk.comparison.commit_page", lambda root, oid: ([older], ""))
+    monkeypatch.setattr(
+        "tracedesk.comparison.commit_page", lambda root, oid, *, exclude: ([older], "")
+    )
     c.base.setCurrentIndex(1)
     c.base.activated.emit(1)
     qtbot.waitUntil(lambda: not c.paging)
     assert c.base.currentData() == last and c.base.itemData(1) == first
-    c.end.setCurrentIndex(c.end.findData(last))
-    with pytest.raises(Problem, match="同一筆"):
-        c.parameters()
-    c.end.setCurrentIndex(c.end.findData(first))
-    with pytest.raises(Problem, match="早"):
-        c.parameters()
+    assert c.end.findData(last) < 0 and c.end.findData(first) < 0
     c.update_choices(tmp_path, data, {"base_oid": "d" * 40}, pages)
     assert c.base.currentIndex() == -1
     assert "無法確認原提交" in c.base.placeholderText()
@@ -647,7 +646,7 @@ def test_comparison_version_paging_and_stale_choices(qtbot, window, tmp_path, mo
     assert c.target.currentText() == "工作區"
     assert all(p.currentText() == "正在讀取提交紀錄…" for p in (c.base, c.end))
     c.update_choices(tmp_path, data, {"target": "main"}, (pages[0], ([], "")))
-    assert c.end.currentIndex() == -1 and "尚無提交" in c.end.placeholderText()
+    assert c.end.currentIndex() == -1 and "沒有可審查的提交" in c.end.placeholderText()
     c.update_choices(tmp_path, data, {}, pages)
     assert c.base.currentData() == last and c.workspace
     assert not c.end.placeholderText()
@@ -824,6 +823,8 @@ def test_return_home_and_restore_demo(qtbot, window):
     w.navigate(2)
     assert w.history.table.topLevelItemCount() == 1
     qtbot.keyClick(w, Qt.Key.Key_Home, Qt.KeyboardModifier.AltModifier)
+    assert w.history.isVisible()
+    w.home_button.click()
     qtbot.waitUntil(lambda: w.welcome.isVisible())
     assert len(w.db.projects()) == 1
 
@@ -1305,6 +1306,40 @@ def test_settings_use_manual_import_without_mcp(qtbot, window):
     assert not hasattr(window, "queue_timer")
     dlg.save()
     assert "handoff" not in window.db.project(pid)["settings"]
+
+
+def test_main_has_no_custom_shortcuts(window):
+    from PySide6.QtGui import QShortcut
+
+    registered = {s.key().toString() for s in window.findChildren(QShortcut)}
+    assert registered.isdisjoint(
+        {"Ctrl+O", "Ctrl+Return", "Ctrl+Enter", "Ctrl+M", "Alt+Home", "F1"}
+    )
+
+
+def test_help_shows_quick_guide_and_manual_update(window, monkeypatch):
+    from unittest.mock import Mock
+
+    from PySide6.QtWidgets import QDialog, QLabel, QPlainTextEdit, QPushButton
+
+    from tracedesk import DISPLAY_VERSION
+
+    check = Mock()
+    monkeypatch.setattr(window.updates, "manual", check)
+    dialogs = []
+    monkeypatch.setattr(QDialog, "exec", lambda d: dialogs.append(d))
+    for action in ("關閉", "檢查更新"):
+        window.about.click()
+        dialog = dialogs.pop()
+        dialog.show()
+        text = "\n".join(label.text() for label in dialog.findChildren(QLabel))
+        assert DISPLAY_VERSION in text and "開始審查" in text and "盤點差異" in text
+        assert "Ctrl" not in text and "F1" not in text
+        assert not dialog.findChildren(QPlainTextEdit)
+        check.assert_not_called()
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == action).click()
+        assert not dialog.isVisible()
+    check.assert_called_once_with()
 
 
 def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):

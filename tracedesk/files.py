@@ -224,6 +224,11 @@ def exe_parent(exe):
     return str(Path(exe).resolve().parent)
 
 
+def require_oid(oid):
+    if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        raise Problem("請選擇完整的提交版本。")
+
+
 def resolve_ref(root: Path, ref: str) -> str:
     if not git_root(root):
         raise Problem("不是 Git 根目錄，請使用工作目錄快照。")
@@ -231,14 +236,16 @@ def resolve_ref(root: Path, ref: str) -> str:
     if not ref or ref.startswith("-") or "\0" in ref or len(ref) > 1024:
         raise Problem("請選擇有效的 Git 版本。")
     oid = git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
-    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
-        raise Problem("無法解析 Git 版本。")
+    require_oid(oid)
     return oid
 
 
-def commit_page(root: Path, rev: str, limit: int = 100):
-    """Walk one mainline. The next page starts at a frozen commit, even if the ref moves."""
+def commit_page(root: Path, rev: str, limit: int = 100, *, exclude: str = ""):
+    """Walk a frozen mainline, optionally skipping all commits reachable from the base."""
+    if exclude:
+        require_oid(exclude)
     oid = resolve_ref(root, rev)
+    # --first-parent applies to the positive walk. Exclusion must follow merge parents too.
     raw = git(
         root,
         "log",
@@ -246,6 +253,7 @@ def commit_page(root: Path, rev: str, limit: int = 100):
         f"--max-count={limit + 1}",
         "--format=%H%x00%cs%x00%s",
         oid,
+        *(["^" + exclude] if exclude else []),
         "--",
     )
     rows = []

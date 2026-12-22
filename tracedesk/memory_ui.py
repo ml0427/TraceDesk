@@ -157,7 +157,7 @@ class MemoryOptions(QWidget):
         if not tracked:
             self.key = None
             return
-        self.review.setVisible(tracked["anchor"] != tracked["tip"])
+        self.review.setVisible(tracked["anchor"] != tracked["tip"] and w.has_pending_commits)
         memory = state.source
         oid = w.db.manifest(memory)["rev"]
         self.ready = bool(tracked["memory_ready"])

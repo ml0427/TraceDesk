@@ -9,7 +9,18 @@ from urllib.parse import urlsplit
 
 from .changes import StaleReview, hidden_paths, project_root
 from .display_order import natural_key
-from .files import SECRET, Problem, Snapshot, capture, digest, git, git_root, reason, resolve_ref
+from .files import (
+    SECRET,
+    Problem,
+    Snapshot,
+    capture,
+    digest,
+    git,
+    git_root,
+    reason,
+    require_oid,
+    resolve_ref,
+)
 from .knowledge import units
 from .memory_state import matching_cards
 
@@ -31,8 +42,7 @@ def branch_ref(name):
 
 def _on_mainline(root, oid, tip):
     """Match commit_page's first-parent history, including across merge commits."""
-    if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
-        raise Problem("請選擇完整的提交版本。")
+    require_oid(oid)
     # Excluding only first-parent history keeps merged side branches out of the picker.
     return oid == tip or not git(
         root,
@@ -57,6 +67,18 @@ def verify_commit(root, branch, oid):
         raise Problem("所選提交不在分支主線上，請重新選擇。")
 
 
+def has_new_commits(root, start, end):
+    """Does the target contribute commits outside the base's full history, including merges?"""
+    require_oid(start)
+    require_oid(end)
+    return bool(git(root, "rev-list", "--max-count=1", end, "^" + start, "--"))
+
+
+def verify_interval_direction(root, start, end):
+    if not has_new_commits(root, start, end):
+        raise Problem("比較基準已包含這筆提交，請改選其他目標或更早的基準。")
+
+
 def verify_interval(root, branch, target_branch, interval):
     start, end = interval
     if start == end:
@@ -64,6 +86,7 @@ def verify_interval(root, branch, target_branch, interval):
     verify_commit(root, target_branch, end)
     if branch != target_branch:
         verify_commit(root, branch, start)
+        verify_interval_direction(root, start, end)
     elif not _on_mainline(root, start, end):
         raise Problem("同分支的比較基準必須是目標主線上較早的提交。")
 
@@ -390,15 +413,25 @@ def sync(db, pid, name=None, check=lambda: None):
         branch = db.branch(pid, ref)
     title = describe(root, oid)
     pending = None
+    pending_unavailable = False
     if branch["anchor"] != vid:
         start = db.manifest(branch["anchor"])
+        # Keep the last acknowledged snapshot across a rewind. Only offer a
+        # review when the tracked tip contributes commits beyond that snapshot.
         try:
-            left = describe(root, start["rev"])
+            ahead = has_new_commits(root, start["rev"], oid)
         except Problem:
-            left = "已儲存的快照  ·  " + start["created"][:10]
-        pending = dict(
-            start=start["rev"], end=oid, old=start["id"], new=vid, left=left, right=title
-        )
+            # A rewritten history can leave only the stored snapshot.
+            pending_unavailable = True
+            ahead = False
+        if ahead:
+            try:
+                left = describe(root, start["rev"])
+            except Problem:
+                left = "已儲存的快照  ·  " + start["created"][:10]
+            pending = dict(
+                start=start["rev"], end=oid, old=start["id"], new=vid, left=left, right=title
+            )
     active, tip = head(root)
     return dict(
         ref=ref,
@@ -408,6 +441,7 @@ def sync(db, pid, name=None, check=lambda: None):
         oid=oid,
         title=title,
         pending=pending,
+        pending_unavailable=pending_unavailable,
         changed=changed,
         vid=vid,
     )
@@ -561,7 +595,7 @@ def verify_uncommitted(root, selection):
         or current != (selection.get("head"), selection.get("tip"))
         or current != (selection.get("branch"), selection.get("base"))
     ):
-        raise Problem("工作分支或 HEAD 已變更，請重新整理後再選擇只看未提交修改。")
+        raise Problem("工作分支或 HEAD 已變更，請重新整理後確認比較基準。")
     return current
 
 

@@ -48,11 +48,11 @@ def test_select_two_frozen_commits_before_explicit_review(qtbot, history):
         assert "second" in pick.itemText(0) and "first" in pick.itemText(1)
     dlg.first.setCurrentIndex(0)
     assert not dlg.start.isEnabled()
-    dlg.last.setCurrentIndex(0)
-    assert not dlg.start.isEnabled() and "同一個提交" in dlg.status.text()
-    dlg.last.setCurrentIndex(1)
-    assert not dlg.preview_btn.isEnabled() and "交換" in dlg.status.text()
+    assert dlg.last.count() == 0 and not dlg.last.isEnabled()
+    assert not dlg.preview_btn.isEnabled() and "較早" in dlg.status.text()
     dlg.first.setCurrentIndex(1)
+    assert dlg.last.count() == 1 and dlg.last.itemData(0) == tip
+    assert dlg.last.isEnabled() and dlg.last.currentIndex() == -1
     dlg.last.setCurrentIndex(0)
     assert dlg.start.isEnabled() and dlg.preview_btn.isEnabled()
     assert f"{base[:10]} → {tip[:10]}" in dlg.status.text()
