@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
+    QProgressBar,
     QTextBrowser,
     QWidget,
 )
@@ -21,7 +22,88 @@ from .engine import check_request
 from .files import Problem
 from .reports import OBSERVATION_HEADING, observation_groups, observation_text
 from .review_targets import load_targets
-from .ui_kit import BLUE, DIM, GOLD, MINT, Job, btn, col, info, label, put, row
+from .ui_kit import BLUE, DIM, GOLD, MINT, Job, btn, col, frame, info, label, put, row
+
+
+class ReviewProgress(QWidget):
+    """Show the running item and real pipeline events in place of the editor."""
+
+    def __init__(self, dialog, version, total, completed):
+        super().__init__()
+        self.total = total
+        self.completed = completed
+        self.version = version
+        target = {"original": "原審查版本", "workspace": "目前工作區"}.get(
+            version, "提交 " + version[:10]
+        )
+        self.phase = label("正在讀取快照…", "section")
+        self.count = label("", "mint")
+        self.state = label("", "muted")
+        self.elapsed = label("00:00", "muted")
+        self.detail = ShortLine()
+        self.detail.setObjectName("muted")
+        self.detail.show_text("準備核對選取的問題與相關檔案。")
+        self.bar = QProgressBar()
+        self.bar.setAccessibleName("複核進度")
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(4)
+        self.bar.setRange(0, 0)
+        card = frame()
+        put(
+            col(card, 12, 16),
+            put(row(), self.count, label(target, "muted"), None, self.state, self.elapsed),
+            self.phase,
+            self.detail,
+            self.bar,
+        )
+        self.pause = btn("暫停")
+        self.stop = btn("停止複核", style="danger")
+        put(
+            col(self, 10),
+            card,
+            put(
+                row(),
+                btn("回工作台", dialog.reject, "link", "關閉此視窗，複核會繼續執行。"),
+                None,
+                self.pause,
+                self.stop,
+            ),
+        )
+        self.describe_item()
+
+    def describe_item(self):
+        self.count.setText(
+            f"複核中　{min(self.completed + 1, self.total)} / {self.total} 項"
+            if self.total > 1
+            else "單項複核"
+        )
+
+    def update_event(self, kind, message):
+        if kind == "activity" and message.get("key"):
+            if message["outcome"]:
+                self.completed += 1
+                self.phase.setText("正在整理複核結果…")
+                self.detail.show_text(message["outcome"] + "　" + message["result"])
+            else:
+                self.describe_item()
+                self.phase.setText("正在查找相關程式…")
+                self.detail.show_text(message["focus"])
+        elif kind == "waiting":
+            self.phase.setText("AI 正在複核…" if message else "正在核對回覆…")
+        elif kind == "stage" and message == "整理結果":
+            self.phase.setText("正在整理複核結果…")
+        elif kind == "log" and message.startswith(("引用查證", "補查引用", "複核已提交修正")):
+            self.detail.show_text(message)
+        elif kind == "index":
+            self.phase.setText("等待確認新增檔案…")
+
+    def sync(self, dashboard):
+        self.elapsed.setText(dashboard.elapsed.text())
+        self.state.setText(dashboard.record.state)
+        self.pause.setEnabled(dashboard.pause.isEnabled())
+        self.pause.setText(dashboard.pause.text())
+        self.stop.setEnabled(dashboard.halt.isEnabled())
+        self.bar.setVisible(dashboard.state.text() not in ("已暫停", "停止中"))
 
 
 class ReviewTargets(QWidget):
@@ -32,6 +114,7 @@ class ReviewTargets(QWidget):
     def __init__(self, db, run):
         super().__init__()
         self.db, self.run = db, run
+        self.preferred = None
         self.cursor = ""
         self.started = False
         self.pick = HeaderChoice("複核版本")
@@ -80,6 +163,13 @@ class ReviewTargets(QWidget):
             return
         rows, default, self.cursor, message = page
         selected = self.pick.currentData() if cursor else default
+        if not cursor and self.preferred:
+            selected, self.preferred = self.preferred, None
+            if selected != default:
+                message = ""
+            if not any(value == selected for _, value in rows):
+                selected = None
+                message = "上次複核版本目前不在清單內，請重新選擇。"
         with QSignalBlocker(self.pick):
             if not cursor:
                 self.pick.clear()

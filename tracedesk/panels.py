@@ -29,7 +29,14 @@ from .activity_view import ShortLine
 from .baseline import candidates
 from .brief import business_report, selected_comparison, summarize_legacy
 from .display_order import excluded_text, path_key
-from .dispute_ui import BatchReviewDialog, FindingDetail, ReviewTargets, caption, location
+from .dispute_ui import (
+    BatchReviewDialog,
+    FindingDetail,
+    ReviewProgress,
+    ReviewTargets,
+    caption,
+    location,
+)
 from .disputes import (
     ACTION_STATES,
     CONFIRM,
@@ -165,6 +172,7 @@ class DisputePanel(QWidget):
             "之後僅在相同檔案仍是同一份本機未暫存修改時，自動略過該檔案的 AI 審查。"
         )
         self.queued = [result["pending"], *result["fix_queue"]] if result.get("fix_queue") else []
+        self.review_retry = result.get("pending", {}).get("action") in (FIX, RECHECK)
         self.drafts = {item["key"]: item["note"] for item in self.queued}
         self.current = None
         self.pick = combo([])
@@ -199,10 +207,18 @@ class DisputePanel(QWidget):
                 tip="使用下方選定的複核版本。勾選多項或全部問題後，再決定是否開始。",
             )
             put(selection, self.batch)
-        layout = put(
+        self.controls = QWidget()
+        self.status = ShortLine()
+        self.status.hide()
+        put(
             col(self, 7, (2, 10, 2, 0)),
             selection,
             (self.detail, 3),
+            self.status,
+            self.controls,
+        )
+        layout = put(
+            col(self.controls, 7),
             put(
                 row(),
                 label("本項說明", "section"),
@@ -247,6 +263,67 @@ class DisputePanel(QWidget):
         self.expand.setEnabled(bool(self.detail.technical))
         self.note.setPlainText(self.drafts.get(key, ""))
 
+    def start_progress(self, result, dispute):
+        if dispute:
+            keys, _, _, version = dispute
+            keys = [keys] if isinstance(keys, str) else keys
+            key, total, completed = keys[0], len(keys), 0
+        else:
+            pending = result["pending"]
+            key = pending["key"]
+            version = pending.get(
+                "fix_target", "original" if pending["action"] == RECHECK else "workspace"
+            )
+            total = result.get("fix_total", 1)
+            completed = total - 1 - len(result.get("fix_queue", []))
+        self.drafts[self.current] = self.note.toPlainText()
+        self.pick.setEnabled(False)
+        if self.batch:
+            self.batch.hide()
+        self.controls.hide()
+        self.status.hide()
+        self.progress = ReviewProgress(self.dialog, version, total, completed)
+        self.layout().addWidget(self.progress)
+        self.follow_item(key)
+
+    def follow_item(self, key):
+        if key in self.options and key != self.current:
+            self.pick.setCurrentIndex(self.pick.findData(key))
+
+    def restore(self, previous, run, error):
+        result = run["result"]
+        pending = result.get("pending", {})
+        self.targets.preferred = previous.progress.version
+        drafts = previous.drafts.copy()
+        recent = self.rulings[len(previous.rulings) :]
+        for ruling in recent:
+            drafts.pop(ruling["key"], None)
+        self.drafts.update({k: v for k, v in drafts.items() if k in self.options})
+        key = pending.get("key", previous.current)
+        idx = self.pick.findData(key)
+        if idx < 0:
+            idx = min(previous.pick.currentIndex(), self.pick.count() - 1)
+        self.current = None
+        if idx == self.pick.currentIndex():
+            self.select()
+        else:
+            self.pick.setCurrentIndex(idx)
+        if run["state"] in ("失敗", "已停止", "中斷") or error:
+            self.status.setStyleSheet("color:" + GOLD)
+            self.status.show_text(
+                "複核已停止，按「重試任務」可接續未完成的項目。"
+                if run["state"] == "已停止"
+                else error or result.get("error") or "複核未完成，可重試任務。"
+            )
+        else:
+            message = "複核完成"
+            if len(recent) == 1:
+                last = recent[0]
+                message = f"第 {previous.numbers[last['key']]} 項　{last['outcome']}"
+            self.status.setStyleSheet("color:" + (GOLD if key in self.options else MINT))
+            self.status.show_text(f"{message}　·　還有 {len(self.options)} 項待處理")
+        self.status.show()
+
     def toggle_detail(self, expanded):
         self.expand.setText("收合技術依據與歷次裁決" if expanded else "展開技術依據與歷次裁決")
         self.detail.show_details(expanded)
@@ -274,11 +351,10 @@ class DisputePanel(QWidget):
         dialog = BatchReviewDialog(self, target, title)
         accepted = dialog.exec()
         self.batch_keys = set(dialog.checked())
+        self.note.setPlainText(self.drafts[self.current])
         if accepted and self.replace_queue():
             self.dialog.dispute = dialog.dispute
             self.dialog.finish("dispute")
-        else:
-            self.note.setPlainText(self.drafts[self.current])
         dialog.deleteLater()
 
     def replace_queue(self):
@@ -380,11 +456,12 @@ class ResultDialog(QDialog):
         self.db = db
         self.rid = rid
         self.action = ""
+        self.reviewing = False
+        self.reviewed = False
+        self.run_review = None
         run = db.run(rid)
-        state = run["state"]
         mode = run["mode"]
-        title = label(display_state(state), "section")
-        title.setStyleSheet("color:" + color(state))
+        self.title = label("", "section")
         tabs = QTabWidget()
         self.tabs = tabs
         self.formatting = False
@@ -397,31 +474,13 @@ class ResultDialog(QDialog):
         page = QWidget()
         self.rewrite = btn("整理舊報告為白話版（使用訂閱）", self.summarize, "link")
         put(col(page, 4), (self.reader, 1), self.rewrite)
-        self.show_brief()
         if busy:
             self.rewrite.setEnabled(False)
         tabs.addTab(page, "報告")
-        self.technical = view(report(db, rid))
+        self.technical = view("")
         tabs.addTab(self.technical, "技術詳情")
         r = run["result"]
         scope = r.get("scope", {})
-        cross_branch = scope.get("target_branch") and scope["target_branch"] != scope.get("branch")
-        rd = (r.get("rounds") or [{}])[-1]
-        retry_dispute = (
-            state in ("失敗", "已停止", "中斷")
-            and r.get("pending")
-            and not r["pending"].get("recorded")
-        )
-        if (
-            not busy
-            and (r.get("scope") or (mode == REVIEW_ONLY and r.get("policy")))
-            and (state in ACTION_STATES or retry_dispute)
-            and review_complete(rd)
-            and unresolved(rd)
-        ):
-            self.disputes = DisputePanel(self, rd, r, run=run)
-            heading = "處理爭議／單項複核" if self.disputes.workspace else "處理爭議"
-            tabs.addTab(self.disputes, f"{heading}（{len(self.disputes.options)}）")
         if run["target"]:
             new = db.snapshot(run["target"])
             if run["source"] and run["source"] != run["target"] and not r.get("scope"):
@@ -440,9 +499,23 @@ class ResultDialog(QDialog):
                     view(excluded_text(new.skipped), True, wrap=False),
                     "排除範圍",
                 )
-        log = "\n".join(e["stamp"][11:19] + "   " + e["message"] for e in db.events(rid))
-        self.activity = ActivityHistory(self, run, log)
-        tabs.addTab(self.activity, "執行紀錄")
+        project = db.project(run["project"])["label"]
+        direction = ShortLine(middle=True)
+        direction.setObjectName("muted")
+        direction.show_text(
+            selected_comparison(scope, commits=False)
+            or scope.get("head")
+            or scope.get("branch", "")
+        )
+        header = put(
+            row(),
+            label(f"#{rid}   {mode}", "section"),
+            12,
+            label(compact(project, 24), "muted"),
+            8,
+            (direction, 1),
+            self.title,
+        )
         export = btn("匯出報告", self.export_report, "link")
         copy = btn(
             "複製報告", lambda: QApplication.clipboard().setText(self.report_text()), "plain"
@@ -454,10 +527,47 @@ class ResultDialog(QDialog):
             )
             export.setText("匯出" + name)
             copy.setText("複製" + name)
+            if self.open_panel:
+                self.open_panel.setVisible(tabs.currentWidget() != self.disputes)
 
+        self.footer = QWidget()
+        self.actions = put(row(self.footer), export, None, copy, btn("關閉", self.reject, "plain"))
+        self.fixed_actions = self.actions.count()
+        put(col(self, 12, 18), header, tabs, self.footer)
+        self.load_result(run, busy)
         tabs.currentChanged.connect(labels)
+
+    def load_result(self, run, busy=False):
+        db, rid, tabs = self.db, self.rid, self.tabs
+        state, mode, r = run["state"], run["mode"], run["result"]
+        self.title.setText(display_state(state))
+        self.title.setStyleSheet("color:" + color(state))
+        self.show_brief()
+        self.technical.setPlainText(report(db, rid))
+        self.open_panel = None
+        scope = r.get("scope", {})
+        cross_branch = scope.get("target_branch") and scope["target_branch"] != scope.get("branch")
+        rd = (r.get("rounds") or [{}])[-1]
+        retry_dispute = (
+            state in ("失敗", "已停止", "中斷")
+            and r.get("pending")
+            and not r["pending"].get("recorded")
+        )
+        if (
+            not busy
+            and (r.get("scope") or (mode == REVIEW_ONLY and r.get("policy")))
+            and (state in ACTION_STATES or retry_dispute)
+            and review_complete(rd)
+            and unresolved(rd)
+        ):
+            self.disputes = DisputePanel(self, rd, r, run=run)
+            heading = "處理爭議／單項複核" if self.disputes.workspace else "處理爭議"
+            tabs.insertTab(2, self.disputes, f"{heading}（{len(self.disputes.options)}）")
+        log = "\n".join(e["stamp"][11:19] + "   " + e["message"] for e in db.events(rid))
+        self.activity = ActivityHistory(self, run, log)
+        tabs.addTab(self.activity, "執行紀錄")
         self.log_text = log
-        actions = put(row(), export, None, copy, btn("關閉", self.reject, "plain"))
+        actions = self.actions
         if not busy and not (state in ("失敗", "中斷", "已停止") and needs_manual_import(run)):
             workspace = mode == REVIEW_ONLY and scope.get("kind") == "workspace"
             if workspace and state not in ("排隊中", "執行中"):
@@ -525,17 +635,14 @@ class ResultDialog(QDialog):
                     retry.setToolTip(f"繼續剩餘 {left} 項複核，已完成的項目不會重跑。")
                 put(actions, retry)
             elif hasattr(self, "disputes"):
-                open_panel = btn(
+                self.open_panel = btn(
                     "查看待確認事項" if state == WAITING else "提出反證",
                     lambda: tabs.setCurrentWidget(self.disputes),
                     "primary",
                 )
                 if not workspace:
                     put(actions, btn("重審工作區", lambda: self.finish("review")))
-                put(actions, open_panel)
-                tabs.currentChanged.connect(
-                    lambda: open_panel.setVisible(tabs.currentWidget() != self.disputes)
-                )
+                put(actions, self.open_panel)
             elif mode == LEARN:
                 put(actions, btn("查看記憶", lambda: self.finish("memory"), "primary"))
             elif not workspace and state not in ("排隊中", "執行中"):
@@ -547,28 +654,39 @@ class ResultDialog(QDialog):
                         "primary",
                     ),
                 )
-        project = db.project(run["project"])["label"]
-        direction = ShortLine(middle=True)
-        direction.setObjectName("muted")
-        direction.show_text(
-            selected_comparison(scope, commits=False)
-            or scope.get("head")
-            or scope.get("branch", "")
-        )
-        put(
-            col(self, 12, 18),
-            put(
-                row(),
-                label(f"#{rid}   {mode}", "section"),
-                12,
-                label(compact(project, 24), "muted"),
-                8,
-                (direction, 1),
-                title,
-            ),
-            tabs,
-            actions,
-        )
+
+    def start_progress(self, run, dispute=None):
+        self.reviewing = True
+        self.tabs.setCurrentWidget(self.disputes)
+        for i in range(self.tabs.count()):
+            self.tabs.setTabEnabled(i, self.tabs.widget(i) is self.disputes)
+        self.footer.hide()
+        self.title.setText("複核中")
+        self.title.setStyleSheet("color:" + MINT)
+        self.disputes.start_progress(run["result"], dispute)
+
+    def finish_progress(self, run, error=""):
+        # Keep the same window and immutable comparison tabs. Rebuild only the
+        # views whose contents or available actions changed during this run.
+        previous = self.disputes
+        for i in range(self.tabs.count()):
+            self.tabs.setTabEnabled(i, True)
+        self.tabs.setCurrentIndex(0)
+        for page in (previous, self.activity):
+            self.tabs.removeTab(self.tabs.indexOf(page))
+            page.deleteLater()
+        del self.disputes
+        while self.actions.count() > self.fixed_actions:
+            button = self.actions.takeAt(self.fixed_actions).widget()
+            button.hide()
+            button.deleteLater()
+        self.load_result(run)
+        if hasattr(self, "disputes"):
+            self.disputes.restore(previous, run, error)
+            self.tabs.setCurrentWidget(self.disputes)
+        self.footer.show()
+        self.reviewing = False
+        self.reviewed = True
 
     def open_scope(self, url):
         if url.scheme() == "scope" and url.path() in GROUPS:
@@ -628,6 +746,15 @@ class ResultDialog(QDialog):
             super().reject()
 
     def finish(self, action):
+        if self.reviewing:
+            return
+        if self.run_review and hasattr(self, "disputes"):
+            if action == "dispute" and self.dispute[1] in (RECHECK, FIX):
+                self.run_review(self, self.dispute)
+                return
+            if action == "retry" and self.disputes.review_retry:
+                self.run_review(self, None)
+                return
         if action == "dismiss" and not confirm(
             self, "捨棄結果", "不會修改專案。這份結果會留在紀錄中，但不能再結案。", "捨棄"
         ):

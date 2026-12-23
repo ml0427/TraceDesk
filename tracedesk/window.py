@@ -494,6 +494,7 @@ class Main(QMainWindow):
         self.pid = None
         self.rid = None
         self.control = None
+        self.review_dialog = None
         self.drafts = {}
         self.watching = False
         self.baseline = self.tracked = None
@@ -1105,7 +1106,7 @@ class Main(QMainWindow):
                 },
             )
 
-    def begin(self, mode, request, rid=None, initial=None):
+    def begin(self, mode, request, rid=None, initial=None, *, dispute=None):
         if self.busy:
             return
         try:
@@ -1113,12 +1114,14 @@ class Main(QMainWindow):
         except Problem as e:
             info(self, e)
             return
-        if (
-            mode == RESOLVE
-            and rid
-            and self.db.run(rid)["result"].get("pending", {}).get("action") == FIX
-        ):
-            mode = FIX
+        if mode == RESOLVE and rid:
+            action = (
+                dispute[1]
+                if dispute
+                else self.db.run(rid)["result"].get("pending", {}).get("action")
+            )
+            if action == FIX:
+                mode = FIX
         self.active_mode = mode
         params = dict(initial or {})
         if (
@@ -1133,7 +1136,8 @@ class Main(QMainWindow):
             }
         self.rid = rid or self.db.new_run(self.pid, mode, request, params)
         self.control = Control()
-        self.navigate(0)
+        if self.review_dialog is None:
+            self.navigate(0)
         self.set_busy(True)
         d = self.dash
         if params.get("memory_review"):
@@ -1153,6 +1157,10 @@ class Main(QMainWindow):
         control = self.control
 
         def execute(emit):
+            if dispute:
+                # Original-version validation can search the entire approved index.
+                submit_dispute(self.db, run_id, *dispute)
+
             def choose(paths):
                 reply = Future()
                 emit("index", (paths, reply))
@@ -1175,6 +1183,12 @@ class Main(QMainWindow):
 
     def progress(self, kind, msg):
         d = self.dash
+        dialog = self.review_dialog
+        if dialog:
+            panel = dialog.disputes
+            if kind == "activity" and msg.get("key"):
+                panel.follow_item(msg["key"])
+            panel.progress.update_event(kind, msg)
         if kind == "activity":
             d.record.add_event(msg)
         if kind == "waiting":
@@ -1188,12 +1202,14 @@ class Main(QMainWindow):
             try:
                 d.record.state = "等待選擇檔案"
                 d.record.refresh()
-                dialog = IndexDialog(self, paths)
-                if dialog.exec():
-                    answer = dialog.selected, dialog.dismissed
+                picker = IndexDialog(dialog or self, paths)
+                if picker.exec():
+                    answer = picker.selected, picker.dismissed
             finally:
                 d.record.state = ""
                 d.record.refresh()
+                if dialog is not None and dialog is self.review_dialog:
+                    panel.progress.phase.setText("正在核對檔案…")
                 reply.set_result(answer)
             return
         if kind == "log":
@@ -1244,6 +1260,10 @@ class Main(QMainWindow):
         self.restore_draft()
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
+        if self.review_dialog:
+            dialog, self.review_dialog = self.review_dialog, None
+            dialog.finish_progress(run)
+            return
         if update_memory:
             project = self.db.project(self.pid)
             scope = r["scope"]
@@ -1285,6 +1305,9 @@ class Main(QMainWindow):
             run = self.db.run(self.rid)
             run["result"]["error"] = msg
             self.dash.record.finish(run | {"state": "失敗"})
+            if self.review_dialog:
+                dialog, self.review_dialog = self.review_dialog, None
+                dialog.finish_progress(run, msg)
         self.dash.result.setEnabled(bool(self.rid))
 
     def pause(self):
@@ -1327,6 +1350,8 @@ class Main(QMainWindow):
                 self.dash.record.refresh()
             elapsed = int(time.monotonic() - self.live_start)
             self.dash.elapsed.setText(f"{elapsed // 60:02}:{elapsed % 60:02}")
+            if self.review_dialog:
+                self.review_dialog.disputes.progress.sync(self.dash)
         if self.monitor and self.monitor.isVisible():
             self.monitor.sync()
 
@@ -1387,6 +1412,23 @@ class Main(QMainWindow):
         ):
             self.rereview(run, dispute)
 
+    def review_in_place(self, dialog, dispute):
+        if self.busy or self.review_dialog:
+            return
+        rid = dialog.rid
+        run = self.db.run(rid)
+        try:
+            check_request(run["request"])
+        except Problem as exc:
+            info(dialog, exc)
+            return
+        self.review_dialog = dialog
+        dialog.start_progress(run, dispute)
+        progress = dialog.disputes.progress
+        progress.pause.clicked.connect(self.pause)
+        progress.stop.clicked.connect(self.stop)
+        self.begin(RESOLVE, run["request"], rid, dispute=dispute)
+
     def result(self, rid=None):
         rid = rid or self.rid
         if not rid:
@@ -1396,8 +1438,20 @@ class Main(QMainWindow):
             return
         run = self.db.run(rid)
         dlg = ResultDialog(self, self.db, rid, self.busy)
-        if not dlg.exec() or self.busy:
+        dlg.run_review = self.review_in_place
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if self.review_dialog is dlg:
+            # Closing the dialog detaches it; the main window owns the worker.
+            self.review_dialog = None
+            self.navigate(0)
             return
+        if not accepted or self.busy:
+            if dlg.reviewed:
+                self.watch()
+            return
+        if dlg.reviewed:
+            run = self.db.run(rid)
         action = dlg.action
         if action == "rereview":
             self.rereview(run)
