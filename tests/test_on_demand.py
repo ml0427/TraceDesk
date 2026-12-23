@@ -164,7 +164,7 @@ def test_deleted_comparison_branch_needs_explicit_reselection(window, opened, qt
 
 
 def test_prepare_from_old_inventory_restores_original_start(window, opened, qtbot, monkeypatch):
-    from types import SimpleNamespace
+    from PySide6.QtWidgets import QPushButton
 
     root, first, _ = opened
     w = window
@@ -176,10 +176,13 @@ def test_prepare_from_old_inventory_restores_original_start(window, opened, qtbo
     commit(root, "newer")
     w.watch(track="feature", force=True, preference={"branch": "feature"})
     idle(qtbot, w)
-    monkeypatch.setattr(
-        "tracedesk.window.ResultDialog",
-        lambda *args: SimpleNamespace(exec=lambda: True, action="review"),
-    )
+
+    def prepare(dialog):
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == "準備審查").click()
+        assert dialog.action == "review"
+        return dialog.result()
+
+    monkeypatch.setattr(ui.ResultDialog, "exec", prepare)
     w.result(rid)
     idle(qtbot, w)
     assert w.branch.currentData() == "main" and w.compare.base.currentData() == first
@@ -256,6 +259,8 @@ def test_auto_review_waits_for_person_and_updates_once(
         assert not w.dash.composer.isVisible()
         assert not fake.calls
         w.notice.action.click()
+    # Clearing the draft queues the automatic review on the next Qt event loop turn.
+    qtbot.waitUntil(lambda: w.rid is not None)
     idle(qtbot, w)
     qtbot.waitUntil(lambda: "等你確認" in w.notice.heading.text())
     rid = w.rid
