@@ -1,0 +1,42 @@
+第三方元件與原始碼
+
+循跡的使用授權只適用於自有部分。下列元件保留各自的著作權及授權條款。
+
+Qt、PySide6 與 Shiboken
+
+循跡使用 Qt 6.12.1、PySide6 Essentials 6.12.1 與 Shiboken6 6.12.1，依 GNU LGPL 第 3 版提供。授權全文見 LGPL-3.0.txt 和 GPL-3.0.txt。你可依該授權修改、替換及重新連結相容的函式庫，並可為偵錯這些修改而進行逆向工程。
+
+Qt 原始碼（qtbase、qtsvg、qtimageformats）
+https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/
+
+PySide6 與 Shiboken 原始碼（pyside-setup）
+https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/
+
+如要使用修改過的相容函式庫，請下載對應版本的循跡原始碼，依 DEVELOPMENT.md 建立建置環境，在該環境安裝或替換對應的函式庫，再用 app.py 執行或以 build.py 重新打包。
+https://github.com/ml0427/TraceDesk/releases
+
+Qt 和 Qt for Python 隨附的其他元件及聲明
+https://doc.qt.io/qt-6/licenses-used-in-qt.html
+https://doc.qt.io/qtforpython-6/licenses.html
+
+Python 與打包工具
+
+Python 的授權及 Windows 執行檔散布條件見 Python.txt。PyInstaller 的授權與引導程式例外見 PyInstaller.txt。
+
+Python 套件
+
+cryptography 採 Apache 2.0 或 BSD 3-Clause，cffi 採 MIT-0，pycparser 採 BSD 3-Clause。可從上方清單查看隨附的授權文件。
+
+其他執行元件
+
+OpenSSL 3 採 Apache 2.0 授權。
+https://openssl-library.org/source/license/
+
+libffi 的授權與著作權聲明
+https://github.com/libffi/libffi/blob/master/LICENSE
+
+SQLite 公眾領域聲明
+https://www.sqlite.org/copyright.html
+
+Microsoft Visual C++ 執行階段散布條件
+https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files

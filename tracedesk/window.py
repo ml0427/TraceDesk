@@ -57,6 +57,7 @@ from .engine import (
 )
 from .files import Problem, git_root, resolve_ref
 from .index_dialog import IndexDialog
+from .license_dialog import LicenseDialog
 from .memory_state import matching_cards
 from .memory_ui import MemoryNotice
 from .panels import History, Memory, ResultDialog, color
@@ -1881,6 +1882,12 @@ class Main(QMainWindow):
             layout,
             None,
             line(),
-            put(row(), label("循跡不會修改或提交程式碼。", "muted"), None, btn("關閉", d.accept)),
+            put(
+                row(),
+                label("循跡不會修改或提交程式碼。", "muted"),
+                None,
+                btn("授權條款", lambda: LicenseDialog(d).exec(), "link"),
+                btn("關閉", d.accept),
+            ),
         )
         d.exec()

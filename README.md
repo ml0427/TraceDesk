@@ -2,6 +2,12 @@
 
 循跡是 Windows 上的唯讀程式碼審查工具。開發在原本的編輯器或 Codex 對話完成，循跡依你選的比較基準與審查目標，比對工作區或兩個提交，分開檢查邏輯與既有寫法。它不會切換分支、套用修正、建立提交或推送程式碼。
 
+## 使用授權
+
+循跡公開原始碼，個人及組織可免費使用、修改和編譯自用。可以用循跡接案收費，也可以免費分享未修改的官方版本。未經書面同意，禁止轉售、出租、整合至付費產品或將循跡包裝成收費服務。
+
+詳見[循跡使用授權條款](LICENSE)及[第三方授權說明](LICENSES/THIRD_PARTY.txt)。程式內可從「？ → 授權條款」查看。Qt、PySide6 和 Shiboken 採用 LGPLv3，保留各元件授權賦予的權利。
+
 ## Windows 更新
 
 - [下載最新版 TraceDesk.exe](https://github.com/ml0427/TraceDesk/releases/latest/download/TraceDesk.exe)。已安裝循跡可從「？ → 檢查更新」取得新版。

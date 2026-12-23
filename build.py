@@ -140,6 +140,8 @@ def main():
         "--add-data",
         str(HERE / "README.md") + os.pathsep + ".",
         "--add-data",
+        str(HERE / "LICENSE") + os.pathsep + ".",
+        "--add-data",
         str(HERE / "LICENSES") + os.pathsep + "LICENSES",
         "--exclude-module",
         "pytest",

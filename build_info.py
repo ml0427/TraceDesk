@@ -22,6 +22,7 @@ def source_digest():
         "requirements*.txt",
         "tracedesk/**/*.py",
         "native/*.cs",
+        "LICENSE",
         "LICENSES/**/*",
     ]
     files = sorted(p for pattern in inputs for p in HERE.glob(pattern) if p.is_file())

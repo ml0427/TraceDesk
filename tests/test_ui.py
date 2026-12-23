@@ -1342,6 +1342,34 @@ def test_help_shows_quick_guide_and_manual_update(window, monkeypatch):
     check.assert_called_once_with()
 
 
+def test_help_opens_read_only_license_and_third_party_terms(window, monkeypatch):
+    from PySide6.QtWidgets import QComboBox, QDialog, QPlainTextEdit, QPushButton, QTabWidget
+
+    root = Path(__file__).resolve().parents[1]
+    dialogs = []
+    monkeypatch.setattr(QDialog, "exec", lambda d: dialogs.append(d))
+    monkeypatch.setattr(window.updates, "manual", lambda: pytest.fail("unexpected update check"))
+    window.about.click()
+    guide = dialogs.pop()
+    next(b for b in guide.findChildren(QPushButton) if b.text() == "授權條款").click()
+    dialog = dialogs.pop()
+    assert dialog is not guide
+    tabs = dialog.findChild(QTabWidget)
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["循跡使用授權", "第三方授權"]
+    page = tabs.currentWidget()
+    terms = page if isinstance(page, QPlainTextEdit) else page.findChild(QPlainTextEdit)
+    assert terms.isReadOnly()
+    assert terms.toPlainText().strip() == (root / "LICENSE").read_text(encoding="utf8").strip()
+
+    tabs.setCurrentIndex(1)
+    picker = tabs.currentWidget().findChild(QComboBox)
+    text = tabs.currentWidget().findChild(QPlainTextEdit)
+    assert text.isReadOnly() and "Qt" in text.toPlainText() and "PySide6" in text.toPlainText()
+    picker.setCurrentIndex(next(i for i in range(picker.count()) if "LGPL" in picker.itemText(i)))
+    lgpl = (root / "LICENSES" / "LGPL-3.0.txt").read_text(encoding="utf8")
+    assert text.toPlainText().strip() == lgpl.strip()
+
+
 def test_release_reminder_busy_skip_manual_check(window, qtbot, monkeypatch):
     from tracedesk import updates
 
